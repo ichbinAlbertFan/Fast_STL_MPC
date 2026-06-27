@@ -103,6 +103,7 @@ class ReachAvoidSCPSolution:
     final_solution: ReachAvoidBnBSolution
     converged: bool
     accepted_x_traj: Optional[np.ndarray] = None
+    accepted_u_traj: Optional[np.ndarray] = None
 
 
 @dataclass
@@ -860,6 +861,13 @@ def _trajectory_obstacle_violation(x_traj: np.ndarray, cfg: ReachAvoidConfig) ->
     return np.maximum(radii[None, :] + cfg.obs_clearance - dists, 0.0)
 
 
+def _trajectory_min_obstacle_margin(x_traj: np.ndarray, cfg: ReachAvoidConfig) -> float:
+    pos = np.asarray(x_traj, dtype=np.float64)[:, :2]
+    centers, radii = _obstacle_specs_np(cfg)
+    dists = np.linalg.norm(pos[:, None, :] - centers[None, :, :], axis=-1)
+    return float(np.min(dists - (radii[None, :] + cfg.obs_clearance)))
+
+
 def _state_obstacle_margin(x: np.ndarray, cfg: ReachAvoidConfig) -> float:
     pos = np.asarray(x, dtype=np.float64)[:2]
     centers, radii = _obstacle_specs_np(cfg)
@@ -882,6 +890,65 @@ def _trajectory_merit(x_traj: np.ndarray, cfg: ReachAvoidConfig) -> float:
     return cfg.terminal_scale * terminal_pos_error + velocity_cost + obstacle_penalty + logic_penalty
 
 
+def _control_from_trajectory(x_traj: np.ndarray, cfg: ReachAvoidConfig) -> np.ndarray:
+    x_arr = np.asarray(x_traj, dtype=np.float64)
+    u = np.zeros((cfg.T, 3), dtype=np.float64)
+    if x_arr.shape[0] < 2:
+        return u
+    usable = min(cfg.T, x_arr.shape[0] - 1)
+    dt = float(cfg.dt)
+    if dt <= 0.0:
+        return u
+    u[:usable, :2] = (
+        2.0 * (x_arr[1:usable + 1, :2] - x_arr[:usable, :2] - dt * x_arr[:usable, 2:4])
+        / (dt * dt)
+    )
+    u[:usable, 2] = x_arr[1:usable + 1, 4] - x_arr[:usable, 4]
+    return u
+
+
+def _prepare_nominal_control(
+    x_traj: np.ndarray,
+    cfg: ReachAvoidConfig,
+    u_bar: Optional[np.ndarray] = None,
+) -> np.ndarray:
+    if u_bar is None:
+        return _control_from_trajectory(x_traj, cfg)
+    u_arr = np.asarray(u_bar, dtype=np.float64)
+    if u_arr.shape != (cfg.T, 3) or not np.all(np.isfinite(u_arr)):
+        return _control_from_trajectory(x_traj, cfg)
+    return np.array(u_arr, copy=True)
+
+
+def _line_search_trajectory_update(
+    x0: np.ndarray,
+    current_nominal_x: np.ndarray,
+    current_nominal_u: np.ndarray,
+    candidate_x: np.ndarray,
+    candidate_u: np.ndarray,
+    cfg: ReachAvoidConfig,
+    decay: float = 0.5,
+    min_alpha: float = 1e-2,
+) -> tuple[np.ndarray, np.ndarray, float, float]:
+    current_nominal_x = np.asarray(current_nominal_x, dtype=np.float64)
+    current_nominal_u = _prepare_nominal_control(current_nominal_x, cfg, current_nominal_u)
+    candidate_x = np.asarray(candidate_x, dtype=np.float64)
+    candidate_u = _prepare_nominal_control(candidate_x, cfg, candidate_u)
+    current_merit = _trajectory_merit(current_nominal_x, cfg)
+    alpha = 1.0
+
+    while alpha >= min_alpha:
+        trial = current_nominal_x + alpha * (candidate_x - current_nominal_x)
+        trial = np.asarray(prepare_nominal_trajectory(x0, cfg, x_bar=trial), dtype=np.float64)
+        trial_merit = _trajectory_merit(trial, cfg)
+        if trial_merit <= current_merit:
+            trial_u = current_nominal_u + alpha * (candidate_u - current_nominal_u)
+            return trial, np.asarray(trial_u, dtype=np.float64), float(alpha), float(trial_merit)
+        alpha *= decay
+
+    return current_nominal_x, current_nominal_u, 0.0, float(current_merit)
+
+
 def _line_search_nominal_update(
     x0: np.ndarray,
     current_nominal: np.ndarray,
@@ -890,20 +957,19 @@ def _line_search_nominal_update(
     decay: float = 0.5,
     min_alpha: float = 1e-2,
 ) -> tuple[np.ndarray, float, float]:
-    current_nominal = np.asarray(current_nominal, dtype=np.float64)
-    candidate_x = np.asarray(candidate_x, dtype=np.float64)
-    current_merit = _trajectory_merit(current_nominal, cfg)
-    alpha = 1.0
-
-    while alpha >= min_alpha:
-        trial = current_nominal + alpha * (candidate_x - current_nominal)
-        trial = np.asarray(prepare_nominal_trajectory(x0, cfg, x_bar=trial), dtype=np.float64)
-        trial_merit = _trajectory_merit(trial, cfg)
-        if trial_merit <= current_merit:
-            return trial, float(alpha), float(trial_merit)
-        alpha *= decay
-
-    return current_nominal, 0.0, float(current_merit)
+    current_u = _control_from_trajectory(current_nominal, cfg)
+    candidate_u = _control_from_trajectory(candidate_x, cfg)
+    updated_x, _, alpha, merit = _line_search_trajectory_update(
+        x0=x0,
+        current_nominal_x=current_nominal,
+        current_nominal_u=current_u,
+        candidate_x=candidate_x,
+        candidate_u=candidate_u,
+        cfg=cfg,
+        decay=decay,
+        min_alpha=min_alpha,
+    )
+    return updated_x, alpha, merit
 
 
 def _shift_nominal_for_mpc(
@@ -913,6 +979,13 @@ def _shift_nominal_for_mpc(
 ) -> np.ndarray:
     shifted = np.concatenate([np.asarray(planned_x)[1:], np.asarray(planned_x)[-1:]], axis=0)
     return np.asarray(prepare_nominal_trajectory(x0_next, cfg, x_bar=shifted), dtype=np.float64)
+
+
+def _shift_control_for_mpc(planned_u: np.ndarray, cfg: ReachAvoidConfig) -> np.ndarray:
+    u_arr = _prepare_nominal_control(np.zeros((cfg.T + 1, 5), dtype=np.float64), cfg, planned_u)
+    if u_arr.shape[0] == 0:
+        return u_arr
+    return np.concatenate([u_arr[1:], u_arr[-1:]], axis=0)
 
 
 def _target_reached(x: np.ndarray, cfg: ReachAvoidConfig) -> bool:
@@ -1029,6 +1102,7 @@ def solve_reach_avoid_scp(
     time_limit: float = 120.0,
     nominal_side: float = +1.0,
     x_bar_init: Optional[np.ndarray] = None,
+    u_bar_init: Optional[np.ndarray] = None,
     scp_max_iterations: int = 4,
     scp_step_tol: float = 1e-3,
     line_search_decay: float = 0.5,
@@ -1041,10 +1115,12 @@ def solve_reach_avoid_scp(
         x0 = np.asarray(x0, dtype=np.float64)
 
     nominal = np.asarray(prepare_nominal_trajectory(x0, cfg, x_bar=x_bar_init, side=nominal_side), dtype=np.float64)
+    nominal_u = _prepare_nominal_control(nominal, cfg, u_bar_init)
     nominal_history: List[np.ndarray] = [np.array(nominal, copy=True)]
     line_search_alphas: List[float] = []
     iteration_solutions: List[ReachAvoidBnBSolution] = []
     accepted_x_traj: Optional[np.ndarray] = np.array(nominal, copy=True)
+    accepted_u_traj: Optional[np.ndarray] = np.array(nominal_u, copy=True)
     converged = False
 
     for it in range(max(1, scp_max_iterations)):
@@ -1064,13 +1140,15 @@ def solve_reach_avoid_scp(
             reset_debug_trace=bool(reset_debug_trace and it == 0),
         )
         iteration_solutions.append(plan)
-        if plan.x_traj is None:
+        if plan.x_traj is None or plan.u_traj is None:
             break
 
-        updated_nominal, alpha, _ = _line_search_nominal_update(
+        updated_nominal, updated_u, alpha, _ = _line_search_trajectory_update(
             x0=x0,
-            current_nominal=nominal,
+            current_nominal_x=nominal,
+            current_nominal_u=nominal_u,
             candidate_x=plan.x_traj,
+            candidate_u=plan.u_traj,
             cfg=cfg,
             decay=line_search_decay,
             min_alpha=line_search_min_alpha,
@@ -1078,8 +1156,10 @@ def solve_reach_avoid_scp(
         line_search_alphas.append(alpha)
         nominal_history.append(np.array(updated_nominal, copy=True))
         accepted_x_traj = np.array(updated_nominal, copy=True)
+        accepted_u_traj = np.array(updated_u, copy=True)
         delta = float(np.max(np.abs(updated_nominal - nominal)))
         nominal = updated_nominal
+        nominal_u = updated_u
         if alpha <= 0.0 or delta <= scp_step_tol:
             converged = True
             break
@@ -1094,6 +1174,7 @@ def solve_reach_avoid_scp(
         final_solution=final_solution,
         converged=converged,
         accepted_x_traj=accepted_x_traj,
+        accepted_u_traj=accepted_u_traj,
     )
 
 
@@ -1121,6 +1202,7 @@ def solve_reach_avoid_mpc(
         current_x = np.asarray(x0, dtype=np.float64)
 
     nominal = None
+    nominal_u = None
     executed_x = [np.array(current_x, copy=True)]
     executed_u: List[np.ndarray] = []
     scp_solutions: List[ReachAvoidSCPSolution] = []
@@ -1140,6 +1222,7 @@ def solve_reach_avoid_mpc(
             time_limit=time_limit,
             nominal_side=nominal_side,
             x_bar_init=nominal,
+            u_bar_init=nominal_u,
             scp_max_iterations=scp_max_iterations,
             scp_step_tol=scp_step_tol,
             line_search_decay=line_search_decay,
@@ -1151,10 +1234,15 @@ def solve_reach_avoid_mpc(
         if plan.x_traj is None or plan.u_traj is None or plan.x_traj.shape[0] < 2 or plan.u_traj.shape[0] < 1:
             break
 
-        u0 = np.asarray(plan.u_traj[0], dtype=np.float64)
         execution_traj = scp_solution.accepted_x_traj if scp_solution.accepted_x_traj is not None else plan.x_traj
+        execution_u = scp_solution.accepted_u_traj if scp_solution.accepted_u_traj is not None else plan.u_traj
         if execution_traj is None or execution_traj.shape[0] < 2:
             break
+        if execution_u is None or execution_u.shape[0] < 1:
+            break
+        if _trajectory_min_obstacle_margin(execution_traj, cfg) < cfg.mpc_execute_clearance_tol:
+            break
+        u0 = np.asarray(execution_u[0], dtype=np.float64)
         x_next = np.asarray(execution_traj[1], dtype=np.float64)
         if _state_obstacle_margin(x_next, cfg) < cfg.mpc_execute_clearance_tol:
             break
@@ -1166,6 +1254,7 @@ def solve_reach_avoid_mpc(
             break
 
         nominal = _shift_nominal_for_mpc(x_next, execution_traj, cfg)
+        nominal_u = _shift_control_for_mpc(execution_u, cfg)
         current_x = x_next
 
     executed_u_arr = np.asarray(executed_u, dtype=np.float64) if executed_u else np.zeros((0, 3), dtype=np.float64)
