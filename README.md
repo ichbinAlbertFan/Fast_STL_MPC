@@ -1,4 +1,44 @@
-# BNB-QP Reach-Avoid Solver
+# Fast STL MPC Research Solver
+
+## MAPS-RSS MVP Branch
+
+The `feature/maps-rss-mvp` branch contains the numerical falsification MVP from
+`new_idea/`. It keeps the existing BNB implementation intact while adding a
+separate shared-metric semi-proximal ADMM path:
+
+- `primal_dual_ilqr/admm_tvlqr.py` exposes explicit metric factor construction.
+- `primal_dual_ilqr/maps_rss.py` implements family envelopes, PSD verification,
+  family-common Ruiz scaling, fixed-quantum solves, a finite rho ladder, simple
+  `vmap` batching, exact polishing, and original-unit validation helpers.
+- `experiments/maps_rss_mvp.py` generates bounded eventually, dwell, ordered
+  visit, box-face, and circle-linearization schedules for a 2D double integrator.
+- `tests/test_maps_rss.py` checks the primal-step formula against a dense KKT
+  solve and covers fixed points, PSD domination, scaling, lane isolation,
+  circle geometry, and the polish/validation gate.
+
+Run the focused numerical tests:
+
+```bash
+conda run -n bnb python -m pytest tests/test_maps_rss.py -q
+```
+
+Run a small end-to-end ablation:
+
+```bash
+conda run -n bnb python experiments/maps_rss_mvp.py \
+  --quick \
+  --scene all \
+  --output-csv /tmp/maps_rss_mvp.csv \
+  --output-npz /tmp/maps_rss_mvp.npz
+```
+
+The experiment reports compile, scaling/envelope, factor, steady iteration,
+validation, and total time separately. A `SCREENED` or `MAX_ITER` lane never
+becomes an incumbent. The current milestone is an FP64 algorithm MVP; blocked
+panel PAS, device compaction, and the full anytime STL producer remain gated on
+the numerical crossover tests described in the implementation guide.
+
+## Legacy BNB Path
 
 This repository contains a JAX-based branch-and-bound QP solver for STL-style
 reach-avoid trajectory optimization. The branch-and-bound layer fixes binary
