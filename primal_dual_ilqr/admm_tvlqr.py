@@ -103,6 +103,55 @@ class ADMMSolveFactors:
     def tree_unflatten(cls, aux, children):
         return cls(*children)
 
+
+@register_pytree_node_class
+@dataclass(frozen=True)
+class MetricFactor:
+    """Rho-fixed LQR/PAS factors built from an explicit trajectory metric.
+
+    Unlike ``ADMMSolveFactors``, this container deliberately has no inequality
+    operator.  MAPS-RSS shares it across nodes whose active ``C`` and ``D``
+    rows differ but are dominated by the same metric blocks.
+    """
+
+    Q: jnp.ndarray
+    q: jnp.ndarray
+    R: jnp.ndarray
+    r: jnp.ndarray
+    M: jnp.ndarray
+    A: jnp.ndarray
+    B: jnp.ndarray
+    c: jnp.ndarray
+    Exx: jnp.ndarray
+    Euu: jnp.ndarray
+    Exu: jnp.ndarray
+    rho: jnp.ndarray
+    tilde_Q: jnp.ndarray
+    tilde_R: jnp.ndarray
+    tilde_M: jnp.ndarray
+    cache: ACPScanCache
+    BRinv: jnp.ndarray
+    MRinv: jnp.ndarray
+    P: jnp.ndarray
+    K: jnp.ndarray
+    control_cholesky: jnp.ndarray
+    jitter: jnp.ndarray
+
+    def tree_flatten(self):
+        children = (
+            self.Q, self.q, self.R, self.r, self.M,
+            self.A, self.B, self.c,
+            self.Exx, self.Euu, self.Exu, self.rho,
+            self.tilde_Q, self.tilde_R, self.tilde_M,
+            self.cache, self.BRinv, self.MRinv, self.P, self.K,
+            self.control_cholesky, self.jitter,
+        )
+        return children, None
+
+    @classmethod
+    def tree_unflatten(cls, aux, children):
+        return cls(*children)
+
 # -----------------------------
 # Helpers (static-shape masking)
 # -----------------------------
@@ -625,6 +674,37 @@ def get_K(tilde_R, tilde_M, A, B, P):
         return scipy.linalg.solve(G, -H)
     return vmap(one)(jnp.arange(T))
 
+
+def _solve_from_cholesky(cholesky, rhs):
+    intermediate = scipy.linalg.solve_triangular(cholesky, rhs, lower=True)
+    return scipy.linalg.solve_triangular(
+        cholesky.T, intermediate, lower=False
+    )
+
+
+def get_k_from_cholesky(control_cholesky, tilde_r, B, P, p, b):
+    """Compute the affine policy with a cached control Schur Cholesky."""
+    T = B.shape[0]
+
+    def one(t):
+        BtP = B[t].T @ P[t + 1]
+        h = B[t].T @ p[t + 1] + BtP @ b[t] + tilde_r[t]
+        return _solve_from_cholesky(control_cholesky[t], -h)
+
+    return vmap(one)(jnp.arange(T))
+
+
+def get_K_from_cholesky(control_cholesky, tilde_M, A, B, P):
+    """Compute feedback gains with a cached control Schur Cholesky."""
+    T = B.shape[0]
+
+    def one(t):
+        BtP = B[t].T @ P[t + 1]
+        H = BtP @ A[t] + tilde_M[t].T
+        return _solve_from_cholesky(control_cholesky[t], -H)
+
+    return vmap(one)(jnp.arange(T))
+
 def _pad_admm_inputs(Q, R, r, M):
     nx = Q.shape[-1]
     nu = R.shape[-1]
@@ -666,6 +746,150 @@ def precompute_factors(Q, q, R, r, M, A, B, c, C, D, rho):
         tilde_Q=tilde_Q, tilde_R=tilde_R, tilde_M=tilde_M,
         cache=cache, BRinv=BRinv, MRinv=MRinv, P=P, K=K,
     )
+
+
+def precompute_metric_factors(
+    Q,
+    q,
+    R,
+    r,
+    M,
+    A,
+    B,
+    c,
+    Exx,
+    Euu,
+    Exu,
+    rho,
+    *,
+    jitter=0.0,
+):
+    """Precompute shared factors from explicit stagewise metric blocks.
+
+    ``Euu`` and ``Exu`` include a zero terminal-control block and therefore
+    have length ``T + 1``.  ``jitter`` is explicit and becomes part of the
+    numerical factor; callers are responsible for bounding and recording it.
+    """
+    n = Q.shape[1]
+    nu = R.shape[-1]
+    T = A.shape[0]
+    expected_exx = (T + 1, n, n)
+    expected_euu = (T + 1, nu, nu)
+    expected_exu = (T + 1, n, nu)
+    if Exx.shape != expected_exx:
+        raise ValueError(f"Exx must have shape {expected_exx}, got {Exx.shape}")
+    if Euu.shape != expected_euu:
+        raise ValueError(f"Euu must have shape {expected_euu}, got {Euu.shape}")
+    if Exu.shape != expected_exu:
+        raise ValueError(f"Exu must have shape {expected_exu}, got {Exu.shape}")
+
+    R_pad, r_pad, M_pad = _pad_admm_inputs(Q, R, r, M)
+    rho = jnp.asarray(rho, dtype=Q.dtype)
+    jitter = jnp.asarray(jitter, dtype=Q.dtype)
+    eye_u = jnp.eye(nu, dtype=R.dtype)
+
+    tilde_Q = Q + rho * Exx
+    tilde_Q = 0.5 * (tilde_Q + jnp.swapaxes(tilde_Q, -1, -2))
+    tilde_R = R_pad + rho * Euu + jitter * eye_u[None, :, :]
+    tilde_R = 0.5 * (tilde_R + jnp.swapaxes(tilde_R, -1, -2))
+    tilde_M = M_pad + rho * Exu
+
+    elems_acp, BRinv, MRinv = generate_leaf(
+        tilde_Q, tilde_R, tilde_M, A, B, reg=0.0
+    )
+    out_acp, cache = associative_scan_cache_acp_jax(
+        elems_acp, T + 1, n, reverse=True
+    )
+    P = out_acp[:, -n:, :]
+    P = 0.5 * (P + jnp.swapaxes(P, -1, -2))
+
+    def control_schur(t):
+        BtP = B[t].T @ P[t + 1]
+        G = tilde_R[t] + BtP @ B[t]
+        return 0.5 * (G + G.T)
+
+    control_schur_blocks = vmap(control_schur)(jnp.arange(T))
+    control_cholesky = jnp.linalg.cholesky(control_schur_blocks)
+    K = get_K_from_cholesky(control_cholesky, tilde_M, A, B, P)
+
+    return MetricFactor(
+        Q=Q,
+        q=q,
+        R=R_pad,
+        r=r_pad,
+        M=M_pad,
+        A=A,
+        B=B,
+        c=c,
+        Exx=Exx,
+        Euu=Euu,
+        Exu=Exu,
+        rho=rho,
+        tilde_Q=tilde_Q,
+        tilde_R=tilde_R,
+        tilde_M=tilde_M,
+        cache=cache,
+        BRinv=BRinv,
+        MRinv=MRinv,
+        P=P,
+        K=K,
+        control_cholesky=control_cholesky,
+        jitter=jitter,
+    )
+
+
+def solve_affine_with_metric_factors(
+    factors: MetricFactor,
+    q_linear,
+    r_linear,
+):
+    """Solve one dynamics-constrained affine LQR RHS with shared factors.
+
+    Returns state, terminal-padded control, and the affine costate term used by
+    the cached PAS solve.
+    """
+    T = factors.A.shape[0]
+    if q_linear.shape != factors.q.shape:
+        raise ValueError(
+            f"q_linear must have shape {factors.q.shape}, got {q_linear.shape}"
+        )
+    if r_linear.shape == factors.r[:-1].shape:
+        r_linear = jnp.pad(r_linear, ((0, 1), (0, 0)))
+    if r_linear.shape != factors.r.shape:
+        raise ValueError(
+            f"r_linear must have shape {factors.r.shape}, got {r_linear.shape}"
+        )
+
+    c0, p0 = generate_leaf_bp(
+        factors.c[1:],
+        factors.BRinv,
+        factors.MRinv,
+        r_linear,
+        q_linear,
+        T,
+        factors.Q.shape[1],
+    )
+    _, p = associative_scan_use_cache_cp_jax(
+        c0, p0, T + 1, factors.cache, reverse=True
+    )
+    k = get_k_from_cholesky(
+        factors.control_cholesky,
+        r_linear,
+        factors.B,
+        factors.P,
+        p,
+        factors.c[1:],
+    )
+    x, u_stage = rollout_gpu(
+        factors.K,
+        k,
+        factors.c[0],
+        factors.A,
+        factors.B,
+        factors.c[1:],
+    )
+    u = jnp.pad(u_stage, ((0, 1), (0, 0)))
+    return x, u, p
 
 def admm_solve_with_cached_factors(cfg: ADMMConfig,
                                    factors: ADMMSolveFactors,

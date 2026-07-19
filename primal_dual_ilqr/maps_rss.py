@@ -1,0 +1,1353 @@
+from __future__ import annotations
+
+from dataclasses import dataclass, replace
+from enum import IntEnum
+import hashlib
+from typing import Iterable, NamedTuple, Sequence
+
+import jax
+import jax.numpy as jnp
+import numpy as np
+from jax import lax
+from jax.tree_util import register_pytree_node_class
+
+from .admm_tvlqr import (
+    MetricFactor,
+    precompute_metric_factors,
+    solve_affine_with_metric_factors,
+)
+
+
+Array = jnp.ndarray
+
+
+class MapsStatus(IntEnum):
+    SCREENED = 0
+    QP_CONVERGED = 1
+    VALIDATED_FEASIBLE = 2
+    MAX_ITER = 3
+    UNKNOWN_NUMERICAL = 4
+    INVALID_ENVELOPE = 5
+    MODEL_INVALID = 6
+    UNKNOWN_SCP = 7
+
+
+STATUS_LABELS = {status.value: status.name for status in MapsStatus}
+
+
+@dataclass(frozen=True)
+class MapsConfig:
+    rho_ladder: tuple[float, ...] = (0.1, 1.0, 10.0, 100.0)
+    max_iterations: int = 200
+    quantum: int = 8
+    eps_abs: float = 1e-5
+    eps_rel: float = 1e-5
+    psd_tol: float = 1e-9
+    jitter_max: float = 1e-6
+    ruiz_iterations: int = 5
+    screen_iterations: int = 16
+    family_iterations: int = 100
+    polish_iterations: int = 400
+    rho_balance: float = 10.0
+    max_rho_migrations: int = 2
+    original_tolerance: float = 1e-5
+
+    def __post_init__(self):
+        if not self.rho_ladder or any(rho <= 0.0 for rho in self.rho_ladder):
+            raise ValueError("rho_ladder must contain positive values")
+        if tuple(sorted(self.rho_ladder)) != self.rho_ladder:
+            raise ValueError("rho_ladder must be sorted")
+        if self.max_iterations <= 0 or self.quantum <= 0:
+            raise ValueError("iteration limits must be positive")
+        if self.eps_abs <= 0.0 or self.eps_rel <= 0.0:
+            raise ValueError("solver tolerances must be positive")
+
+
+@register_pytree_node_class
+@dataclass(frozen=True)
+class BaseQP:
+    Q: Array
+    q: Array
+    R: Array
+    r: Array
+    M: Array
+    A: Array
+    B: Array
+    c: Array
+
+    def tree_flatten(self):
+        return (self.Q, self.q, self.R, self.r, self.M, self.A, self.B, self.c), None
+
+    @classmethod
+    def tree_unflatten(cls, aux, children):
+        return cls(*children)
+
+
+@register_pytree_node_class
+@dataclass(frozen=True)
+class NodeRows:
+    C: Array
+    D: Array
+    lb: Array
+    ub: Array
+    active: Array
+    schedule_id: Array | int
+
+    def tree_flatten(self):
+        return (self.C, self.D, self.lb, self.ub, self.active, self.schedule_id), None
+
+    @classmethod
+    def tree_unflatten(cls, aux, children):
+        return cls(*children)
+
+
+@register_pytree_node_class
+@dataclass(frozen=True)
+class MetricBlocks:
+    Exx: Array
+    Euu: Array
+    Exu: Array
+
+    def tree_flatten(self):
+        return (self.Exx, self.Euu, self.Exu), None
+
+    @classmethod
+    def tree_unflatten(cls, aux, children):
+        return cls(*children)
+
+
+@register_pytree_node_class
+@dataclass(frozen=True)
+class FamilyScaling:
+    Sx: Array
+    Su: Array
+    row_scale: Array
+    objective_scale: Array
+
+    def tree_flatten(self):
+        return (self.Sx, self.Su, self.row_scale, self.objective_scale), None
+
+    @classmethod
+    def tree_unflatten(cls, aux, children):
+        return cls(*children)
+
+
+class MapsState(NamedTuple):
+    x: Array
+    u: Array
+    w: Array
+    y: Array
+
+
+class MapsResult(NamedTuple):
+    x: Array
+    u: Array
+    w: Array
+    y: Array
+    iterations: Array
+    primal_residual: Array
+    dual_residual: Array
+    status: Array
+    objective: Array
+
+
+class MapsIterationInfo(NamedTuple):
+    primal_residual: Array
+    dual_residual: Array
+    eps_primal: Array
+    eps_dual: Array
+    finite: Array
+
+
+class EnvelopeCheck(NamedTuple):
+    valid: bool
+    worst_eigenvalue: float
+    worst_schedule_id: int
+    worst_stage: int
+
+
+class QPValidation(NamedTuple):
+    valid: bool
+    finite: bool
+    max_initial_violation: float
+    max_dynamics_violation: float
+    max_constraint_violation: float
+
+
+class CircleValidation(NamedTuple):
+    valid: bool
+    minimum_knot_clearance: float
+    minimum_segment_clearance: float
+
+
+class PolishedCandidate(NamedTuple):
+    schedule_id: int
+    result: MapsResult
+    validation: QPValidation
+
+
+class InvalidEnvelopeError(ValueError):
+    pass
+
+
+class NumericalFactorError(RuntimeError):
+    pass
+
+
+def validate_base_qp(base: BaseQP) -> None:
+    T = base.A.shape[0]
+    nx = base.Q.shape[-1]
+    nu = base.R.shape[-1]
+    expected = {
+        "Q": (T + 1, nx, nx),
+        "q": (T + 1, nx),
+        "R": (T, nu, nu),
+        "r": (T, nu),
+        "M": (T, nx, nu),
+        "A": (T, nx, nx),
+        "B": (T, nx, nu),
+        "c": (T + 1, nx),
+    }
+    for name, shape in expected.items():
+        actual = getattr(base, name).shape
+        if actual != shape:
+            raise ValueError(f"{name} must have shape {shape}, got {actual}")
+
+
+def validate_node_rows(base: BaseQP, rows: NodeRows) -> None:
+    T = base.A.shape[0]
+    nx = base.Q.shape[-1]
+    nu = base.R.shape[-1]
+    if rows.C.ndim != 3:
+        raise ValueError("C must have shape [T + 1, m_cap, nx]")
+    m_cap = rows.C.shape[1]
+    expected = {
+        "C": (T + 1, m_cap, nx),
+        "D": (T + 1, m_cap, nu),
+        "lb": (T + 1, m_cap),
+        "ub": (T + 1, m_cap),
+        "active": (T + 1, m_cap),
+    }
+    for name, shape in expected.items():
+        actual = getattr(rows, name).shape
+        if actual != shape:
+            raise ValueError(f"{name} must have shape {shape}, got {actual}")
+    active = np.asarray(rows.active, dtype=bool)
+    lb = np.asarray(rows.lb)
+    ub = np.asarray(rows.ub)
+    if np.any(lb[active] > ub[active]):
+        raise ValueError("active row lower bounds must not exceed upper bounds")
+    if np.any(np.asarray(rows.D)[-1, active[-1]] != 0.0):
+        raise ValueError("terminal control rows must be zero")
+
+
+def _nodes_tuple(nodes: Iterable[NodeRows]) -> tuple[NodeRows, ...]:
+    result = tuple(nodes)
+    if not result:
+        raise ValueError("a factor family must contain at least one node")
+    return result
+
+
+def _effective_rows(rows: NodeRows) -> tuple[Array, Array]:
+    mask = rows.active[..., None]
+    return jnp.where(mask, rows.C, 0.0), jnp.where(mask, rows.D, 0.0)
+
+
+def apply_rows(rows: NodeRows, x: Array, u: Array) -> Array:
+    C, D = _effective_rows(rows)
+    return (
+        jnp.einsum("tmi,ti->tm", C, x)
+        + jnp.einsum("tmi,ti->tm", D, u)
+    )
+
+
+def row_adjoint(rows: NodeRows, value: Array) -> tuple[Array, Array]:
+    C, D = _effective_rows(rows)
+    value = jnp.where(rows.active, value, 0.0)
+    return (
+        jnp.einsum("tmi,tm->ti", C, value),
+        jnp.einsum("tmi,tm->ti", D, value),
+    )
+
+
+def metric_apply(metric: MetricBlocks, x: Array, u: Array) -> tuple[Array, Array]:
+    x_part = (
+        jnp.einsum("tij,tj->ti", metric.Exx, x)
+        + jnp.einsum("tij,tj->ti", metric.Exu, u)
+    )
+    u_part = (
+        jnp.einsum("tji,tj->ti", metric.Exu, x)
+        + jnp.einsum("tij,tj->ti", metric.Euu, u)
+    )
+    return x_part, u_part
+
+
+def assemble_metric(metric: MetricBlocks) -> Array:
+    top = jnp.concatenate([metric.Exx, metric.Exu], axis=-1)
+    bottom = jnp.concatenate(
+        [jnp.swapaxes(metric.Exu, -1, -2), metric.Euu], axis=-1
+    )
+    return jnp.concatenate([top, bottom], axis=-2)
+
+
+def split_metric(full_metric: Array, nx: int) -> MetricBlocks:
+    full_metric = 0.5 * (full_metric + jnp.swapaxes(full_metric, -1, -2))
+    return MetricBlocks(
+        Exx=full_metric[:, :nx, :nx],
+        Euu=full_metric[:, nx:, nx:],
+        Exu=full_metric[:, :nx, nx:],
+    )
+
+
+def zero_metric(base: BaseQP) -> MetricBlocks:
+    T = base.A.shape[0]
+    nx = base.Q.shape[-1]
+    nu = base.R.shape[-1]
+    dtype = base.Q.dtype
+    return MetricBlocks(
+        Exx=jnp.zeros((T + 1, nx, nx), dtype=dtype),
+        Euu=jnp.zeros((T + 1, nu, nu), dtype=dtype),
+        Exu=jnp.zeros((T + 1, nx, nu), dtype=dtype),
+    )
+
+
+def exact_gram_metric(rows: NodeRows) -> MetricBlocks:
+    C, D = _effective_rows(rows)
+    return MetricBlocks(
+        Exx=jnp.einsum("tmi,tmj->tij", C, C),
+        Euu=jnp.einsum("tmi,tmj->tij", D, D),
+        Exu=jnp.einsum("tmi,tmj->tij", C, D),
+    )
+
+
+def add_metrics(*metrics: MetricBlocks) -> MetricBlocks:
+    if not metrics:
+        raise ValueError("at least one metric is required")
+    return MetricBlocks(
+        Exx=sum((metric.Exx for metric in metrics), jnp.zeros_like(metrics[0].Exx)),
+        Euu=sum((metric.Euu for metric in metrics), jnp.zeros_like(metrics[0].Euu)),
+        Exu=sum((metric.Exu for metric in metrics), jnp.zeros_like(metrics[0].Exu)),
+    )
+
+
+def _gershgorin_diagonal(grams: Array) -> Array:
+    diagonal = jnp.diagonal(grams, axis1=-2, axis2=-1)
+    radius = jnp.sum(jnp.abs(grams), axis=-1) - jnp.abs(diagonal)
+    envelope_diagonal = jnp.max(diagonal + radius, axis=0)
+    eye = jnp.eye(grams.shape[-1], dtype=grams.dtype)
+    return envelope_diagonal[..., :, None] * eye
+
+
+def build_family_gershgorin_envelope(nodes: Iterable[NodeRows]) -> MetricBlocks:
+    """Build a valid diagonal envelope over complete family-member Grams."""
+    nodes = _nodes_tuple(nodes)
+    full_grams = jnp.stack(
+        [assemble_metric(exact_gram_metric(node)) for node in nodes], axis=0
+    )
+    full_metric = _gershgorin_diagonal(full_grams)
+    return split_metric(full_metric, nodes[0].C.shape[-1])
+
+
+def build_group_gershgorin_envelope(
+    mandatory: NodeRows | None,
+    alternative_groups: Sequence[Sequence[NodeRows]],
+    *,
+    base: BaseQP | None = None,
+) -> MetricBlocks:
+    """Build mandatory Gram plus one Gershgorin envelope per logic group.
+
+    Each element of ``alternative_groups`` contains the possible row sets for
+    one mutually exclusive group.  A covered node may select at most one row
+    set from each group.
+    """
+    groups = tuple(tuple(group) for group in alternative_groups)
+    if not groups and mandatory is None:
+        if base is None:
+            raise ValueError("base is required when no rows are supplied")
+        return zero_metric(base)
+
+    sample = mandatory
+    if sample is None:
+        sample = next((group[0] for group in groups if group), None)
+    if sample is None:
+        raise ValueError("logic groups must not be empty")
+
+    nx = sample.C.shape[-1]
+    if mandatory is None:
+        T = sample.C.shape[0] - 1
+        nu = sample.D.shape[-1]
+        dtype = sample.C.dtype
+        total = MetricBlocks(
+            Exx=jnp.zeros((T + 1, nx, nx), dtype=dtype),
+            Euu=jnp.zeros((T + 1, nu, nu), dtype=dtype),
+            Exu=jnp.zeros((T + 1, nx, nu), dtype=dtype),
+        )
+    else:
+        total = exact_gram_metric(mandatory)
+
+    full_total = assemble_metric(total)
+    for group in groups:
+        if not group:
+            raise ValueError("logic groups must not be empty")
+        alternatives = jnp.stack(
+            [assemble_metric(exact_gram_metric(rows)) for rows in group], axis=0
+        )
+        full_total = full_total + _gershgorin_diagonal(alternatives)
+    return split_metric(full_total, nx)
+
+
+def build_circle_direction_envelope(
+    base: BaseQP,
+    max_active_obstacles: int,
+    position_indices: tuple[int, int] = (0, 1),
+) -> MetricBlocks:
+    if max_active_obstacles < 0:
+        raise ValueError("max_active_obstacles must be nonnegative")
+    metric = zero_metric(base)
+    Exx = metric.Exx
+    for index in position_indices:
+        Exx = Exx.at[:, index, index].set(float(max_active_obstacles))
+    return MetricBlocks(Exx=Exx, Euu=metric.Euu, Exu=metric.Exu)
+
+
+def verify_envelope(
+    metric: MetricBlocks,
+    nodes: Iterable[NodeRows],
+    tol: float = 1e-9,
+) -> EnvelopeCheck:
+    nodes = _nodes_tuple(nodes)
+    envelope = np.array(
+        jax.device_get(assemble_metric(metric)), dtype=np.float64, copy=True
+    )
+    worst = np.inf
+    worst_id = -1
+    worst_stage = -1
+    for fallback_id, node in enumerate(nodes):
+        gram = np.asarray(
+            jax.device_get(assemble_metric(exact_gram_metric(node))),
+            dtype=np.float64,
+        )
+        schedule_id = int(np.asarray(jax.device_get(node.schedule_id)))
+        if np.asarray(node.schedule_id).ndim != 0:
+            schedule_id = fallback_id
+        for stage in range(envelope.shape[0]):
+            difference = envelope[stage] - gram[stage]
+            difference = 0.5 * (difference + difference.T)
+            eigenvalue = float(np.linalg.eigvalsh(difference)[0])
+            if eigenvalue < worst:
+                worst = eigenvalue
+                worst_id = schedule_id
+                worst_stage = stage
+    return EnvelopeCheck(worst >= -tol, worst, worst_id, worst_stage)
+
+
+def repair_envelope_roundoff(
+    metric: MetricBlocks,
+    nodes: Iterable[NodeRows],
+    *,
+    tol: float = 1e-9,
+    relative_margin: float = 1e-10,
+) -> MetricBlocks:
+    nodes = _nodes_tuple(nodes)
+    envelope = np.array(
+        jax.device_get(assemble_metric(metric)), dtype=np.float64, copy=True
+    )
+    grams = [
+        np.asarray(jax.device_get(assemble_metric(exact_gram_metric(node))), dtype=np.float64)
+        for node in nodes
+    ]
+    for stage in range(envelope.shape[0]):
+        stage_worst = min(
+            float(np.linalg.eigvalsh(0.5 * (
+                envelope[stage] - gram[stage]
+                + (envelope[stage] - gram[stage]).T
+            ))[0])
+            for gram in grams
+        )
+        if stage_worst < -tol:
+            raise InvalidEnvelopeError(
+                f"envelope misses stage {stage}: lambda_min={stage_worst:.3e}"
+            )
+        spectral_scale = max(float(np.linalg.norm(envelope[stage], ord=2)), 1.0)
+        delta = max(0.0, -stage_worst) + relative_margin * spectral_scale
+        envelope[stage] = 0.5 * (envelope[stage] + envelope[stage].T)
+        margin_eye = np.eye(envelope.shape[-1])
+        if stage == envelope.shape[0] - 1:
+            margin_eye[metric.Exx.shape[-1]:, :] = 0.0
+            margin_eye[:, metric.Exx.shape[-1]:] = 0.0
+        envelope[stage] += delta * margin_eye
+    return split_metric(jnp.asarray(envelope, dtype=metric.Exx.dtype), metric.Exx.shape[-1])
+
+
+def envelope_trace_ratio(metric: MetricBlocks, rows: NodeRows) -> float:
+    numerator = float(np.trace(np.asarray(assemble_metric(metric)), axis1=-2, axis2=-1).sum())
+    denominator = float(
+        np.trace(
+            np.asarray(assemble_metric(exact_gram_metric(rows))), axis1=-2, axis2=-1
+        ).sum()
+    )
+    return numerator / max(denominator, np.finfo(np.float64).eps)
+
+
+def metric_factor_signature(
+    base: BaseQP,
+    metric: MetricBlocks,
+    rho: float,
+    scaling: FamilyScaling | None = None,
+) -> str:
+    digest = hashlib.sha256()
+    arrays = [
+        base.Q, base.R, base.M, base.A, base.B,
+        metric.Exx, metric.Euu, metric.Exu,
+    ]
+    if scaling is not None:
+        arrays.extend([scaling.Sx, scaling.Su, scaling.row_scale, scaling.objective_scale])
+    for value in arrays:
+        host = np.ascontiguousarray(np.asarray(jax.device_get(value)))
+        digest.update(str(host.shape).encode("ascii"))
+        digest.update(host.dtype.str.encode("ascii"))
+        digest.update(host.tobytes())
+    digest.update(np.asarray(rho, dtype=np.float64).tobytes())
+    return digest.hexdigest()
+
+
+def _variable_magnitudes(
+    base: BaseQP,
+    nodes: Sequence[NodeRows],
+    sx: np.ndarray,
+    su: np.ndarray,
+) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    Q = np.asarray(base.Q) * sx[None, :, None] * sx[None, None, :]
+    R = np.asarray(base.R) * su[None, :, None] * su[None, None, :]
+    M = np.asarray(base.M) * sx[None, :, None] * su[None, None, :]
+    A = (
+        np.asarray(base.A)
+        * sx[None, None, :]
+        / sx[None, :, None]
+    )
+    x_mag = np.maximum(np.max(np.abs(Q), axis=(0, 2)), np.max(np.abs(Q), axis=(0, 1)))
+    x_mag = np.maximum(x_mag, np.max(np.abs(M), axis=(0, 2)))
+
+    u_mag = np.maximum(np.max(np.abs(R), axis=(0, 2)), np.max(np.abs(R), axis=(0, 1)))
+    u_mag = np.maximum(u_mag, np.max(np.abs(M), axis=(0, 1)))
+
+    for node in nodes:
+        active = np.asarray(node.active, dtype=bool)
+        C = np.where(active[..., None], np.asarray(node.C) * sx, 0.0)
+        D = np.where(active[..., None], np.asarray(node.D) * su, 0.0)
+        x_mag = np.maximum(x_mag, np.max(np.abs(C), axis=(0, 1)))
+        u_mag = np.maximum(u_mag, np.max(np.abs(D), axis=(0, 1)))
+
+    dynamics_row = np.maximum(np.max(np.abs(A), axis=(0, 2)), 1e-12)
+    dynamics_column = np.maximum(np.max(np.abs(A), axis=(0, 1)), 1e-12)
+    dynamics_balance = np.sqrt(dynamics_row / dynamics_column)
+    return (
+        np.maximum(x_mag, 1e-12),
+        np.maximum(u_mag, 1e-12),
+        dynamics_balance,
+    )
+
+
+def build_family_ruiz_scaling(
+    base: BaseQP,
+    nodes: Iterable[NodeRows],
+    iterations: int = 5,
+) -> FamilyScaling:
+    """Build one conservative diagonal equilibration for an entire family."""
+    validate_base_qp(base)
+    nodes = _nodes_tuple(nodes)
+    for node in nodes:
+        validate_node_rows(base, node)
+    nx = base.Q.shape[-1]
+    nu = base.R.shape[-1]
+    sx = np.ones(nx, dtype=np.float64)
+    su = np.ones(nu, dtype=np.float64)
+    for _ in range(iterations):
+        x_mag, u_mag, dynamics_balance = _variable_magnitudes(
+            base, nodes, sx, su
+        )
+        x_update = np.clip(
+            dynamics_balance / np.sqrt(x_mag), 0.1, 10.0
+        )
+        u_update = np.clip(1.0 / np.sqrt(u_mag), 0.1, 10.0)
+        sx = np.clip(sx * x_update, 1e-8, 1e8)
+        su = np.clip(su * u_update, 1e-8, 1e8)
+        if max(np.max(np.abs(np.log(x_update))), np.max(np.abs(np.log(u_update)))) < 1e-3:
+            break
+
+    T = base.A.shape[0]
+    m_cap = nodes[0].C.shape[1]
+    row_norm = np.zeros((T + 1, m_cap), dtype=np.float64)
+    for node in nodes:
+        if node.C.shape[1] != m_cap:
+            raise ValueError("all family nodes must use the same m_cap")
+        active = np.asarray(node.active, dtype=bool)
+        C = np.asarray(node.C) * sx
+        D = np.asarray(node.D) * su
+        norm = np.sqrt(np.sum(C * C, axis=-1) + np.sum(D * D, axis=-1))
+        row_norm = np.maximum(row_norm, np.where(active, norm, 0.0))
+    row_scale = np.ones_like(row_norm)
+    nonzero = row_norm > 1e-12
+    row_scale[nonzero] = np.clip(1.0 / row_norm[nonzero], 1e-6, 1e6)
+    return FamilyScaling(
+        Sx=jnp.asarray(sx, dtype=base.Q.dtype),
+        Su=jnp.asarray(su, dtype=base.Q.dtype),
+        row_scale=jnp.asarray(row_scale, dtype=base.Q.dtype),
+        objective_scale=jnp.asarray(1.0, dtype=base.Q.dtype),
+    )
+
+
+def apply_base_scaling(base: BaseQP, scaling: FamilyScaling) -> BaseQP:
+    sx = scaling.Sx
+    su = scaling.Su
+    gamma = scaling.objective_scale
+    return BaseQP(
+        Q=gamma * base.Q * sx[None, :, None] * sx[None, None, :],
+        q=gamma * base.q * sx[None, :],
+        R=gamma * base.R * su[None, :, None] * su[None, None, :],
+        r=gamma * base.r * su[None, :],
+        M=gamma * base.M * sx[None, :, None] * su[None, None, :],
+        A=base.A * sx[None, None, :] / sx[None, :, None],
+        B=base.B * su[None, None, :] / sx[None, :, None],
+        c=base.c / sx[None, :],
+    )
+
+
+def apply_node_scaling(rows: NodeRows, scaling: FamilyScaling) -> NodeRows:
+    row_scale = scaling.row_scale
+    return NodeRows(
+        C=rows.C * scaling.Sx[None, None, :] * row_scale[..., None],
+        D=rows.D * scaling.Su[None, None, :] * row_scale[..., None],
+        lb=rows.lb * row_scale,
+        ub=rows.ub * row_scale,
+        active=rows.active,
+        schedule_id=rows.schedule_id,
+    )
+
+
+def apply_family_scaling(
+    base: BaseQP,
+    nodes: Iterable[NodeRows],
+    scaling: FamilyScaling,
+) -> tuple[BaseQP, tuple[NodeRows, ...]]:
+    return apply_base_scaling(base, scaling), tuple(
+        apply_node_scaling(node, scaling) for node in nodes
+    )
+
+
+def scale_state(state: MapsState, scaling: FamilyScaling) -> MapsState:
+    return MapsState(
+        x=state.x / scaling.Sx[None, :],
+        u=state.u / scaling.Su[None, :],
+        w=state.w * scaling.row_scale,
+        y=state.y / scaling.row_scale,
+    )
+
+
+def unscale_state(state: MapsState, scaling: FamilyScaling) -> MapsState:
+    return MapsState(
+        x=state.x * scaling.Sx[None, :],
+        u=state.u * scaling.Su[None, :],
+        w=state.w / scaling.row_scale,
+        y=state.y * scaling.row_scale,
+    )
+
+
+def unscale_result(result: MapsResult, scaling: FamilyScaling) -> MapsResult:
+    state = unscale_state(
+        MapsState(result.x, result.u, result.w, result.y), scaling
+    )
+    objective_scale = scaling.objective_scale
+    return result._replace(
+        x=state.x,
+        u=state.u,
+        w=state.w,
+        y=state.y,
+        objective=result.objective / objective_scale,
+    )
+
+
+def _factor_jitter(
+    base: BaseQP,
+    metric: MetricBlocks,
+    rho: float,
+    jitter_max: float,
+) -> float:
+    R_pad = np.concatenate(
+        [np.asarray(base.R), np.zeros((1,) + base.R.shape[1:], dtype=np.asarray(base.R).dtype)],
+        axis=0,
+    )
+    Euu = np.asarray(metric.Euu)
+    control_blocks = R_pad[:-1] + float(rho) * Euu[:-1]
+    minimum = min(
+        float(np.linalg.eigvalsh(0.5 * (block + block.T))[0])
+        for block in control_blocks
+    )
+    target = 1e-10 * max(1.0, float(np.max(np.abs(control_blocks))))
+    jitter = max(0.0, target - minimum)
+    if jitter > jitter_max:
+        raise NumericalFactorError(
+            f"required control jitter {jitter:.3e} exceeds {jitter_max:.3e}"
+        )
+    return jitter
+
+
+def build_metric_factor(
+    base: BaseQP,
+    metric: MetricBlocks,
+    rho: float,
+    *,
+    jitter_max: float = 1e-6,
+) -> MetricFactor:
+    validate_base_qp(base)
+    arrays = [base.Q, base.q, base.R, base.r, base.M, base.A, base.B, base.c]
+    arrays.extend([metric.Exx, metric.Euu, metric.Exu])
+    if not all(np.all(np.isfinite(np.asarray(value))) for value in arrays):
+        raise NumericalFactorError("base QP and metric must contain finite values")
+    jitter = _factor_jitter(base, metric, rho, jitter_max)
+    factor = precompute_metric_factors(
+        base.Q,
+        base.q,
+        base.R,
+        base.r,
+        base.M,
+        base.A,
+        base.B,
+        base.c,
+        metric.Exx,
+        metric.Euu,
+        metric.Exu,
+        rho,
+        jitter=jitter,
+    )
+    if not np.all(np.isfinite(np.asarray(jax.device_get(factor.control_cholesky)))):
+        raise NumericalFactorError("control Schur Cholesky is not finite")
+    return factor
+
+
+def build_factor_ladder(
+    base: BaseQP,
+    metric: MetricBlocks,
+    cfg: MapsConfig,
+) -> tuple[MetricFactor, ...]:
+    return tuple(
+        build_metric_factor(base, metric, rho, jitter_max=cfg.jitter_max)
+        for rho in cfg.rho_ladder
+    )
+
+
+def _pad_r(base: BaseQP) -> Array:
+    return jnp.pad(base.r, ((0, 1), (0, 0)))
+
+
+def initialize_maps_state(
+    base: BaseQP,
+    rows: NodeRows,
+    *,
+    x: Array | None = None,
+    u: Array | None = None,
+) -> MapsState:
+    T = base.A.shape[0]
+    nu = base.R.shape[-1]
+    if u is None:
+        u = jnp.zeros((T + 1, nu), dtype=base.Q.dtype)
+    elif u.shape == (T, nu):
+        u = jnp.pad(u, ((0, 1), (0, 0)))
+    if x is None:
+        def rollout_step(x_t, inputs):
+            A_t, B_t, c_t, u_t = inputs
+            x_next = A_t @ x_t + B_t @ u_t + c_t
+            return x_next, x_next
+
+        _, tail = lax.scan(
+            rollout_step,
+            base.c[0],
+            (base.A, base.B, base.c[1:], u[:-1]),
+        )
+        x = jnp.concatenate([base.c[0][None, :], tail], axis=0)
+    g = apply_rows(rows, x, u)
+    projected = jnp.clip(g, rows.lb, rows.ub)
+    w = jnp.where(rows.active, projected, 0.0)
+    y = jnp.zeros_like(w)
+    return MapsState(x=x, u=u, w=w, y=y)
+
+
+def semi_proximal_linear_terms(
+    base: BaseQP,
+    rows: NodeRows,
+    metric: MetricBlocks,
+    state: MapsState,
+    rho: Array,
+) -> tuple[Array, Array]:
+    g_previous = apply_rows(rows, state.x, state.u)
+    shifted = jnp.where(rows.active, g_previous + state.y - state.w, 0.0)
+    row_x, row_u = row_adjoint(rows, shifted)
+    metric_x, metric_u = metric_apply(metric, state.x, state.u)
+    q_linear = base.q + rho * row_x - rho * metric_x
+    r_linear = _pad_r(base) + rho * row_u - rho * metric_u
+    return q_linear, r_linear
+
+
+def _masked_inf_norm(value: Array, mask: Array) -> Array:
+    return jnp.max(jnp.where(mask, jnp.abs(value), 0.0))
+
+
+def _maps_residuals(
+    rows: NodeRows,
+    metric: MetricBlocks,
+    previous: MapsState,
+    current: MapsState,
+    rho: Array,
+    eps_abs: float,
+    eps_rel: float,
+) -> MapsIterationInfo:
+    g = apply_rows(rows, current.x, current.u)
+    primal = _masked_inf_norm(g - current.w, rows.active)
+
+    delta_x = current.x - previous.x
+    delta_u = current.u - previous.u
+    delta_w = current.w - previous.w
+    metric_x, metric_u = metric_apply(metric, delta_x, delta_u)
+    row_delta = apply_rows(rows, delta_x, delta_u)
+    gram_x, gram_u = row_adjoint(rows, row_delta)
+    w_x, w_u = row_adjoint(rows, delta_w)
+    dual_x = rho * (w_x + metric_x - gram_x)
+    dual_u = rho * (w_u + metric_u - gram_u)
+    dual = jnp.maximum(jnp.max(jnp.abs(dual_x)), jnp.max(jnp.abs(dual_u)))
+
+    g_norm = _masked_inf_norm(g, rows.active)
+    w_norm = _masked_inf_norm(current.w, rows.active)
+    dual_y_x, dual_y_u = row_adjoint(rows, rho * current.y)
+    dual_scale = jnp.maximum(
+        jnp.max(jnp.abs(dual_y_x)), jnp.max(jnp.abs(dual_y_u))
+    )
+    eps_primal = eps_abs + eps_rel * jnp.maximum(g_norm, w_norm)
+    eps_dual = eps_abs + eps_rel * dual_scale
+    finite = jnp.logical_and(
+        jnp.all(jnp.isfinite(current.x)),
+        jnp.logical_and(
+            jnp.all(jnp.isfinite(current.u)),
+            jnp.logical_and(
+                jnp.all(jnp.isfinite(current.w)),
+                jnp.logical_and(
+                    jnp.all(jnp.isfinite(current.y)),
+                    jnp.logical_and(jnp.isfinite(primal), jnp.isfinite(dual)),
+                ),
+            ),
+        ),
+    )
+    return MapsIterationInfo(primal, dual, eps_primal, eps_dual, finite)
+
+
+def maps_iteration(
+    base: BaseQP,
+    rows: NodeRows,
+    metric: MetricBlocks,
+    factor: MetricFactor,
+    state: MapsState,
+    cfg: MapsConfig,
+) -> tuple[MapsState, MapsIterationInfo]:
+    q_linear, r_linear = semi_proximal_linear_terms(
+        base, rows, metric, state, factor.rho
+    )
+    x_new, u_new, _ = solve_affine_with_metric_factors(
+        factor, q_linear, r_linear
+    )
+    g_new = apply_rows(rows, x_new, u_new)
+    projected = jnp.clip(g_new + state.y, rows.lb, rows.ub)
+    w_new = jnp.where(rows.active, projected, 0.0)
+    y_new = jnp.where(rows.active, state.y + g_new - w_new, 0.0)
+    new_state = MapsState(x=x_new, u=u_new, w=w_new, y=y_new)
+    info = _maps_residuals(
+        rows,
+        metric,
+        state,
+        new_state,
+        factor.rho,
+        cfg.eps_abs,
+        cfg.eps_rel,
+    )
+    return new_state, info
+
+
+def quadratic_objective(base: BaseQP, x: Array, u: Array) -> Array:
+    stage_u = u[:-1]
+    state_cost = 0.5 * jnp.einsum("ti,tij,tj->", x, base.Q, x)
+    state_linear = jnp.einsum("ti,ti->", base.q, x)
+    control_cost = 0.5 * jnp.einsum("ti,tij,tj->", stage_u, base.R, stage_u)
+    control_linear = jnp.einsum("ti,ti->", base.r, stage_u)
+    cross = jnp.einsum("ti,tij,tj->", x[:-1], base.M, stage_u)
+    return state_cost + state_linear + control_cost + control_linear + cross
+
+
+def solve_maps_node(
+    cfg: MapsConfig,
+    base: BaseQP,
+    rows: NodeRows,
+    metric: MetricBlocks,
+    factor: MetricFactor,
+    initial_state: MapsState | None = None,
+    *,
+    iteration_limit: int | None = None,
+    screened: bool = False,
+) -> MapsResult:
+    limit = cfg.max_iterations if iteration_limit is None else iteration_limit
+    state0 = initialize_maps_state(base, rows) if initial_state is None else initial_state
+    finite0 = (
+        jnp.all(jnp.isfinite(state0.x))
+        & jnp.all(jnp.isfinite(state0.u))
+        & jnp.all(jnp.isfinite(state0.w))
+        & jnp.all(jnp.isfinite(state0.y))
+    )
+    scalar_inf = jnp.asarray(jnp.inf, dtype=base.Q.dtype)
+
+    def body(carry):
+        iteration, state, _, _, _, _, _, _ = carry
+        new_state, info = maps_iteration(base, rows, metric, factor, state, cfg)
+        converged = (
+            (info.primal_residual <= info.eps_primal)
+            & (info.dual_residual <= info.eps_dual)
+            & info.finite
+        )
+        return (
+            iteration + 1,
+            new_state,
+            info.primal_residual,
+            info.dual_residual,
+            info.eps_primal,
+            info.eps_dual,
+            info.finite,
+            converged,
+        )
+
+    def condition(carry):
+        iteration, _, _, _, _, _, finite, converged = carry
+        return (iteration < limit) & finite & ~converged
+
+    initial = (
+        jnp.asarray(0, dtype=jnp.int32),
+        state0,
+        scalar_inf,
+        scalar_inf,
+        scalar_inf,
+        scalar_inf,
+        finite0,
+        jnp.asarray(False),
+    )
+    output = lax.while_loop(condition, body, initial)
+    iterations, state, primal, dual, _, _, finite, converged = output
+    if screened:
+        status = jnp.where(
+            finite,
+            jnp.asarray(MapsStatus.SCREENED, dtype=jnp.int32),
+            jnp.asarray(MapsStatus.UNKNOWN_NUMERICAL, dtype=jnp.int32),
+        )
+    else:
+        status = jnp.where(
+            ~finite,
+            jnp.asarray(MapsStatus.UNKNOWN_NUMERICAL, dtype=jnp.int32),
+            jnp.where(
+                converged,
+                jnp.asarray(MapsStatus.QP_CONVERGED, dtype=jnp.int32),
+                jnp.asarray(MapsStatus.MAX_ITER, dtype=jnp.int32),
+            ),
+        )
+    objective = jnp.where(
+        finite,
+        quadratic_objective(base, state.x, state.u),
+        jnp.asarray(jnp.inf, dtype=base.Q.dtype),
+    )
+    return MapsResult(
+        x=state.x,
+        u=state.u,
+        w=state.w,
+        y=state.y,
+        iterations=iterations,
+        primal_residual=primal,
+        dual_residual=dual,
+        status=status,
+        objective=objective,
+    )
+
+
+def stack_nodes(nodes: Iterable[NodeRows]) -> NodeRows:
+    nodes = _nodes_tuple(nodes)
+    return NodeRows(
+        C=jnp.stack([node.C for node in nodes]),
+        D=jnp.stack([node.D for node in nodes]),
+        lb=jnp.stack([node.lb for node in nodes]),
+        ub=jnp.stack([node.ub for node in nodes]),
+        active=jnp.stack([node.active for node in nodes]),
+        schedule_id=jnp.asarray([node.schedule_id for node in nodes], dtype=jnp.int32),
+    )
+
+
+def build_maps_batch_kernel(
+    cfg: MapsConfig,
+    *,
+    iteration_limit: int | None = None,
+    screened: bool = False,
+):
+    solve_one = lambda base, rows, metric, factor: solve_maps_node(
+        cfg,
+        base,
+        rows,
+        metric,
+        factor,
+        iteration_limit=iteration_limit,
+        screened=screened,
+    )
+    return jax.jit(
+        jax.vmap(solve_one, in_axes=(None, 0, None, None))
+    )
+
+
+def rescale_scaled_dual(y: Array, old_rho: float, new_rho: float) -> Array:
+    if old_rho <= 0.0 or new_rho <= 0.0:
+        raise ValueError("rho values must be positive")
+    return (old_rho / new_rho) * y
+
+
+def _rho_destination(
+    current: int,
+    primal_residual: float,
+    dual_residual: float,
+    cfg: MapsConfig,
+) -> int:
+    if primal_residual > cfg.rho_balance * max(dual_residual, 1e-30):
+        return min(current + 1, len(cfg.rho_ladder) - 1)
+    if dual_residual > cfg.rho_balance * max(primal_residual, 1e-30):
+        return max(current - 1, 0)
+    return current
+
+
+def solve_maps_with_rho_ladder(
+    cfg: MapsConfig,
+    base: BaseQP,
+    rows: NodeRows,
+    metric: MetricBlocks,
+    factors: Sequence[MetricFactor],
+    initial_state: MapsState | None = None,
+) -> tuple[MapsResult, int, int]:
+    """Run fixed quanta with bounded migrations between prefactored rhos."""
+    if len(factors) != len(cfg.rho_ladder):
+        raise ValueError("factor ladder does not match rho_ladder")
+    bucket = min(
+        range(len(cfg.rho_ladder)),
+        key=lambda index: abs(np.log(cfg.rho_ladder[index])),
+    )
+    state = initialize_maps_state(base, rows) if initial_state is None else initial_state
+    total_iterations = 0
+    migrations = 0
+    last_result = None
+    while total_iterations < cfg.max_iterations:
+        quantum = min(cfg.quantum, cfg.max_iterations - total_iterations)
+        last_result = solve_maps_node(
+            cfg,
+            base,
+            rows,
+            metric,
+            factors[bucket],
+            state,
+            iteration_limit=quantum,
+        )
+        used = int(np.asarray(jax.device_get(last_result.iterations)))
+        total_iterations += used
+        state = MapsState(last_result.x, last_result.u, last_result.w, last_result.y)
+        status = MapsStatus(int(np.asarray(jax.device_get(last_result.status))))
+        if status in (MapsStatus.QP_CONVERGED, MapsStatus.UNKNOWN_NUMERICAL):
+            return last_result._replace(
+                iterations=jnp.asarray(total_iterations, dtype=jnp.int32)
+            ), bucket, migrations
+        if used == 0:
+            break
+        primal = float(np.asarray(jax.device_get(last_result.primal_residual)))
+        dual = float(np.asarray(jax.device_get(last_result.dual_residual)))
+        destination = _rho_destination(bucket, primal, dual, cfg)
+        if destination != bucket and migrations < cfg.max_rho_migrations:
+            state = state._replace(
+                y=rescale_scaled_dual(
+                    state.y, cfg.rho_ladder[bucket], cfg.rho_ladder[destination]
+                )
+            )
+            bucket = destination
+            migrations += 1
+    assert last_result is not None
+    return last_result._replace(
+        iterations=jnp.asarray(total_iterations, dtype=jnp.int32),
+        status=jnp.asarray(MapsStatus.MAX_ITER, dtype=jnp.int32),
+    ), bucket, migrations
+
+
+def exact_polish(
+    cfg: MapsConfig,
+    base: BaseQP,
+    rows: NodeRows,
+    warm_start: MapsState | MapsResult | None = None,
+    *,
+    rho: float = 1.0,
+) -> MapsResult:
+    metric = exact_gram_metric(rows)
+    check = verify_envelope(metric, (rows,), cfg.psd_tol)
+    if not check.valid:
+        raise InvalidEnvelopeError(
+            f"exact Gram failed PSD verification: {check.worst_eigenvalue:.3e}"
+        )
+    factor = build_metric_factor(base, metric, rho, jitter_max=cfg.jitter_max)
+    if isinstance(warm_start, MapsResult):
+        state = MapsState(
+            warm_start.x, warm_start.u, warm_start.w, warm_start.y
+        )
+    else:
+        state = warm_start
+    polish_cfg = replace(cfg, max_iterations=cfg.polish_iterations)
+    return solve_maps_node(polish_cfg, base, rows, metric, factor, state)
+
+
+def validate_qp_result(
+    base: BaseQP,
+    rows: NodeRows,
+    result: MapsResult,
+    tolerance: float = 1e-5,
+) -> QPValidation:
+    x = np.asarray(jax.device_get(result.x), dtype=np.float64)
+    u = np.asarray(jax.device_get(result.u), dtype=np.float64)
+    finite = bool(np.all(np.isfinite(x)) and np.all(np.isfinite(u)))
+    if not finite:
+        return QPValidation(False, False, np.inf, np.inf, np.inf)
+    initial = float(np.max(np.abs(x[0] - np.asarray(base.c[0]))))
+    predicted = (
+        np.einsum("tij,tj->ti", np.asarray(base.A), x[:-1])
+        + np.einsum("tij,tj->ti", np.asarray(base.B), u[:-1])
+        + np.asarray(base.c[1:])
+    )
+    dynamics = float(np.max(np.abs(x[1:] - predicted)))
+    g = np.asarray(jax.device_get(apply_rows(rows, result.x, result.u)))
+    active = np.asarray(rows.active, dtype=bool)
+    lower = np.maximum(np.asarray(rows.lb) - g, 0.0)
+    upper = np.maximum(g - np.asarray(rows.ub), 0.0)
+    constraint = float(np.max(np.where(active, np.maximum(lower, upper), 0.0)))
+    valid = initial <= tolerance and dynamics <= tolerance and constraint <= tolerance
+    return QPValidation(valid, True, initial, dynamics, constraint)
+
+
+def mark_validated(result: MapsResult, validation: QPValidation) -> MapsResult:
+    if not validation.valid:
+        return result
+    if MapsStatus(int(np.asarray(jax.device_get(result.status)))) != MapsStatus.QP_CONVERGED:
+        return result
+    return result._replace(
+        status=jnp.asarray(MapsStatus.VALIDATED_FEASIBLE, dtype=jnp.int32)
+    )
+
+
+def exact_top_k_polish(
+    cfg: MapsConfig,
+    base: BaseQP,
+    nodes: Sequence[NodeRows],
+    screened: MapsResult,
+    *,
+    k: int = 4,
+    rho: float = 1.0,
+) -> tuple[PolishedCandidate, ...]:
+    """Polish only the best screen lanes and validate in original units."""
+    if k <= 0:
+        raise ValueError("k must be positive")
+    if screened.objective.ndim != 1 or screened.objective.shape[0] != len(nodes):
+        raise ValueError("screened results and nodes must have matching batch size")
+    objective = np.asarray(jax.device_get(screened.objective), dtype=np.float64)
+    primal = np.asarray(jax.device_get(screened.primal_residual), dtype=np.float64)
+    dual = np.asarray(jax.device_get(screened.dual_residual), dtype=np.float64)
+    finite = np.isfinite(objective) & np.isfinite(primal) & np.isfinite(dual)
+    score = np.where(finite, objective + 1e3 * (primal + dual), np.inf)
+    selected = np.argsort(score, kind="stable")[: min(k, len(nodes))]
+
+    polished: list[PolishedCandidate] = []
+    for index in selected:
+        if not finite[index]:
+            continue
+        warm_start = MapsState(
+            screened.x[index],
+            screened.u[index],
+            screened.w[index],
+            screened.y[index],
+        )
+        result = exact_polish(cfg, base, nodes[index], warm_start, rho=rho)
+        validation = validate_qp_result(
+            base, nodes[index], result, tolerance=cfg.original_tolerance
+        )
+        result = mark_validated(result, validation)
+        polished.append(
+            PolishedCandidate(
+                schedule_id=int(np.asarray(jax.device_get(nodes[index].schedule_id))),
+                result=result,
+                validation=validation,
+            )
+        )
+    return tuple(polished)
+
+
+def select_validated_incumbent(
+    candidates: Sequence[PolishedCandidate],
+) -> PolishedCandidate | None:
+    valid = [
+        candidate
+        for candidate in candidates
+        if MapsStatus(int(np.asarray(jax.device_get(candidate.result.status))))
+        == MapsStatus.VALIDATED_FEASIBLE
+    ]
+    if not valid:
+        return None
+    return min(
+        valid,
+        key=lambda candidate: float(
+            np.asarray(jax.device_get(candidate.result.objective))
+        ),
+    )
+
+
+def family_active_count_signature(rows: NodeRows) -> tuple[int, ...]:
+    counts = np.sum(np.asarray(rows.active, dtype=np.int32), axis=1)
+    return tuple((counts // 2).tolist())
+
+
+def partition_by_active_count(
+    nodes: Iterable[NodeRows],
+    max_families: int = 4,
+) -> tuple[tuple[NodeRows, ...], ...]:
+    nodes = _nodes_tuple(nodes)
+    if max_families <= 0:
+        raise ValueError("max_families must be positive")
+    ordered = sorted(
+        nodes,
+        key=lambda node: int(np.sum(np.asarray(node.active, dtype=np.int32))),
+    )
+    family_count = min(max_families, len(ordered))
+    splits = np.array_split(np.asarray(ordered, dtype=object), family_count)
+    return tuple(tuple(split.tolist()) for split in splits if len(split))
+
+
+def segment_point_distance(start: Array, end: Array, point: Array) -> float:
+    start = np.asarray(start, dtype=np.float64)
+    end = np.asarray(end, dtype=np.float64)
+    point = np.asarray(point, dtype=np.float64)
+    direction = end - start
+    denominator = float(direction @ direction)
+    if denominator <= np.finfo(np.float64).eps:
+        return float(np.linalg.norm(start - point))
+    alpha = float(np.clip((point - start) @ direction / denominator, 0.0, 1.0))
+    return float(np.linalg.norm(start + alpha * direction - point))
+
+
+def validate_circle_trajectory(
+    x: Array,
+    circles: Sequence[tuple[Sequence[float], float]],
+    *,
+    position_indices: tuple[int, int] = (0, 1),
+    tolerance: float = 1e-6,
+) -> CircleValidation:
+    position = np.asarray(jax.device_get(x))[:, position_indices]
+    knot_clearance = np.inf
+    segment_clearance = np.inf
+    for center_value, radius in circles:
+        center = np.asarray(center_value, dtype=np.float64)
+        knot_clearance = min(
+            knot_clearance,
+            float(np.min(np.linalg.norm(position - center[None, :], axis=1) - radius)),
+        )
+        for start, end in zip(position[:-1], position[1:]):
+            segment_clearance = min(
+                segment_clearance,
+                segment_point_distance(start, end, center) - radius,
+            )
+    if not circles:
+        knot_clearance = segment_clearance = np.inf
+    valid = knot_clearance >= -tolerance and segment_clearance >= -tolerance
+    return CircleValidation(valid, knot_clearance, segment_clearance)
+
+
+def linearize_circle_rows(
+    anchor_x: Array,
+    circles: Sequence[tuple[Sequence[float], float]],
+    *,
+    nx: int,
+    nu: int,
+    m_cap: int,
+    margin: float = 0.0,
+    position_indices: tuple[int, int] = (0, 1),
+    fallback_side: float = 1.0,
+    schedule_id: int = 0,
+) -> NodeRows:
+    anchor = np.asarray(jax.device_get(anchor_x), dtype=np.float64)
+    T_plus_one = anchor.shape[0]
+    if len(circles) > m_cap:
+        raise ValueError("circle count exceeds m_cap")
+    C = np.zeros((T_plus_one, m_cap, nx), dtype=anchor.dtype)
+    D = np.zeros((T_plus_one, m_cap, nu), dtype=anchor.dtype)
+    lb = np.full((T_plus_one, m_cap), -np.inf, dtype=anchor.dtype)
+    ub = np.full((T_plus_one, m_cap), np.inf, dtype=anchor.dtype)
+    active = np.zeros((T_plus_one, m_cap), dtype=bool)
+    for slot, (center_value, radius) in enumerate(circles):
+        center = np.asarray(center_value, dtype=np.float64)
+        for stage in range(T_plus_one):
+            displacement = anchor[stage, position_indices] - center
+            norm = float(np.linalg.norm(displacement))
+            if norm < 1e-6:
+                displacement = np.asarray([0.0, fallback_side], dtype=np.float64)
+                norm = 1.0
+            normal = displacement / norm
+            C[stage, slot, position_indices[0]] = normal[0]
+            C[stage, slot, position_indices[1]] = normal[1]
+            lb[stage, slot] = float(radius + margin + normal @ center)
+            active[stage, slot] = True
+    dtype = anchor_x.dtype
+    return NodeRows(
+        C=jnp.asarray(C, dtype=dtype),
+        D=jnp.asarray(D, dtype=dtype),
+        lb=jnp.asarray(lb, dtype=dtype),
+        ub=jnp.asarray(ub, dtype=dtype),
+        active=jnp.asarray(active),
+        schedule_id=jnp.asarray(schedule_id, dtype=jnp.int32),
+    )
+
+
+def merge_rows(
+    parts: Sequence[NodeRows],
+    *,
+    m_cap: int,
+    schedule_id: int,
+) -> NodeRows:
+    if not parts:
+        raise ValueError("at least one row part is required")
+    T_plus_one = parts[0].C.shape[0]
+    nx = parts[0].C.shape[-1]
+    nu = parts[0].D.shape[-1]
+    dtype = parts[0].C.dtype
+    C = np.zeros((T_plus_one, m_cap, nx), dtype=np.asarray(parts[0].C).dtype)
+    D = np.zeros((T_plus_one, m_cap, nu), dtype=np.asarray(parts[0].D).dtype)
+    lb = np.full((T_plus_one, m_cap), -np.inf, dtype=np.asarray(parts[0].lb).dtype)
+    ub = np.full((T_plus_one, m_cap), np.inf, dtype=np.asarray(parts[0].ub).dtype)
+    active = np.zeros((T_plus_one, m_cap), dtype=bool)
+    for stage in range(T_plus_one):
+        cursor = 0
+        for part in parts:
+            mask = np.asarray(part.active[stage], dtype=bool)
+            count = int(np.sum(mask))
+            if cursor + count > m_cap:
+                raise ValueError(f"active rows at stage {stage} exceed m_cap")
+            if count:
+                destination = slice(cursor, cursor + count)
+                C[stage, destination] = np.asarray(part.C[stage])[mask]
+                D[stage, destination] = np.asarray(part.D[stage])[mask]
+                lb[stage, destination] = np.asarray(part.lb[stage])[mask]
+                ub[stage, destination] = np.asarray(part.ub[stage])[mask]
+                active[stage, destination] = True
+                cursor += count
+    return NodeRows(
+        C=jnp.asarray(C, dtype=dtype),
+        D=jnp.asarray(D, dtype=dtype),
+        lb=jnp.asarray(lb, dtype=dtype),
+        ub=jnp.asarray(ub, dtype=dtype),
+        active=jnp.asarray(active),
+        schedule_id=jnp.asarray(schedule_id, dtype=jnp.int32),
+    )
