@@ -32,11 +32,28 @@ conda run -n bnb python experiments/maps_rss_mvp.py \
   --output-npz /tmp/maps_rss_mvp.npz
 ```
 
+Run the fixed formal MVP configuration:
+
+```bash
+conda run -n bnb python experiments/maps_rss_mvp.py \
+  --scene all \
+  --T 32 \
+  --batch-size 32 \
+  --output-csv /tmp/maps_rss_mvp.csv \
+  --output-npz /tmp/maps_rss_mvp.npz
+```
+
 The experiment reports compile, scaling/envelope, factor, steady iteration,
-validation, and total time separately. A `SCREENED` or `MAX_ITER` lane never
-becomes an incumbent. The current milestone is an FP64 algorithm MVP; blocked
-panel PAS, device compaction, and the full anytime STL producer remain gated on
-the numerical crossover tests described in the implementation guide.
+validation, and total time separately. JIT is excluded from `total_ms`; the
+single-run `valid_rate` is one only when the batch produces at least one
+original-problem validated trajectory. A `SCREENED` or `MAX_ITER` lane never
+becomes an incumbent.
+
+The current GPU results and gate decision are recorded in
+[`new_idea/maps_rss_mvp_gpu_report.md`](new_idea/maps_rss_mvp_gpu_report.md).
+The FP64 numerical MVP crosses over at realistic batch sizes, but blocked panel
+PAS, device compaction, and the full anytime STL producer remain gated because
+three difficult scenes do not yet all improve time-to-first-valid by 2x.
 
 ## Legacy BNB Path
 
