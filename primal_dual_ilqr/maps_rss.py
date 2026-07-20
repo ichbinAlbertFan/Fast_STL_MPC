@@ -46,7 +46,8 @@ class MapsConfig:
     jitter_max: float = 1e-6
     ruiz_iterations: int = 5
     screen_iterations: int = 16
-    family_iterations: int = 100
+    screen_residual_weight: float = 1.0
+    family_iterations: int = 400
     polish_iterations: int = 400
     rho_balance: float = 10.0
     max_rho_migrations: int = 2
@@ -61,6 +62,8 @@ class MapsConfig:
             raise ValueError("iteration limits must be positive")
         if self.eps_abs <= 0.0 or self.eps_rel <= 0.0:
             raise ValueError("solver tolerances must be positive")
+        if self.screen_residual_weight < 0.0:
+            raise ValueError("screen_residual_weight must be nonnegative")
 
 
 @register_pytree_node_class
@@ -535,6 +538,16 @@ def _variable_magnitudes(
         active = np.asarray(node.active, dtype=bool)
         C = np.where(active[..., None], np.asarray(node.C) * sx, 0.0)
         D = np.where(active[..., None], np.asarray(node.D) * su, 0.0)
+        row_norm = np.sqrt(
+            np.sum(C * C, axis=-1) + np.sum(D * D, axis=-1)
+        )
+        inverse_norm = np.where(
+            active & (row_norm > 1e-12),
+            1.0 / np.maximum(row_norm, 1e-12),
+            0.0,
+        )
+        C = C * inverse_norm[..., None]
+        D = D * inverse_norm[..., None]
         x_mag = np.maximum(x_mag, np.max(np.abs(C), axis=(0, 1)))
         u_mag = np.maximum(u_mag, np.max(np.abs(D), axis=(0, 1)))
 
@@ -1159,7 +1172,11 @@ def exact_top_k_polish(
     primal = np.asarray(jax.device_get(screened.primal_residual), dtype=np.float64)
     dual = np.asarray(jax.device_get(screened.dual_residual), dtype=np.float64)
     finite = np.isfinite(objective) & np.isfinite(primal) & np.isfinite(dual)
-    score = np.where(finite, objective + 1e3 * (primal + dual), np.inf)
+    score = np.where(
+        finite,
+        objective + cfg.screen_residual_weight * (primal + dual),
+        np.inf,
+    )
     selected = np.argsort(score, kind="stable")[: min(k, len(nodes))]
 
     polished: list[PolishedCandidate] = []

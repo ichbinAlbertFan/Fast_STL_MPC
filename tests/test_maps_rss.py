@@ -307,6 +307,36 @@ def test_family_ruiz_round_trip_and_original_residual():
     assert validate_qp_result(ill_base, ill_rows, result, tolerance=2e-5).valid
 
 
+def test_family_ruiz_is_invariant_to_equivalent_row_units():
+    base = make_base(T=4)
+    rows = make_rows(base)
+    reference = build_family_ruiz_scaling(base, (rows,), iterations=6)
+    row_units = jnp.tile(jnp.array([[1e-4, 1e4, 1e-2]]), (5, 1))
+    unit_change = FamilyScaling(
+        Sx=jnp.ones(2),
+        Su=jnp.ones(1),
+        row_scale=row_units,
+        objective_scale=jnp.array(1.0),
+    )
+    rows_with_new_units = apply_node_scaling(rows, unit_change)
+    changed = build_family_ruiz_scaling(
+        base, (rows_with_new_units,), iterations=6
+    )
+
+    np.testing.assert_allclose(changed.Sx, reference.Sx, atol=1e-12, rtol=1e-12)
+    np.testing.assert_allclose(changed.Su, reference.Su, atol=1e-12, rtol=1e-12)
+    _, (reference_rows,) = apply_family_scaling(base, (rows,), reference)
+    _, (changed_rows,) = apply_family_scaling(
+        base, (rows_with_new_units,), changed
+    )
+    np.testing.assert_allclose(
+        changed_rows.C, reference_rows.C, atol=1e-10, rtol=1e-10
+    )
+    np.testing.assert_allclose(
+        changed_rows.D, reference_rows.D, atol=1e-10, rtol=1e-10
+    )
+
+
 def test_rho_migration_preserves_multiplier_and_is_bounded():
     y = jnp.array([[1.0, -2.0]])
     migrated = rescale_scaled_dual(y, 0.1, 10.0)

@@ -2,7 +2,7 @@ from __future__ import annotations
 
 import argparse
 import csv
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from itertools import product
 import json
 from pathlib import Path
@@ -26,6 +26,7 @@ from primal_dual_ilqr.maps_rss import (
     FamilyScaling,
     MapsConfig,
     MapsResult,
+    MapsState,
     MapsStatus,
     NodeRows,
     apply_base_scaling,
@@ -36,10 +37,9 @@ from primal_dual_ilqr.maps_rss import (
     build_maps_batch_kernel,
     build_metric_factor,
     exact_gram_metric,
-    exact_polish,
-    exact_top_k_polish,
-    mark_validated,
+    initialize_maps_state,
     repair_envelope_roundoff,
+    scale_state,
     solve_maps_node,
     stack_nodes,
     unscale_result,
@@ -78,6 +78,17 @@ class Scene:
     schedules: tuple[ScheduleSpec, ...]
     boxes: tuple[BoxObstacle, ...] = ()
     circles: tuple[tuple[tuple[float, float], float], ...] = ()
+
+
+@dataclass(frozen=True)
+class ValidationStats:
+    valid_indices: tuple[int, ...]
+    clearances: tuple[float, ...]
+    elapsed_ms: float
+    time_first_valid_ms: float
+
+
+VALIDATION_TOLERANCE = 2e-4
 
 
 RESULT_COLUMNS = (
@@ -344,17 +355,16 @@ def make_scene(name: str, T: int, batch_size: int, seed: int) -> Scene:
     )
     if name == "ill_scaled":
         row_pattern = jnp.asarray(
-            [0.1, 10.0, 0.3, 3.0] + [1.0] * 12, dtype=jnp.float64
+            [1e-3, 1e3, 1e-2, 1e2] + [1.0] * 12,
+            dtype=jnp.float64,
         )
         imposed = FamilyScaling(
-            Sx=jnp.asarray([0.02, 20.0, 0.1, 10.0]),
-            Su=jnp.asarray([5.0, 0.2]),
+            Sx=jnp.ones(4, dtype=jnp.float64),
+            Su=jnp.ones(2, dtype=jnp.float64),
             row_scale=jnp.tile(row_pattern[None, :], (T + 1, 1)),
             objective_scale=jnp.asarray(1.0),
         )
-        base = apply_base_scaling(base, imposed)
         nodes = tuple(apply_node_scaling(node, imposed) for node in nodes)
-        boxes = ()
     return Scene(name, base, nodes, schedules, boxes=boxes, circles=circles)
 
 
@@ -368,6 +378,85 @@ def _stack_results(results: Sequence[MapsResult]) -> MapsResult:
 
 def _block_result(result: MapsResult) -> None:
     jax.block_until_ready(result.status)
+
+
+def build_adaptive_scaling(
+    base: BaseQP,
+    nodes: Sequence[NodeRows],
+    cfg: MapsConfig,
+    *,
+    row_dynamic_range_trigger: float = 100.0,
+    variable_dynamic_range_trigger: float = 1e6,
+) -> FamilyScaling:
+    T = base.A.shape[0]
+    m_cap = nodes[0].C.shape[1]
+    positive_norms: list[np.ndarray] = []
+    maximum_row_norm = np.zeros((T + 1, m_cap), dtype=np.float64)
+    for node in nodes:
+        active = np.asarray(node.active, dtype=bool)
+        row_norm = np.sqrt(
+            np.sum(np.asarray(node.C) ** 2, axis=-1)
+            + np.sum(np.asarray(node.D) ** 2, axis=-1)
+        )
+        positive_norms.append(row_norm[active & (row_norm > 1e-12)])
+        maximum_row_norm = np.maximum(
+            maximum_row_norm, np.where(active, row_norm, 0.0)
+        )
+    nonempty = [values for values in positive_norms if values.size]
+    if nonempty:
+        combined = np.concatenate(nonempty)
+        dynamic_range = float(np.max(combined) / np.min(combined))
+    else:
+        dynamic_range = 1.0
+    if dynamic_range <= row_dynamic_range_trigger:
+        return FamilyScaling(
+            Sx=jnp.ones(base.Q.shape[-1], dtype=base.Q.dtype),
+            Su=jnp.ones(base.R.shape[-1], dtype=base.Q.dtype),
+            row_scale=jnp.ones((T + 1, m_cap), dtype=base.Q.dtype),
+            objective_scale=jnp.asarray(1.0, dtype=base.Q.dtype),
+        )
+    row_scale = np.ones_like(maximum_row_norm)
+    nonzero = maximum_row_norm > 1e-12
+    row_scale[nonzero] = 1.0 / maximum_row_norm[nonzero]
+    row_equilibration = FamilyScaling(
+        Sx=jnp.ones(base.Q.shape[-1], dtype=base.Q.dtype),
+        Su=jnp.ones(base.R.shape[-1], dtype=base.Q.dtype),
+        row_scale=jnp.asarray(row_scale, dtype=base.Q.dtype),
+        objective_scale=jnp.asarray(1.0, dtype=base.Q.dtype),
+    )
+    normalized_nodes = tuple(
+        apply_node_scaling(node, row_equilibration) for node in nodes
+    )
+    coefficient_blocks = (base.Q, base.R, base.M, base.A, base.B)
+    positive_coefficients: list[np.ndarray] = []
+    for block in coefficient_blocks:
+        absolute = np.abs(np.asarray(block))
+        values = absolute[absolute > 1e-12]
+        if values.size:
+            positive_coefficients.append(values)
+    for node in normalized_nodes:
+        active = np.asarray(node.active, dtype=bool)
+        for block in (node.C, node.D):
+            values = np.where(
+                active[..., None], np.abs(np.asarray(block)), 0.0
+            ).ravel()
+            values = values[values > 1e-12]
+            if values.size:
+                positive_coefficients.append(values)
+    coefficients = np.concatenate(positive_coefficients)
+    coefficient_range = float(np.max(coefficients) / np.min(coefficients))
+    if coefficient_range <= variable_dynamic_range_trigger:
+        return row_equilibration
+
+    variable_scaling = build_family_ruiz_scaling(
+        base, normalized_nodes, iterations=cfg.ruiz_iterations
+    )
+    return FamilyScaling(
+        Sx=variable_scaling.Sx,
+        Su=variable_scaling.Su,
+        row_scale=row_equilibration.row_scale * variable_scaling.row_scale,
+        objective_scale=variable_scaling.objective_scale,
+    )
 
 
 def _box_clearance(position: np.ndarray, obstacle: BoxObstacle) -> float:
@@ -431,24 +520,57 @@ def validate_scene_result(
     return True, minimum_clearance
 
 
+def validate_result_batch(
+    scene: Scene,
+    results: MapsResult,
+    *,
+    indices: Sequence[int] | None = None,
+    ready_ms: float = 0.0,
+) -> ValidationStats:
+    if indices is None:
+        indices = range(len(scene.nodes))
+    started = time.perf_counter()
+    valid_indices: list[int] = []
+    clearances: list[float] = []
+    first_valid_ms = np.inf
+    for index in indices:
+        valid, clearance = validate_scene_result(
+            scene,
+            index,
+            _result_lane(results, index),
+            tolerance=VALIDATION_TOLERANCE,
+        )
+        if valid:
+            valid_indices.append(index)
+            clearances.append(clearance)
+            if not np.isfinite(first_valid_ms):
+                first_valid_ms = ready_ms + 1e3 * (
+                    time.perf_counter() - started
+                )
+    return ValidationStats(
+        valid_indices=tuple(valid_indices),
+        clearances=tuple(clearances),
+        elapsed_ms=1e3 * (time.perf_counter() - started),
+        time_first_valid_ms=float(first_valid_ms),
+    )
+
+
 def summarize_results(
     scene: Scene,
     method: str,
     results: MapsResult,
     timings: dict[str, float],
     family_sizes: Sequence[int],
+    validation: ValidationStats | None = None,
 ) -> dict[str, object]:
-    started = time.perf_counter()
-    valid_indices: list[int] = []
-    clearances: list[float] = []
-    for index in range(len(scene.nodes)):
-        valid, clearance = validate_scene_result(
-            scene, index, _result_lane(results, index), tolerance=2e-4
-        )
-        if valid:
-            valid_indices.append(index)
-            clearances.append(clearance)
-    validation_ms = 1e3 * (time.perf_counter() - started)
+    compute_ms = sum(
+        timings.get(key, 0.0)
+        for key in ("envelope_build_ms", "factor_ms", "iteration_ms")
+    )
+    if validation is None:
+        validation = validate_result_batch(scene, results, ready_ms=compute_ms)
+    valid_indices = validation.valid_indices
+    clearances = validation.clearances
     statuses = np.asarray(results.status, dtype=np.int32)
     counts = {
         MapsStatus(value).name: int(np.sum(statuses == value))
@@ -456,13 +578,15 @@ def summarize_results(
     }
     iterations = np.asarray(results.iterations, dtype=np.float64)
     objectives = np.asarray(results.objective, dtype=np.float64)
-    best_objective = (
-        float(np.min(objectives[valid_indices])) if valid_indices else np.inf
-    )
-    minimum_clearance = (
-        float(np.min(clearances)) if clearances else np.nan
-    )
-    total_ms = sum(timings.values()) + validation_ms
+    if valid_indices:
+        valid_objectives = objectives[list(valid_indices)]
+        incumbent_offset = int(np.argmin(valid_objectives))
+        best_objective = float(valid_objectives[incumbent_offset])
+        minimum_clearance = float(clearances[incumbent_offset])
+    else:
+        best_objective = np.inf
+        minimum_clearance = np.nan
+    total_ms = compute_ms + validation.elapsed_ms
     return {
         "method": method,
         "scene": scene.name,
@@ -475,12 +599,12 @@ def summarize_results(
         "envelope_build_ms": timings.get("envelope_build_ms", 0.0),
         "factor_ms": timings.get("factor_ms", 0.0),
         "iteration_ms": timings.get("iteration_ms", 0.0),
-        "validation_ms": validation_ms,
+        "validation_ms": validation.elapsed_ms,
         "total_ms": total_ms,
         "median_iterations": float(np.median(iterations)),
         "p95_iterations": float(np.percentile(iterations, 95)),
-        "time_first_valid_ms": total_ms if valid_indices else np.inf,
-        "valid_rate": len(valid_indices) / len(scene.nodes),
+        "time_first_valid_ms": validation.time_first_valid_ms,
+        "valid_rate": float(bool(valid_indices)),
         "objective": best_objective,
         "min_clearance": minimum_clearance,
         "status_counts": json.dumps(counts, sort_keys=True),
@@ -488,36 +612,183 @@ def summarize_results(
 
 
 def run_exact(scene: Scene, cfg: MapsConfig) -> tuple[dict[str, object], MapsResult]:
+    warm_scaling = build_adaptive_scaling(
+        scene.base, (scene.nodes[0],), cfg
+    )
+    warm_base, (warm_node,) = apply_family_scaling(
+        scene.base, (scene.nodes[0],), warm_scaling
+    )
+    warm_metric = exact_gram_metric(warm_node)
+    warm_check = verify_envelope(warm_metric, (warm_node,), cfg.psd_tol)
+    if not warm_check.valid:
+        raise RuntimeError(f"exact metric failed PSD check: {warm_check}")
+    started = time.perf_counter()
+    warm_factor = build_metric_factor(warm_base, warm_metric, rho=1.0)
+    factor_warm_ms = 1e3 * (time.perf_counter() - started)
+
+    solve_cfg = replace(cfg, max_iterations=cfg.polish_iterations)
+    kernel = jax.jit(
+        lambda base, node, metric, factor: solve_maps_node(
+            solve_cfg, base, node, metric, factor
+        )
+    )
+    started = time.perf_counter()
+    warm_result = kernel(
+        warm_base, warm_node, warm_metric, warm_factor
+    )
+    _block_result(warm_result)
+    solve_warm_ms = 1e3 * (time.perf_counter() - started)
+
     envelope_ms = 0.0
-    factor_ms = 0.0
-    iteration_ms = 0.0
-    results = []
-    solve_cfg = MapsConfig(**{**cfg.__dict__, "max_iterations": cfg.polish_iterations})
-    for node in scene.nodes:
+    factor_times: list[float] = []
+    iteration_times: list[float] = []
+    validation_ms = 0.0
+    cumulative_ms = 0.0
+    first_valid_ms = np.inf
+    valid_indices: list[int] = []
+    clearances: list[float] = []
+    results: list[MapsResult] = []
+    for index, node in enumerate(scene.nodes):
         started = time.perf_counter()
-        metric = exact_gram_metric(node)
-        check = verify_envelope(metric, (node,), cfg.psd_tol)
+        scaling = build_adaptive_scaling(
+            scene.base, (node,), cfg
+        )
+        base_scaled, (node_scaled,) = apply_family_scaling(
+            scene.base, (node,), scaling
+        )
+        metric = exact_gram_metric(node_scaled)
+        check = verify_envelope(metric, (node_scaled,), cfg.psd_tol)
         if not check.valid:
             raise RuntimeError(f"exact metric failed PSD check: {check}")
-        envelope_ms += 1e3 * (time.perf_counter() - started)
+        elapsed = 1e3 * (time.perf_counter() - started)
+        envelope_ms += elapsed
+        cumulative_ms += elapsed
 
         started = time.perf_counter()
-        factor = build_metric_factor(scene.base, metric, rho=1.0)
-        factor_ms += 1e3 * (time.perf_counter() - started)
+        factor = build_metric_factor(base_scaled, metric, rho=1.0)
+        elapsed = 1e3 * (time.perf_counter() - started)
+        factor_times.append(elapsed)
+        cumulative_ms += elapsed
 
         started = time.perf_counter()
-        result = solve_maps_node(solve_cfg, scene.base, node, metric, factor)
+        result = kernel(base_scaled, node_scaled, metric, factor)
         _block_result(result)
-        iteration_ms += 1e3 * (time.perf_counter() - started)
+        result = unscale_result(result, scaling)
+        elapsed = 1e3 * (time.perf_counter() - started)
+        iteration_times.append(elapsed)
+        cumulative_ms += elapsed
+
+        started = time.perf_counter()
+        valid, clearance = validate_scene_result(
+            scene, index, result, tolerance=VALIDATION_TOLERANCE
+        )
+        elapsed = 1e3 * (time.perf_counter() - started)
+        validation_ms += elapsed
+        cumulative_ms += elapsed
+        if scene.circles:
+            final_rows = node
+            for scp_iteration in range(5):
+                if valid:
+                    break
+                final_rows = build_schedule_node(
+                    scene.base,
+                    scene.schedules[index],
+                    boxes=scene.boxes,
+                    circles=scene.circles,
+                    anchor=np.asarray(result.x),
+                    obstacle_margin=0.05 + 0.01 * scp_iteration,
+                )
+                started = time.perf_counter()
+                scaling = build_adaptive_scaling(
+                    scene.base, (final_rows,), cfg
+                )
+                base_scaled, (rows_scaled,) = apply_family_scaling(
+                    scene.base, (final_rows,), scaling
+                )
+                metric = exact_gram_metric(rows_scaled)
+                check = verify_envelope(metric, (rows_scaled,), cfg.psd_tol)
+                if not check.valid:
+                    raise RuntimeError(
+                        f"circle exact metric failed PSD check: {check}"
+                    )
+                state = scale_state(
+                    initialize_maps_state(
+                        scene.base,
+                        final_rows,
+                        x=result.x,
+                        u=result.u,
+                    ),
+                    scaling,
+                )
+                elapsed = 1e3 * (time.perf_counter() - started)
+                envelope_ms += elapsed
+                cumulative_ms += elapsed
+
+                started = time.perf_counter()
+                factor = build_metric_factor(base_scaled, metric, rho=1.0)
+                elapsed = 1e3 * (time.perf_counter() - started)
+                factor_times.append(elapsed)
+                cumulative_ms += elapsed
+
+                started = time.perf_counter()
+                result = kernel(base_scaled, rows_scaled, metric, factor)
+                _block_result(result)
+                result = unscale_result(result, scaling)
+                elapsed = 1e3 * (time.perf_counter() - started)
+                iteration_times.append(elapsed)
+                cumulative_ms += elapsed
+
+                started = time.perf_counter()
+                valid, clearance = validate_scene_result(
+                    scene,
+                    index,
+                    result,
+                    tolerance=VALIDATION_TOLERANCE,
+                )
+                elapsed = 1e3 * (time.perf_counter() - started)
+                validation_ms += elapsed
+                cumulative_ms += elapsed
+            if not valid:
+                result = result._replace(
+                    status=jnp.asarray(MapsStatus.UNKNOWN_SCP, dtype=jnp.int32)
+                )
+        if valid:
+            valid_indices.append(index)
+            clearances.append(clearance)
+            result = result._replace(
+                status=jnp.asarray(
+                    MapsStatus.VALIDATED_FEASIBLE, dtype=jnp.int32
+                )
+            )
+            if not np.isfinite(first_valid_ms):
+                first_valid_ms = cumulative_ms
         results.append(result)
     batched = _stack_results(results)
+    factor_ms = float(np.sum(factor_times))
+    iteration_ms = float(np.sum(iteration_times))
+    factor_compile_ms = max(0.0, factor_warm_ms - float(np.median(factor_times)))
+    solve_compile_ms = max(0.0, solve_warm_ms - iteration_times[0])
     timings = {
         "envelope_build_ms": envelope_ms,
         "factor_ms": factor_ms,
         "iteration_ms": iteration_ms,
-        "jit_compile_ms": 0.0,
+        "jit_compile_ms": factor_compile_ms + solve_compile_ms,
     }
-    return summarize_results(scene, "exact", batched, timings, [1] * len(results)), batched
+    validation = ValidationStats(
+        valid_indices=tuple(valid_indices),
+        clearances=tuple(clearances),
+        elapsed_ms=validation_ms,
+        time_first_valid_ms=float(first_valid_ms),
+    )
+    summary = summarize_results(
+        scene,
+        "exact",
+        batched,
+        timings,
+        [1] * len(results),
+        validation,
+    )
+    return summary, batched
 
 
 def run_shared_family(
@@ -526,17 +797,24 @@ def run_shared_family(
     *,
     family_indices: Sequence[Sequence[int]],
     method: str,
+    screened: bool = False,
+    setup_ms: float = 0.0,
 ) -> tuple[dict[str, object], MapsResult]:
-    envelope_ms = 0.0
+    envelope_ms = setup_ms
     factor_ms = 0.0
     first_run_ms = 0.0
     steady_ms = 0.0
     indexed_results: dict[int, MapsResult] = {}
+    kernel = build_maps_batch_kernel(
+        cfg,
+        iteration_limit=cfg.family_iterations,
+        screened=screened,
+    )
     for indices in family_indices:
         original_nodes = tuple(scene.nodes[index] for index in indices)
         started = time.perf_counter()
-        scaling = build_family_ruiz_scaling(
-            scene.base, original_nodes, iterations=cfg.ruiz_iterations
+        scaling = build_adaptive_scaling(
+            scene.base, original_nodes, cfg
         )
         base_scaled, nodes_scaled = apply_family_scaling(
             scene.base, original_nodes, scaling
@@ -553,9 +831,6 @@ def run_shared_family(
         started = time.perf_counter()
         factor = build_metric_factor(base_scaled, metric, rho=1.0)
         factor_ms += 1e3 * (time.perf_counter() - started)
-        kernel = build_maps_batch_kernel(
-            cfg, iteration_limit=cfg.family_iterations
-        )
         batched_nodes = stack_nodes(nodes_scaled)
 
         started = time.perf_counter()
@@ -584,15 +859,30 @@ def run_shared_family(
         "jit_compile_ms": max(0.0, first_run_ms - steady_ms),
     }
     sizes = [len(indices) for indices in family_indices]
+    if screened:
+        return {
+            **timings,
+            "family_count": len(sizes),
+            "median_family_size": float(np.median(sizes)),
+        }, ordered
     return summarize_results(scene, method, ordered, timings, sizes), ordered
 
 
-def automatic_family_indices(scene: Scene, max_families: int = 4):
+def automatic_family_indices(
+    scene: Scene,
+    max_families: int = 4,
+    min_family_size: int = 16,
+):
+    if max_families <= 0 or min_family_size <= 0:
+        raise ValueError("family sizing parameters must be positive")
     active_counts = np.asarray(
         [int(np.sum(np.asarray(node.active))) for node in scene.nodes]
     )
     order = np.argsort(active_counts, kind="stable")
-    family_count = min(max_families, max(1, len(scene.nodes) // 4))
+    family_count = min(
+        max_families,
+        max(1, len(scene.nodes) // min_family_size),
+    )
     return tuple(
         tuple(int(index) for index in split)
         for split in np.array_split(order, family_count)
@@ -605,29 +895,124 @@ def run_family_polish(
     cfg: MapsConfig,
     family_result: MapsResult,
     family_summary: dict[str, object],
+    *,
+    top_k: int = 4,
 ) -> tuple[dict[str, object], MapsResult]:
-    started = time.perf_counter()
-    candidates = exact_top_k_polish(
-        cfg,
-        scene.base,
-        scene.nodes,
-        family_result,
-        k=min(4, len(scene.nodes)),
-    )
+    if top_k <= 0:
+        raise ValueError("top_k must be positive")
+    selection_started = time.perf_counter()
     results = [_result_lane(family_result, index) for index in range(len(scene.nodes))]
-    by_schedule = {
-        int(np.asarray(node.schedule_id)): index
-        for index, node in enumerate(scene.nodes)
-    }
-    for candidate in candidates:
-        index = by_schedule[candidate.schedule_id]
-        result = candidate.result
+    objective = np.asarray(family_result.objective, dtype=np.float64)
+    primal = np.asarray(family_result.primal_residual, dtype=np.float64)
+    dual = np.asarray(family_result.dual_residual, dtype=np.float64)
+    finite = np.isfinite(objective) & np.isfinite(primal) & np.isfinite(dual)
+    score = np.where(
+        finite,
+        objective + cfg.screen_residual_weight * (primal + dual),
+        np.inf,
+    )
+    selected = [
+        int(index)
+        for index in np.argsort(score, kind="stable")[: min(top_k, len(scene.nodes))]
+        if finite[index]
+    ]
+
+    polish_envelope_ms = 1e3 * (time.perf_counter() - selection_started)
+    polish_factor_ms = 0.0
+    polish_iteration_ms = 0.0
+    polish_compile_ms = 0.0
+    polish_validation_ms = 0.0
+    valid_indices: list[int] = []
+    clearances: list[float] = []
+    first_valid_ms = np.inf
+    if selected:
+        warm_index = selected[0]
+        warm_scaling = build_adaptive_scaling(
+            scene.base,
+            (scene.nodes[warm_index],),
+            cfg,
+        )
+        warm_base, (warm_node,) = apply_family_scaling(
+            scene.base, (scene.nodes[warm_index],), warm_scaling
+        )
+        warm_metric = exact_gram_metric(warm_node)
+        warm_factor = build_metric_factor(warm_base, warm_metric, rho=1.0)
+        screened_lane = results[warm_index]
+        warm_state = scale_state(
+            MapsState(
+                screened_lane.x,
+                screened_lane.u,
+                screened_lane.w,
+                screened_lane.y,
+            ),
+            warm_scaling,
+        )
+        polish_cfg = replace(cfg, max_iterations=cfg.polish_iterations)
+        kernel = jax.jit(
+            lambda base, node, metric, factor, state: solve_maps_node(
+                polish_cfg,
+                base,
+                node,
+                metric,
+                factor,
+                state,
+            )
+        )
+        started = time.perf_counter()
+        warm_result = kernel(
+            warm_base,
+            warm_node,
+            warm_metric,
+            warm_factor,
+            warm_state,
+        )
+        _block_result(warm_result)
+        warm_ms = 1e3 * (time.perf_counter() - started)
+
+    for selected_offset, index in enumerate(selected):
+        node = scene.nodes[index]
+        started = time.perf_counter()
+        scaling = build_adaptive_scaling(
+            scene.base, (node,), cfg
+        )
+        base_scaled, (node_scaled,) = apply_family_scaling(
+            scene.base, (node,), scaling
+        )
+        metric = exact_gram_metric(node_scaled)
+        check = verify_envelope(metric, (node_scaled,), cfg.psd_tol)
+        if not check.valid:
+            raise RuntimeError(f"polish exact metric failed PSD check: {check}")
+        screened_lane = results[index]
+        state = scale_state(
+            MapsState(
+                screened_lane.x,
+                screened_lane.u,
+                screened_lane.w,
+                screened_lane.y,
+            ),
+            scaling,
+        )
+        polish_envelope_ms += 1e3 * (time.perf_counter() - started)
+        started = time.perf_counter()
+        factor = build_metric_factor(base_scaled, metric, rho=1.0)
+        polish_factor_ms += 1e3 * (time.perf_counter() - started)
+        started = time.perf_counter()
+        result = kernel(base_scaled, node_scaled, metric, factor, state)
+        _block_result(result)
+        result = unscale_result(result, scaling)
+        solve_ms = 1e3 * (time.perf_counter() - started)
+        polish_iteration_ms += solve_ms
+        if selected_offset == 0:
+            polish_compile_ms = max(0.0, warm_ms - solve_ms)
+
+        started = time.perf_counter()
+        valid, clearance = validate_scene_result(
+            scene, index, result, tolerance=VALIDATION_TOLERANCE
+        )
+        polish_validation_ms += 1e3 * (time.perf_counter() - started)
         if scene.circles:
-            final_rows = scene.nodes[index]
+            final_rows = node
             for scp_iteration in range(5):
-                valid, _ = validate_scene_result(
-                    scene, index, result, tolerance=cfg.original_tolerance
-                )
                 if valid:
                     break
                 final_rows = build_schedule_node(
@@ -638,50 +1023,133 @@ def run_family_polish(
                     anchor=np.asarray(result.x),
                     obstacle_margin=0.05 + 0.01 * scp_iteration,
                 )
-                result = exact_polish(
-                    cfg, scene.base, final_rows, result, rho=1.0
+                started = time.perf_counter()
+                scaling = build_adaptive_scaling(
+                    scene.base,
+                    (final_rows,),
+                    cfg,
                 )
-            valid, _ = validate_scene_result(
-                scene, index, result, tolerance=cfg.original_tolerance
-            )
-            if valid:
-                validation = validate_qp_result(
-                    scene.base, final_rows, result, cfg.original_tolerance
+                base_scaled, (rows_scaled,) = apply_family_scaling(
+                    scene.base, (final_rows,), scaling
                 )
-                result = mark_validated(result, validation)
-            else:
+                metric = exact_gram_metric(rows_scaled)
+                check = verify_envelope(metric, (rows_scaled,), cfg.psd_tol)
+                if not check.valid:
+                    raise RuntimeError(
+                        f"circle polish metric failed PSD check: {check}"
+                    )
+                state = scale_state(
+                    initialize_maps_state(
+                        scene.base,
+                        final_rows,
+                        x=result.x,
+                        u=result.u,
+                    ),
+                    scaling,
+                )
+                polish_envelope_ms += 1e3 * (time.perf_counter() - started)
+                started = time.perf_counter()
+                factor = build_metric_factor(base_scaled, metric, rho=1.0)
+                polish_factor_ms += 1e3 * (time.perf_counter() - started)
+                started = time.perf_counter()
+                result = kernel(
+                    base_scaled, rows_scaled, metric, factor, state
+                )
+                _block_result(result)
+                result = unscale_result(result, scaling)
+                polish_iteration_ms += 1e3 * (time.perf_counter() - started)
+                started = time.perf_counter()
+                valid, clearance = validate_scene_result(
+                    scene,
+                    index,
+                    result,
+                    tolerance=VALIDATION_TOLERANCE,
+                )
+                polish_validation_ms += 1e3 * (
+                    time.perf_counter() - started
+                )
+            if not valid:
                 result = result._replace(
                     status=jnp.asarray(MapsStatus.UNKNOWN_SCP, dtype=jnp.int32)
                 )
+        if valid:
+            valid_indices.append(index)
+            clearances.append(clearance)
+            result = result._replace(
+                status=jnp.asarray(
+                    MapsStatus.VALIDATED_FEASIBLE, dtype=jnp.int32
+                )
+            )
+            if not np.isfinite(first_valid_ms):
+                first_valid_ms = (
+                    float(family_summary["envelope_build_ms"])
+                    + float(family_summary["factor_ms"])
+                    + float(family_summary["iteration_ms"])
+                    + polish_envelope_ms
+                    + polish_factor_ms
+                    + polish_iteration_ms
+                    + polish_validation_ms
+                )
         results[index] = result
-    polished_ms = 1e3 * (time.perf_counter() - started)
     batched = _stack_results(results)
     timings = {
-        "jit_compile_ms": float(family_summary["jit_compile_ms"]),
-        "envelope_build_ms": float(family_summary["envelope_build_ms"]),
-        "factor_ms": float(family_summary["factor_ms"]),
-        "iteration_ms": float(family_summary["iteration_ms"]) + polished_ms,
+        "jit_compile_ms": (
+            float(family_summary["jit_compile_ms"]) + polish_compile_ms
+        ),
+        "envelope_build_ms": (
+            float(family_summary["envelope_build_ms"]) + polish_envelope_ms
+        ),
+        "factor_ms": float(family_summary["factor_ms"]) + polish_factor_ms,
+        "iteration_ms": (
+            float(family_summary["iteration_ms"]) + polish_iteration_ms
+        ),
     }
     sizes = [
         int(round(float(family_summary["median_family_size"])))
     ] * int(family_summary["family_count"])
+    validation = ValidationStats(
+        valid_indices=tuple(valid_indices),
+        clearances=tuple(clearances),
+        elapsed_ms=polish_validation_ms,
+        time_first_valid_ms=float(first_valid_ms),
+    )
     return summarize_results(
-        scene, "family+polish", batched, timings, sizes
+        scene, "family+polish", batched, timings, sizes, validation
     ), batched
 
 
-def run_scene(scene: Scene, cfg: MapsConfig) -> tuple[list[dict[str, object]], dict[str, MapsResult]]:
+def run_scene(
+    scene: Scene,
+    cfg: MapsConfig,
+    *,
+    top_k: int = 4,
+) -> tuple[list[dict[str, object]], dict[str, MapsResult]]:
     all_indices = (tuple(range(len(scene.nodes))),)
     exact_summary, exact_result = run_exact(scene, cfg)
     global_summary, global_result = run_shared_family(
         scene, cfg, family_indices=all_indices, method="global"
     )
+    started = time.perf_counter()
     family_indices = automatic_family_indices(scene)
+    family_setup_ms = 1e3 * (time.perf_counter() - started)
     family_summary, family_result = run_shared_family(
-        scene, cfg, family_indices=family_indices, method="family"
+        scene,
+        cfg,
+        family_indices=family_indices,
+        method="family",
+        setup_ms=family_setup_ms,
+    )
+    screen_cfg = replace(cfg, family_iterations=cfg.screen_iterations)
+    screen_summary, screen_result = run_shared_family(
+        scene,
+        screen_cfg,
+        family_indices=family_indices,
+        method="family-screen",
+        screened=True,
+        setup_ms=family_setup_ms,
     )
     polish_summary, polish_result = run_family_polish(
-        scene, cfg, family_result, family_summary
+        scene, cfg, screen_result, screen_summary, top_k=top_k
     )
     summaries = [exact_summary, global_summary, family_summary, polish_summary]
     results = {
@@ -696,8 +1164,9 @@ def run_scene(scene: Scene, cfg: MapsConfig) -> tuple[list[dict[str, object]], d
 def print_table(rows: Sequence[dict[str, object]]) -> None:
     display = (
         "method", "scene", "T", "B", "family_count",
-        "envelope_build_ms", "factor_ms", "iteration_ms",
-        "median_iterations", "valid_rate", "objective", "min_clearance",
+        "jit_compile_ms", "envelope_build_ms", "factor_ms", "iteration_ms",
+        "total_ms", "median_iterations", "p95_iterations",
+        "time_first_valid_ms", "valid_rate", "objective", "min_clearance",
     )
     def format_value(value):
         return f"{value:.4g}" if isinstance(value, float) else str(value)
@@ -747,6 +1216,12 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--batch-size", type=int, default=8)
     parser.add_argument("--seed", type=int, default=7)
     parser.add_argument("--quick", action="store_true")
+    parser.add_argument("--max-iterations", type=int)
+    parser.add_argument("--screen-iterations", type=int)
+    parser.add_argument("--screen-residual-weight", type=float, default=1.0)
+    parser.add_argument("--family-iterations", type=int)
+    parser.add_argument("--polish-iterations", type=int)
+    parser.add_argument("--top-k", type=int, default=4)
     parser.add_argument("--output-csv", type=Path)
     parser.add_argument("--output-npz", type=Path)
     return parser.parse_args()
@@ -760,13 +1235,48 @@ def main() -> None:
         raise ValueError("T must be at least 8")
     if batch_size <= 0:
         raise ValueError("batch-size must be positive")
+    if args.top_k <= 0:
+        raise ValueError("top-k must be positive")
+    if args.screen_residual_weight < 0.0:
+        raise ValueError("screen-residual-weight must be nonnegative")
+    for name in (
+        "max_iterations",
+        "screen_iterations",
+        "family_iterations",
+        "polish_iterations",
+    ):
+        value = getattr(args, name)
+        if value is not None and value <= 0:
+            raise ValueError(f"{name.replace('_', '-')} must be positive")
+    default_max_iterations = 100 if args.quick else 200
+    default_screen_iterations = 16 if args.quick else 64
+    default_family_iterations = 100 if args.quick else 400
+    default_polish_iterations = 400
     cfg = MapsConfig(
-        max_iterations=100 if args.quick else 200,
-        family_iterations=40 if args.quick else 100,
-        polish_iterations=160 if args.quick else 400,
-        screen_iterations=8 if args.quick else 16,
+        max_iterations=(
+            args.max_iterations
+            if args.max_iterations is not None
+            else default_max_iterations
+        ),
+        family_iterations=(
+            args.family_iterations
+            if args.family_iterations is not None
+            else default_family_iterations
+        ),
+        polish_iterations=(
+            args.polish_iterations
+            if args.polish_iterations is not None
+            else default_polish_iterations
+        ),
+        screen_iterations=(
+            args.screen_iterations
+            if args.screen_iterations is not None
+            else default_screen_iterations
+        ),
+        screen_residual_weight=args.screen_residual_weight,
         eps_abs=2e-5,
         eps_rel=2e-5,
+        original_tolerance=VALIDATION_TOLERANCE,
     )
     scene_names = (
         ("simple", "ill_scaled", "narrow", "circle_scp")
@@ -778,7 +1288,9 @@ def main() -> None:
     print(f"backend={jax.default_backend()} devices={jax.devices()}")
     for offset, scene_name in enumerate(scene_names):
         scene = make_scene(scene_name, T, batch_size, args.seed + offset)
-        scene_summaries, scene_results = run_scene(scene, cfg)
+        scene_summaries, scene_results = run_scene(
+            scene, cfg, top_k=args.top_k
+        )
         summaries.extend(scene_summaries)
         artifacts.update(
             {f"{scene_name}_{method}": result for method, result in scene_results.items()}
