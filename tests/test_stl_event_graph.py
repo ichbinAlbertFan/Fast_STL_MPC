@@ -1,0 +1,274 @@
+from __future__ import annotations
+
+from dataclasses import replace
+
+import jax
+import jax.numpy as jnp
+import numpy as np
+import pytest
+
+from primal_dual_ilqr.maps_rss import BaseQP, apply_rows, verify_envelope
+from primal_dual_ilqr.stl_event_graph import (
+    AtomicStrongUntil,
+    EventAssignment,
+    EventGraphSchedule,
+    EventGraphTask,
+    MovingBoxObstacle,
+    Precedence,
+    RouteSeed,
+    TemporalEvent,
+    box_predicate,
+    build_logic_group_envelope,
+    compile_schedule,
+    compile_schedules,
+    count_event_assignments,
+    evaluate_formula,
+    produce_schedules,
+    required_row_capacity,
+    schedule_pages,
+    validate_trajectory,
+)
+
+
+jax.config.update("jax_enable_x64", True)
+
+
+def make_base(T: int, dt: float = 0.2) -> BaseQP:
+    A_stage = jnp.array(
+        [
+            [1.0, 0.0, dt, 0.0],
+            [0.0, 1.0, 0.0, dt],
+            [0.0, 0.0, 1.0, 0.0],
+            [0.0, 0.0, 0.0, 1.0],
+        ],
+        dtype=jnp.float64,
+    )
+    B_stage = jnp.array(
+        [
+            [0.5 * dt * dt, 0.0],
+            [0.0, 0.5 * dt * dt],
+            [dt, 0.0],
+            [0.0, dt],
+        ],
+        dtype=jnp.float64,
+    )
+    return BaseQP(
+        Q=jnp.tile(jnp.eye(4, dtype=jnp.float64)[None], (T + 1, 1, 1)),
+        q=jnp.zeros((T + 1, 4), dtype=jnp.float64),
+        R=jnp.tile((0.2 * jnp.eye(2, dtype=jnp.float64))[None], (T, 1, 1)),
+        r=jnp.zeros((T, 2), dtype=jnp.float64),
+        M=jnp.zeros((T, 4, 2), dtype=jnp.float64),
+        A=jnp.tile(A_stage[None], (T, 1, 1)),
+        B=jnp.tile(B_stage[None], (T, 1, 1)),
+        c=jnp.zeros((T + 1, 4), dtype=jnp.float64),
+    )
+
+
+def make_diamond_task() -> EventGraphTask:
+    def target(name: str, x: float, y: float = 0.0):
+        return box_predicate(name, (x, y), (0.2, 0.2))
+
+    events = (
+        TemporalEvent("a", (1, 2), 2, (target("a0", -1.0), target("a1", -0.8))),
+        TemporalEvent("b", (3, 4), 1, (target("b", -0.2),)),
+        TemporalEvent("c", (3, 4), 1, (target("c", 0.2),)),
+        TemporalEvent("d", (5, 6), 1, (target("d0", 0.8), target("d1", 1.0))),
+    )
+    return EventGraphTask(
+        name="diamond",
+        horizon=6,
+        state_dim=4,
+        control_dim=2,
+        dt=0.2,
+        events=events,
+        precedence=(
+            Precedence("a", "b"),
+            Precedence("a", "c"),
+            Precedence("b", "d"),
+            Precedence("c", "d"),
+        ),
+        control_limit=(3.0, 3.0),
+        velocity_limit=(3.0, 3.0),
+    )
+
+
+def test_dag_schedule_count_paging_is_deterministic_and_unique():
+    task = make_diamond_task()
+    assert count_event_assignments(task) == 40
+    routes = (RouteSeed("upper", 0.3), RouteSeed("lower", -0.3))
+    first = produce_schedules(
+        task,
+        routes,
+        initial_state=(-2.0, 0.0, 0.0, 0.0),
+        terminal_position=(1.5, 0.0),
+        limit=17,
+    )
+    second = produce_schedules(
+        task,
+        routes,
+        initial_state=(-2.0, 0.0, 0.0, 0.0),
+        terminal_position=(1.5, 0.0),
+        limit=17,
+    )
+    assert first == second
+    assert first.total_schedule_count == 80
+    assert not first.exhaustive
+    identities = {
+        (schedule.assignments, schedule.route_id, schedule.obstacle_faces)
+        for schedule in first.schedules
+    }
+    assert len(identities) == len(first.schedules)
+    assert [len(page) for page in schedule_pages(first, (4, 6))] == [4, 6, 6, 1]
+
+
+def test_compiled_logic_group_envelope_covers_dag_nodes():
+    task = make_diamond_task()
+    base = make_base(task.horizon)
+    production = produce_schedules(
+        task,
+        (RouteSeed("direct"),),
+        initial_state=(-2.0, 0.0, 0.0, 0.0),
+        terminal_position=(1.5, 0.0),
+        limit=16,
+    )
+    compiled = compile_schedules(base, task, production.schedules)
+    metric = build_logic_group_envelope(compiled, psd_tol=1e-10)
+    check = verify_envelope(metric, tuple(item.rows for item in compiled), 1e-10)
+
+    assert check.valid, check
+    assert compiled[0].rows.C.shape[1] == required_row_capacity(task)
+    assert len(set(compiled[0].row_keys)) == len(compiled[0].row_keys)
+    assert all(item.family_signature[0] == required_row_capacity(task) for item in compiled)
+
+
+def make_until_task() -> EventGraphTask:
+    workspace = box_predicate("workspace", (0.0, 0.0), (5.0, 2.0))
+    guard = box_predicate("approach", (-2.25, 0.0), (1.75, 1.0))
+    gate = box_predicate("gate", (-0.5, 0.0), (0.11, 0.11))
+    delivery = box_predicate("delivery", (1.0, 0.0), (0.11, 0.11))
+    return EventGraphTask(
+        name="until",
+        horizon=5,
+        state_dim=4,
+        control_dim=2,
+        dt=0.2,
+        events=(
+            TemporalEvent("gate", (3, 3), 1, (gate,)),
+            TemporalEvent("delivery", (5, 5), 1, (delivery,)),
+        ),
+        precedence=(Precedence("gate", "delivery", min_gap=1),),
+        always=(workspace,),
+        strong_until=(AtomicStrongUntil(guard, "gate", start=0),),
+        control_limit=(4.0, 4.0),
+        velocity_limit=(4.0, 4.0),
+    )
+
+
+def test_strong_until_and_fixed_dwell_are_checked_independently():
+    task = make_until_task()
+    state = np.zeros((task.horizon + 1, task.state_dim), dtype=np.float64)
+    state[:, 0] = (-2.0, -1.6, -1.0, -0.5, 0.2, 1.0)
+    evaluation = evaluate_formula(task, state)
+    assert evaluation.valid, evaluation
+
+    broken_guard = state.copy()
+    broken_guard[2, 0] = 0.4
+    rejected = evaluate_formula(task, broken_guard)
+    assert not rejected.valid
+    assert rejected.reason == "unsatisfied event:gate"
+
+    dwell_target = box_predicate("hold", (0.0, 0.0), (0.1, 0.1))
+    dwell_task = replace(
+        task,
+        events=(TemporalEvent("hold", (1, 1), 2, (dwell_target,)),),
+        precedence=(),
+        strong_until=(),
+    )
+    dwell_state = np.zeros((task.horizon + 1, task.state_dim))
+    dwell_state[2, 0] = 0.5
+    assert not evaluate_formula(dwell_task, dwell_state).valid
+
+
+def test_schedule_rows_soundly_encode_until_witness():
+    task = make_until_task()
+    base = make_base(task.horizon)
+    schedule = EventGraphSchedule(
+        schedule_id=7,
+        assignments=(
+            EventAssignment("gate", 3, 0),
+            EventAssignment("delivery", 5, 0),
+        ),
+        route_id=0,
+        obstacle_faces=(),
+    )
+    compiled = compile_schedule(base, task, schedule)
+    state = np.zeros((task.horizon + 1, task.state_dim), dtype=np.float64)
+    state[:, 0] = (-2.0, -1.6, -1.0, -0.5, 0.2, 1.0)
+    control = np.zeros((task.horizon + 1, task.control_dim), dtype=np.float64)
+    values = np.asarray(apply_rows(compiled.rows, jnp.asarray(state), jnp.asarray(control)))
+    active = np.asarray(compiled.rows.active)
+    lower = np.asarray(compiled.rows.lb)
+    upper = np.asarray(compiled.rows.ub)
+    assert np.all(values[active] >= lower[active] - 1e-12)
+    assert np.all(values[active] <= upper[active] + 1e-12)
+    assert evaluate_formula(task, state).valid
+
+
+def make_crossing_obstacle_task() -> EventGraphTask:
+    obstacle = MovingBoxObstacle(
+        "crossing",
+        centers=((-1.0, 0.0), (1.0, 0.0)),
+        half_extent=(0.2, 0.2),
+        margin=0.05,
+    )
+    return EventGraphTask(
+        name="moving-crossing",
+        horizon=1,
+        state_dim=4,
+        control_dim=2,
+        dt=1.0,
+        events=(),
+        obstacles=(obstacle,),
+    )
+
+
+def test_moving_box_validator_rejects_between_knot_collision():
+    task = make_crossing_obstacle_task()
+    state = np.zeros((2, 4), dtype=np.float64)
+    assert evaluate_formula(task, state).valid
+    collision = validate_trajectory(task, state)
+    assert not collision.valid
+    assert collision.formula_valid
+    assert not collision.obstacle_valid
+
+    safe = state.copy()
+    safe[:, 1] = 1.0
+    accepted = validate_trajectory(task, safe)
+    assert accepted.valid
+    assert accepted.minimum_obstacle_clearance > 0.0
+
+
+def test_invalid_event_graph_is_rejected_before_compilation():
+    target = box_predicate("target", (0.0, 0.0), (0.1, 0.1))
+    with pytest.raises(ValueError, match="crosses the horizon"):
+        EventGraphTask(
+            name="bad-dwell",
+            horizon=4,
+            state_dim=4,
+            control_dim=2,
+            dt=0.2,
+            events=(TemporalEvent("late", (4, 4), 2, (target,)),),
+        )
+    with pytest.raises(ValueError, match="acyclic"):
+        EventGraphTask(
+            name="cycle",
+            horizon=4,
+            state_dim=4,
+            control_dim=2,
+            dt=0.2,
+            events=(
+                TemporalEvent("a", (0, 1), 1, (target,)),
+                TemporalEvent("b", (2, 3), 1, (target,)),
+            ),
+            precedence=(Precedence("a", "b"), Precedence("b", "a")),
+        )
