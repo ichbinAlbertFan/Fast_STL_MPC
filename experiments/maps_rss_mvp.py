@@ -8,7 +8,7 @@ import json
 from pathlib import Path
 import sys
 import time
-from typing import Sequence
+from typing import Mapping, Sequence
 
 import jax
 import jax.numpy as jnp
@@ -86,6 +86,13 @@ class ValidationStats:
     clearances: tuple[float, ...]
     elapsed_ms: float
     time_first_valid_ms: float
+
+
+@dataclass(frozen=True)
+class SceneIncumbent:
+    node_index: int
+    result: MapsResult
+    clearance: float
 
 
 VALIDATION_TOLERANCE = 2e-4
@@ -518,6 +525,27 @@ def validate_scene_result(
         if np.any(error > event.tolerance + tolerance):
             return False, minimum_clearance
     return True, minimum_clearance
+
+
+def select_scene_incumbent(
+    scene: Scene,
+    results: MapsResult,
+    *,
+    tolerance: float = VALIDATION_TOLERANCE,
+) -> SceneIncumbent | None:
+    """Return the lowest-objective candidate that passes original validation."""
+    best: SceneIncumbent | None = None
+    best_objective = np.inf
+    for index in range(len(scene.nodes)):
+        lane = _result_lane(results, index)
+        valid, clearance = validate_scene_result(
+            scene, index, lane, tolerance=tolerance
+        )
+        objective = float(np.asarray(lane.objective))
+        if valid and np.isfinite(objective) and objective < best_objective:
+            best = SceneIncumbent(index, lane, float(clearance))
+            best_objective = objective
+    return best
 
 
 def validate_result_batch(
@@ -1205,6 +1233,343 @@ def save_npz(path: Path, artifacts: dict[str, MapsResult]) -> None:
     np.savez(path, **arrays)
 
 
+def _format_plot_ms(value: object | None) -> str:
+    if value is None:
+        return "n/a"
+    numeric = float(value)
+    if not np.isfinite(numeric):
+        return "n/a"
+    return f"{numeric:,.1f} ms"
+
+
+def _draw_scene_geometry(ax, scene: Scene, schedule: ScheduleSpec) -> None:
+    import matplotlib.patches as patches
+
+    safety_margin = 0.05
+    obstacle_labeled = False
+    safety_labeled = False
+    for obstacle in scene.boxes:
+        center = np.asarray(obstacle.center, dtype=np.float64)
+        half = np.asarray(obstacle.half_extent, dtype=np.float64)
+        ax.add_patch(
+            patches.Rectangle(
+                center - half,
+                2.0 * half[0],
+                2.0 * half[1],
+                edgecolor="#a83d47",
+                facecolor="#e76f76",
+                linewidth=1.5,
+                alpha=0.48,
+                label="Obstacle" if not obstacle_labeled else None,
+                zorder=1,
+            )
+        )
+        obstacle_labeled = True
+        expanded = half + safety_margin
+        ax.add_patch(
+            patches.Rectangle(
+                center - expanded,
+                2.0 * expanded[0],
+                2.0 * expanded[1],
+                edgecolor="#a83d47",
+                facecolor="none",
+                linestyle="--",
+                linewidth=1.2,
+                label=(
+                    "Nominal safety boundary"
+                    if not safety_labeled
+                    else None
+                ),
+                zorder=2,
+            )
+        )
+        safety_labeled = True
+
+    for center_value, radius in scene.circles:
+        center = np.asarray(center_value, dtype=np.float64)
+        ax.add_patch(
+            patches.Circle(
+                center,
+                radius,
+                edgecolor="#a83d47",
+                facecolor="#e76f76",
+                linewidth=1.5,
+                alpha=0.48,
+                label="Obstacle" if not obstacle_labeled else None,
+                zorder=1,
+            )
+        )
+        obstacle_labeled = True
+        ax.add_patch(
+            patches.Circle(
+                center,
+                radius + safety_margin,
+                edgecolor="#a83d47",
+                facecolor="none",
+                linestyle="--",
+                linewidth=1.2,
+                label=(
+                    "Nominal safety boundary"
+                    if not safety_labeled
+                    else None
+                ),
+                zorder=2,
+            )
+        )
+        safety_labeled = True
+
+    target_colors = ("#238b57", "#7251a3", "#cf7c16")
+    for event_index, event in enumerate(schedule.events):
+        color = target_colors[event_index % len(target_colors)]
+        center = np.asarray(event.center, dtype=np.float64)
+        ax.add_patch(
+            patches.Rectangle(
+                center - event.tolerance,
+                2.0 * event.tolerance,
+                2.0 * event.tolerance,
+                edgecolor=color,
+                facecolor=color,
+                alpha=0.12,
+                linewidth=2.0,
+                label="Target region" if event_index == 0 else None,
+                zorder=2,
+            )
+        )
+        ax.scatter(
+            center[0],
+            center[1],
+            marker="*",
+            s=240,
+            color=color,
+            edgecolors="white",
+            linewidths=0.8,
+            label="Target center" if event_index == 0 else None,
+            zorder=6,
+        )
+        final_stage = event.start + event.dwell - 1
+        label_offset = (6, -31) if center[1] > 0.65 else (6, 7)
+        ax.annotate(
+            f"Target {event_index + 1}\nt={event.start}:{final_stage}",
+            xy=center,
+            xytext=label_offset,
+            textcoords="offset points",
+            color=color,
+            fontsize=8,
+            fontweight="bold",
+            zorder=7,
+        )
+
+
+def _scene_plot_limits(
+    scene: Scene,
+    incumbents: Sequence[SceneIncumbent | None],
+) -> tuple[tuple[float, float], tuple[float, float]]:
+    point_sets: list[np.ndarray] = [
+        np.asarray(scene.base.c[0, :2], dtype=np.float64)[None, :]
+    ]
+    selected_schedules: list[ScheduleSpec] = []
+    for incumbent in incumbents:
+        if incumbent is None:
+            continue
+        point_sets.append(np.asarray(incumbent.result.x[:, :2], dtype=np.float64))
+        selected_schedules.append(scene.schedules[incumbent.node_index])
+    if not selected_schedules and scene.schedules:
+        selected_schedules.append(scene.schedules[0])
+
+    for schedule in selected_schedules:
+        for event in schedule.events:
+            center = np.asarray(event.center, dtype=np.float64)
+            extent = np.full(2, event.tolerance)
+            point_sets.append(np.stack((center - extent, center + extent)))
+    for obstacle in scene.boxes:
+        center = np.asarray(obstacle.center, dtype=np.float64)
+        extent = np.asarray(obstacle.half_extent, dtype=np.float64) + 0.05
+        point_sets.append(np.stack((center - extent, center + extent)))
+    for center_value, radius in scene.circles:
+        center = np.asarray(center_value, dtype=np.float64)
+        extent = np.full(2, radius + 0.05)
+        point_sets.append(np.stack((center - extent, center + extent)))
+
+    points = np.concatenate(point_sets, axis=0)
+    lower = np.min(points, axis=0)
+    upper = np.max(points, axis=0)
+    span = np.maximum(upper - lower, 1.0)
+    padding = np.maximum(0.12 * span, 0.35)
+    return (
+        (float(lower[0] - padding[0]), float(upper[0] + padding[0])),
+        (float(lower[1] - padding[1]), float(upper[1] + padding[1])),
+    )
+
+
+def plot_scene_results(
+    scene: Scene,
+    summaries: Sequence[Mapping[str, object]],
+    results: Mapping[str, MapsResult],
+    output_path: str | Path,
+    *,
+    methods: Sequence[str] = ("exact", "family+polish"),
+    show: bool = False,
+) -> Path:
+    """Plot validated incumbents and benchmark metadata for one scene."""
+    import matplotlib.pyplot as plt
+
+    if not methods:
+        raise ValueError("at least one plot method is required")
+    missing = [method for method in methods if method not in results]
+    if missing:
+        raise ValueError(f"plot methods are missing results: {missing}")
+
+    summary_by_method = {
+        str(summary["method"]): summary for summary in summaries
+    }
+    incumbents = [
+        select_scene_incumbent(scene, results[method]) for method in methods
+    ]
+    x_limits, y_limits = _scene_plot_limits(scene, incumbents)
+    panel_width = 6.2
+    fig, axes_grid = plt.subplots(
+        1,
+        len(methods),
+        figsize=(panel_width * len(methods), 5.6),
+        squeeze=False,
+        sharex=True,
+        sharey=True,
+    )
+    axes = axes_grid[0]
+
+    for ax, method, incumbent in zip(axes, methods, incumbents):
+        summary = summary_by_method.get(method, {})
+        schedule = (
+            scene.schedules[incumbent.node_index]
+            if incumbent is not None
+            else scene.schedules[0]
+        )
+        _draw_scene_geometry(ax, scene, schedule)
+        if incumbent is None:
+            ax.text(
+                0.5,
+                0.5,
+                "No validated trajectory",
+                transform=ax.transAxes,
+                ha="center",
+                va="center",
+                fontsize=12,
+                color="#8b2635",
+                fontweight="bold",
+            )
+            ax.set_title(
+                f"{method} | no incumbent\n"
+                f"Planning: {_format_plot_ms(summary.get('total_ms'))} | "
+                f"First valid: {_format_plot_ms(summary.get('time_first_valid_ms'))}",
+                fontsize=10,
+                pad=10,
+            )
+        else:
+            trajectory = np.asarray(incumbent.result.x, dtype=np.float64)
+            ax.plot(
+                trajectory[:, 0],
+                trajectory[:, 1],
+                "o-",
+                color="#2166ac",
+                linewidth=2.2,
+                markersize=3.2,
+                markerfacecolor="white",
+                markeredgewidth=0.8,
+                label="Planned path",
+                zorder=4,
+            )
+            ax.scatter(
+                trajectory[0, 0],
+                trajectory[0, 1],
+                s=85,
+                marker="o",
+                color="#202124",
+                edgecolors="white",
+                linewidths=1.0,
+                label="Agent (start)",
+                zorder=7,
+            )
+            ax.scatter(
+                trajectory[-1, 0],
+                trajectory[-1, 1],
+                s=72,
+                marker="D",
+                color="#e6a117",
+                edgecolors="#202124",
+                linewidths=0.8,
+                label="Planned end",
+                zorder=7,
+            )
+            objective = float(np.asarray(incumbent.result.objective))
+            iterations = int(np.asarray(incumbent.result.iterations))
+            status = MapsStatus(int(np.asarray(incumbent.result.status))).name
+            ax.set_title(
+                f"{method} | {status} | schedule {incumbent.node_index}\n"
+                f"Planning: {_format_plot_ms(summary.get('total_ms'))} | "
+                f"First valid: {_format_plot_ms(summary.get('time_first_valid_ms'))}\n"
+                f"Objective: {objective:.6g} | "
+                f"Clearance: {incumbent.clearance:.4f} | Iterations: {iterations}",
+                fontsize=10,
+                pad=10,
+            )
+
+        ax.set_xlim(*x_limits)
+        ax.set_ylim(*y_limits)
+        ax.set_aspect("equal", adjustable="box")
+        ax.set_anchor("N")
+        ax.set_xlabel("x position")
+        ax.set_ylabel("y position")
+        ax.grid(True, color="#d8dde3", linewidth=0.7, alpha=0.85)
+        ax.set_axisbelow(True)
+
+    handles: list[object] = []
+    labels: list[str] = []
+    seen: set[str] = set()
+    for ax in axes:
+        panel_handles, panel_labels = ax.get_legend_handles_labels()
+        for handle, label in zip(panel_handles, panel_labels):
+            if label and label not in seen:
+                handles.append(handle)
+                labels.append(label)
+                seen.add(label)
+    fig.suptitle(
+        f"MAPS-RSS trajectory result | scene={scene.name} | "
+        f"T={scene.base.A.shape[0]} | B={len(scene.nodes)} | "
+        f"backend={jax.default_backend()}",
+        fontsize=13,
+        fontweight="bold",
+    )
+    if handles:
+        fig.legend(
+            handles,
+            labels,
+            loc="lower center",
+            ncol=min(4, len(labels)),
+            frameon=False,
+            fontsize=9,
+            bbox_to_anchor=(0.5, 0.05),
+        )
+    fig.text(
+        0.5,
+        0.012,
+        "Planning = envelope + factorization + solve + validation (JIT excluded). "
+        "Objective uses original QP units with the constant offset omitted.",
+        ha="center",
+        fontsize=8,
+        color="#4d5358",
+    )
+    fig.tight_layout(rect=(0.01, 0.21, 0.99, 0.91))
+
+    output_path = Path(output_path)
+    output_path.parent.mkdir(parents=True, exist_ok=True)
+    fig.savefig(output_path, dpi=180, bbox_inches="tight")
+    if show:
+        plt.show()
+    else:
+        plt.close(fig)
+    return output_path
+
+
 def parse_args() -> argparse.Namespace:
     parser = argparse.ArgumentParser(description="Run the MAPS-RSS numerical MVP")
     parser.add_argument(
@@ -1224,6 +1589,18 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--top-k", type=int, default=4)
     parser.add_argument("--output-csv", type=Path)
     parser.add_argument("--output-npz", type=Path)
+    parser.add_argument(
+        "--plot-dir",
+        type=Path,
+        help="save one validated trajectory comparison plot per scene",
+    )
+    parser.add_argument(
+        "--plot-methods",
+        nargs="+",
+        choices=("exact", "global", "family", "family+polish"),
+        default=("exact", "family+polish"),
+        help="methods to include in each trajectory plot",
+    )
     return parser.parse_args()
 
 
@@ -1285,6 +1662,7 @@ def main() -> None:
     )
     summaries: list[dict[str, object]] = []
     artifacts: dict[str, MapsResult] = {}
+    plot_paths: list[Path] = []
     print(f"backend={jax.default_backend()} devices={jax.devices()}")
     for offset, scene_name in enumerate(scene_names):
         scene = make_scene(scene_name, T, batch_size, args.seed + offset)
@@ -1295,11 +1673,23 @@ def main() -> None:
         artifacts.update(
             {f"{scene_name}_{method}": result for method, result in scene_results.items()}
         )
+        if args.plot_dir is not None:
+            plot_paths.append(
+                plot_scene_results(
+                    scene,
+                    scene_summaries,
+                    scene_results,
+                    args.plot_dir / f"{scene_name}_trajectories.png",
+                    methods=args.plot_methods,
+                )
+            )
     print_table(summaries)
     if args.output_csv is not None:
         save_csv(args.output_csv, summaries)
     if args.output_npz is not None:
         save_npz(args.output_npz, artifacts)
+    for plot_path in plot_paths:
+        print(f"saved plot={plot_path}")
 
 
 if __name__ == "__main__":

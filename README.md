@@ -29,7 +29,8 @@ conda run -n bnb python experiments/maps_rss_mvp.py \
   --quick \
   --scene all \
   --output-csv /tmp/maps_rss_mvp.csv \
-  --output-npz /tmp/maps_rss_mvp.npz
+  --output-npz /tmp/maps_rss_mvp.npz \
+  --plot-dir example_outputs/maps_rss_mvp
 ```
 
 Run the fixed formal MVP configuration:
@@ -48,6 +49,16 @@ validation, and total time separately. JIT is excluded from `total_ms`; the
 single-run `valid_rate` is one only when the batch produces at least one
 original-problem validated trajectory. A `SCREENED` or `MAX_ITER` lane never
 becomes an incumbent.
+
+When `--plot-dir` is set, the experiment writes one trajectory comparison PNG
+per scene. By default each figure shows the validated `exact` and
+`family+polish` incumbents, with labeled obstacles, nominal safety boundaries,
+target regions and centers, the agent start, planned end, and path. Panel titles
+report planning and first-valid time, original objective, minimum geometric
+clearance, iteration count, status, and schedule ID. Select other panels with,
+for example, `--plot-methods exact global family family+polish`. The displayed
+QP objective omits the trajectory-independent reference constant, so a valid
+objective value may be negative.
 
 The current GPU results and gate decision are recorded in
 [`new_idea/maps_rss_mvp_gpu_report.md`](new_idea/maps_rss_mvp_gpu_report.md).
