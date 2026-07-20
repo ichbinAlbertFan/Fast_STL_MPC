@@ -38,6 +38,7 @@ from primal_dual_ilqr.maps_rss import (
     build_metric_factor,
     exact_gram_metric,
     initialize_maps_state,
+    original_candidate_score,
     repair_envelope_roundoff,
     scale_state,
     solve_maps_node,
@@ -415,7 +416,23 @@ def build_adaptive_scaling(
         dynamic_range = float(np.max(combined) / np.min(combined))
     else:
         dynamic_range = 1.0
-    if dynamic_range <= row_dynamic_range_trigger:
+    coefficient_blocks = (base.Q, base.q, base.R, base.r, base.M, base.A, base.B)
+    positive_coefficients: list[np.ndarray] = []
+    for block in coefficient_blocks:
+        absolute = np.abs(np.asarray(block))
+        values = absolute[absolute > 1e-12]
+        if values.size:
+            positive_coefficients.append(values)
+    coefficient_range = (
+        float(np.max(np.concatenate(positive_coefficients))
+              / np.min(np.concatenate(positive_coefficients)))
+        if positive_coefficients
+        else 1.0
+    )
+    if (
+        dynamic_range <= row_dynamic_range_trigger
+        and coefficient_range <= variable_dynamic_range_trigger
+    ):
         return FamilyScaling(
             Sx=jnp.ones(base.Q.shape[-1], dtype=base.Q.dtype),
             Su=jnp.ones(base.R.shape[-1], dtype=base.Q.dtype),
@@ -434,13 +451,6 @@ def build_adaptive_scaling(
     normalized_nodes = tuple(
         apply_node_scaling(node, row_equilibration) for node in nodes
     )
-    coefficient_blocks = (base.Q, base.R, base.M, base.A, base.B)
-    positive_coefficients: list[np.ndarray] = []
-    for block in coefficient_blocks:
-        absolute = np.abs(np.asarray(block))
-        values = absolute[absolute > 1e-12]
-        if values.size:
-            positive_coefficients.append(values)
     for node in normalized_nodes:
         active = np.asarray(node.active, dtype=bool)
         for block in (node.C, node.D):
@@ -930,15 +940,19 @@ def run_family_polish(
         raise ValueError("top_k must be positive")
     selection_started = time.perf_counter()
     results = [_result_lane(family_result, index) for index in range(len(scene.nodes))]
-    objective = np.asarray(family_result.objective, dtype=np.float64)
-    primal = np.asarray(family_result.primal_residual, dtype=np.float64)
-    dual = np.asarray(family_result.dual_residual, dtype=np.float64)
-    finite = np.isfinite(objective) & np.isfinite(primal) & np.isfinite(dual)
-    score = np.where(
-        finite,
-        objective + cfg.screen_residual_weight * (primal + dual),
-        np.inf,
+    score = np.asarray(
+        [
+            original_candidate_score(
+                scene.base,
+                scene.nodes[index],
+                results[index],
+                residual_weight=cfg.screen_residual_weight,
+            )
+            for index in range(len(scene.nodes))
+        ],
+        dtype=np.float64,
     )
+    finite = np.isfinite(score)
     selected = [
         int(index)
         for index in np.argsort(score, kind="stable")[: min(top_k, len(scene.nodes))]

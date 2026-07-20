@@ -528,11 +528,22 @@ def _variable_magnitudes(
         * sx[None, None, :]
         / sx[None, :, None]
     )
+    B = (
+        np.asarray(base.B)
+        * su[None, None, :]
+        / sx[None, :, None]
+    )
+    q = np.asarray(base.q) * sx[None, :]
+    r = np.asarray(base.r) * su[None, :]
     x_mag = np.maximum(np.max(np.abs(Q), axis=(0, 2)), np.max(np.abs(Q), axis=(0, 1)))
     x_mag = np.maximum(x_mag, np.max(np.abs(M), axis=(0, 2)))
+    x_mag = np.maximum(x_mag, np.max(np.abs(q), axis=0))
+    x_mag = np.maximum(x_mag, np.max(np.abs(B), axis=(0, 2)))
 
     u_mag = np.maximum(np.max(np.abs(R), axis=(0, 2)), np.max(np.abs(R), axis=(0, 1)))
     u_mag = np.maximum(u_mag, np.max(np.abs(M), axis=(0, 1)))
+    u_mag = np.maximum(u_mag, np.max(np.abs(B), axis=(0, 1)))
+    u_mag = np.maximum(u_mag, np.max(np.abs(r), axis=0))
 
     for node in nodes:
         active = np.asarray(node.active, dtype=bool)
@@ -791,13 +802,19 @@ def semi_proximal_linear_terms(
     metric: MetricBlocks,
     state: MapsState,
     rho: Array,
+    jitter: Array | float = 0.0,
 ) -> tuple[Array, Array]:
     g_previous = apply_rows(rows, state.x, state.u)
     shifted = jnp.where(rows.active, g_previous + state.y - state.w, 0.0)
     row_x, row_u = row_adjoint(rows, shifted)
     metric_x, metric_u = metric_apply(metric, state.x, state.u)
     q_linear = base.q + rho * row_x - rho * metric_x
-    r_linear = _pad_r(base) + rho * row_u - rho * metric_u
+    r_linear = (
+        _pad_r(base)
+        + rho * row_u
+        - rho * metric_u
+        - jnp.asarray(jitter, dtype=base.Q.dtype) * state.u
+    )
     return q_linear, r_linear
 
 
@@ -813,6 +830,7 @@ def _maps_residuals(
     rho: Array,
     eps_abs: float,
     eps_rel: float,
+    jitter: Array | float = 0.0,
 ) -> MapsIterationInfo:
     g = apply_rows(rows, current.x, current.u)
     primal = _masked_inf_norm(g - current.w, rows.active)
@@ -825,7 +843,10 @@ def _maps_residuals(
     gram_x, gram_u = row_adjoint(rows, row_delta)
     w_x, w_u = row_adjoint(rows, delta_w)
     dual_x = rho * (w_x + metric_x - gram_x)
-    dual_u = rho * (w_u + metric_u - gram_u)
+    dual_u = (
+        rho * (w_u + metric_u - gram_u)
+        + jnp.asarray(jitter, dtype=current.u.dtype) * delta_u
+    )
     dual = jnp.maximum(jnp.max(jnp.abs(dual_x)), jnp.max(jnp.abs(dual_u)))
 
     g_norm = _masked_inf_norm(g, rows.active)
@@ -861,7 +882,7 @@ def maps_iteration(
     cfg: MapsConfig,
 ) -> tuple[MapsState, MapsIterationInfo]:
     q_linear, r_linear = semi_proximal_linear_terms(
-        base, rows, metric, state, factor.rho
+        base, rows, metric, state, factor.rho, factor.jitter
     )
     x_new, u_new, _ = solve_affine_with_metric_factors(
         factor, q_linear, r_linear
@@ -879,6 +900,7 @@ def maps_iteration(
         factor.rho,
         cfg.eps_abs,
         cfg.eps_rel,
+        factor.jitter,
     )
     return new_state, info
 
@@ -1144,6 +1166,28 @@ def validate_qp_result(
     return QPValidation(valid, True, initial, dynamics, constraint)
 
 
+def original_candidate_score(
+    base: BaseQP,
+    rows: NodeRows,
+    result: MapsResult,
+    *,
+    residual_weight: float = 1.0,
+) -> float:
+    """Rank a screen candidate using only original-unit quantities."""
+    if residual_weight < 0.0:
+        raise ValueError("residual_weight must be nonnegative")
+    objective = float(np.asarray(jax.device_get(result.objective)))
+    validation = validate_qp_result(base, rows, result, tolerance=np.inf)
+    violation = max(
+        validation.max_initial_violation,
+        validation.max_dynamics_violation,
+        validation.max_constraint_violation,
+    )
+    if not validation.finite or not np.isfinite(objective) or not np.isfinite(violation):
+        return np.inf
+    return objective + residual_weight * violation
+
+
 def mark_validated(result: MapsResult, validation: QPValidation) -> MapsResult:
     if not validation.valid:
         return result
@@ -1168,15 +1212,19 @@ def exact_top_k_polish(
         raise ValueError("k must be positive")
     if screened.objective.ndim != 1 or screened.objective.shape[0] != len(nodes):
         raise ValueError("screened results and nodes must have matching batch size")
-    objective = np.asarray(jax.device_get(screened.objective), dtype=np.float64)
-    primal = np.asarray(jax.device_get(screened.primal_residual), dtype=np.float64)
-    dual = np.asarray(jax.device_get(screened.dual_residual), dtype=np.float64)
-    finite = np.isfinite(objective) & np.isfinite(primal) & np.isfinite(dual)
-    score = np.where(
-        finite,
-        objective + cfg.screen_residual_weight * (primal + dual),
-        np.inf,
+    score = np.asarray(
+        [
+            original_candidate_score(
+                base,
+                node,
+                jax.tree.map(lambda value: value[index], screened),
+                residual_weight=cfg.screen_residual_weight,
+            )
+            for index, node in enumerate(nodes)
+        ],
+        dtype=np.float64,
     )
+    finite = np.isfinite(score)
     selected = np.argsort(score, kind="stable")[: min(k, len(nodes))]
 
     polished: list[PolishedCandidate] = []

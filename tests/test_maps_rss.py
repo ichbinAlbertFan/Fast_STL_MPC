@@ -39,6 +39,7 @@ from primal_dual_ilqr.maps_rss import (
     linearize_circle_rows,
     mark_validated,
     merge_rows,
+    original_candidate_score,
     quadratic_objective,
     repair_envelope_roundoff,
     rescale_scaled_dual,
@@ -54,7 +55,10 @@ from primal_dual_ilqr.maps_rss import (
     validate_qp_result,
     verify_envelope,
 )
-from primal_dual_ilqr.admm_tvlqr import solve_affine_with_metric_factors
+from primal_dual_ilqr.admm_tvlqr import (
+    precompute_metric_factors,
+    solve_affine_with_metric_factors,
+)
 
 
 def make_base(T: int = 5) -> BaseQP:
@@ -223,6 +227,65 @@ def test_fixed_point_matches_exact_gram_admm():
     np.testing.assert_allclose(shared.u, exact.u, atol=2e-5, rtol=2e-5)
     np.testing.assert_allclose(shared.objective, exact.objective, atol=2e-6, rtol=2e-6)
     assert validate_qp_result(base, rows, shared, tolerance=3e-6).valid
+
+
+def test_forced_factor_jitter_preserves_original_qp_fixed_point():
+    base = make_base(T=4)
+    rows = make_rows(base)
+    metric = exact_gram_metric(rows)
+    reference_factor = build_metric_factor(base, metric, rho=1.0)
+    jittered_factor = precompute_metric_factors(
+        base.Q,
+        base.q,
+        base.R,
+        base.r,
+        base.M,
+        base.A,
+        base.B,
+        base.c,
+        metric.Exx,
+        metric.Euu,
+        metric.Exu,
+        1.0,
+        jitter=5e-2,
+    )
+    cfg = MapsConfig(max_iterations=2500, eps_abs=2e-8, eps_rel=2e-8)
+    reference = solve_maps_node(cfg, base, rows, metric, reference_factor)
+    jittered = solve_maps_node(cfg, base, rows, metric, jittered_factor)
+
+    assert MapsStatus(int(reference.status)) == MapsStatus.QP_CONVERGED
+    assert MapsStatus(int(jittered.status)) == MapsStatus.QP_CONVERGED
+    np.testing.assert_allclose(jittered.x, reference.x, atol=2e-5, rtol=2e-5)
+    np.testing.assert_allclose(jittered.u, reference.u, atol=2e-5, rtol=2e-5)
+    np.testing.assert_allclose(
+        jittered.objective, reference.objective, atol=2e-6, rtol=2e-6
+    )
+
+
+def test_original_candidate_score_ignores_family_scaled_residual_fields():
+    base = make_base(T=4)
+    rows = make_rows(base)
+    state = initialize_maps_state(base, rows)
+    template = solve_maps_node(
+        MapsConfig(max_iterations=1),
+        base,
+        rows,
+        exact_gram_metric(rows),
+        build_metric_factor(base, exact_gram_metric(rows), 1.0),
+        state,
+        screened=True,
+    )
+    first = template._replace(
+        primal_residual=jnp.asarray(1e-9),
+        dual_residual=jnp.asarray(1e6),
+    )
+    second = template._replace(
+        primal_residual=jnp.asarray(1e5),
+        dual_residual=jnp.asarray(1e-10),
+    )
+    assert original_candidate_score(base, rows, first) == original_candidate_score(
+        base, rows, second
+    )
 
 
 def test_group_envelope_psd_coverage_and_rejects_unknown_row():
