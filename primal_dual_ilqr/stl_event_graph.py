@@ -313,6 +313,24 @@ class CompiledSchedule:
 
 
 @dataclass(frozen=True)
+class WitnessProbeBasis:
+    """Task-level fixed layout and every event literal, without full schedules."""
+
+    event_order: tuple[str, ...]
+    mandatory_rows: NodeRows
+    event_groups: tuple[tuple[LogicRowChoice, ...], ...]
+    row_keys: tuple[str, ...]
+    m_cap: int
+
+
+@dataclass(frozen=True)
+class CompiledWitnessProbe:
+    probe_id: int
+    assignments: tuple[EventAssignment, ...]
+    rows: NodeRows
+
+
+@dataclass(frozen=True)
 class FormulaEvaluation:
     valid: bool
     robustness: float
@@ -789,53 +807,34 @@ def _combine_disjoint_rows(parts: Sequence[NodeRows], schedule_id: int) -> NodeR
     return NodeRows(C, D, lb, ub, active, np.asarray(schedule_id, dtype=np.int32))
 
 
-def compile_schedule(
-    base: BaseQP,
-    task: EventGraphTask,
-    schedule: EventGraphSchedule,
-    *,
-    m_cap: int | None = None,
-) -> CompiledSchedule:
-    """Compile one convex candidate with a certified obstacle corridor.
+@dataclass(frozen=True)
+class _FixedRowLayout:
+    capacity: int
+    mandatory_rows: NodeRows
+    row_keys: tuple[str, ...]
+    event_slots: tuple[tuple[str, int], ...]
+    until_slots: tuple[int, ...]
+    obstacle_slot: int
 
-    Continuous obstacle rows require exact zero-order-hold planar double-integrator
-    dynamics, bounded acceleration, and the piecewise-linear obstacle motion declared
-    by :class:`MovingBoxObstacle`. Unsupported obstacle models fail closed here; every
-    returned trajectory must still pass :func:`validate_trajectory`.
-    """
+
+def _validate_base_task_dimensions(base: BaseQP, task: EventGraphTask) -> None:
     if base.A.shape[0] != task.horizon:
         raise ValueError("base horizon and event-graph horizon do not match")
     if base.Q.shape[-1] != task.state_dim or base.R.shape[-1] != task.control_dim:
         raise ValueError("base dimensions and event-graph dimensions do not match")
-    if task.obstacles and (
-        not task.control_limit
-        or not _double_integrator_dynamics_supported(task, base, tolerance=1e-10)
-    ):
-        raise ValueError(
-            "continuous obstacle compilation requires bounded exact "
-            "double-integrator dynamics"
-        )
-    assignments = schedule.assignment_map()
-    if (
-        len(schedule.assignments) != len(task.events)
-        or len(assignments) != len(schedule.assignments)
-        or set(assignments) != {event.name for event in task.events}
-    ):
-        raise ValueError("schedule must assign every event exactly once")
-    if not _assignments_obey_precedence(task, schedule.assignments):
-        raise ValueError("schedule violates event precedence")
-    if len(schedule.obstacle_faces) != len(task.obstacles):
-        raise ValueError("schedule obstacle-face count does not match the task")
-    for faces in schedule.obstacle_faces:
-        if len(faces) != task.horizon + 1:
-            raise ValueError("each obstacle needs one face at every knot")
-        if any(face not in tuple(item.value for item in ObstacleFace) for face in faces):
-            raise ValueError("schedule contains an invalid obstacle face")
 
+
+def _build_fixed_row_layout(
+    base: BaseQP,
+    task: EventGraphTask,
+    m_cap: int | None,
+) -> _FixedRowLayout:
+    _validate_base_task_dimensions(base, task)
     required = required_row_capacity(task)
     capacity = required if m_cap is None else m_cap
     if capacity < required:
         raise ValueError(f"m_cap {capacity} is smaller than required capacity {required}")
+
     mandatory = _empty_rows(base, capacity, -1)
     row_keys: list[str] = []
     slot = 0
@@ -884,13 +883,10 @@ def compile_schedule(
         )
         slot += predicate.row_count
 
-    group_choices: list[LogicRowChoice] = []
-    event_slots: dict[str, int] = {}
-    event_widths: dict[str, int] = {}
+    event_slots: list[tuple[str, int]] = []
     for event in task.events:
         width = max(predicate.row_count for predicate in event.alternatives)
-        event_slots[event.name] = slot
-        event_widths[event.name] = width
+        event_slots.append((event.name, slot))
         row_keys.extend(f"event:{event.name}:{row}" for row in range(width))
         slot += width
     until_slots: list[int] = []
@@ -909,48 +905,185 @@ def compile_schedule(
     if slot > capacity:
         raise ValueError("internal row layout exceeds m_cap")
     row_keys.extend(f"unused:{index}" for index in range(slot, capacity))
+    return _FixedRowLayout(
+        capacity=capacity,
+        mandatory_rows=mandatory,
+        row_keys=tuple(row_keys),
+        event_slots=tuple(event_slots),
+        until_slots=tuple(until_slots),
+        obstacle_slot=obstacle_slot,
+    )
 
+
+def _compile_event_choice(
+    base: BaseQP,
+    task: EventGraphTask,
+    layout: _FixedRowLayout,
+    assignment: EventAssignment,
+    schedule_id: int,
+) -> LogicRowChoice:
     events = _event_map(task)
-    until_by_target: dict[str, list[tuple[int, AtomicStrongUntil]]] = {}
-    for index, until in enumerate(task.strong_until):
-        until_by_target.setdefault(until.target_event, []).append((index, until))
-    for event in task.events:
-        assignment = assignments[event.name]
-        if not event.window[0] <= assignment.witness <= event.window[1]:
-            raise ValueError(f"event {event.name!r} witness is outside its window")
-        if not 0 <= assignment.alternative < len(event.alternatives):
-            raise ValueError(f"event {event.name!r} alternative is invalid")
-        if any(
-            assignment.witness < until.start
-            for until in task.strong_until
-            if until.target_event == event.name
-        ):
-            raise ValueError(
-                f"event {event.name!r} occurs before its strong-until start"
-            )
-        predicate = event.alternatives[assignment.alternative]
-        part = _empty_rows(base, capacity, schedule.schedule_id)
+    if assignment.event_name not in events:
+        raise ValueError(f"assignment references unknown event {assignment.event_name!r}")
+    event = events[assignment.event_name]
+    if not event.window[0] <= assignment.witness <= event.window[1]:
+        raise ValueError(f"event {event.name!r} witness is outside its window")
+    if not 0 <= assignment.alternative < len(event.alternatives):
+        raise ValueError(f"event {event.name!r} alternative is invalid")
+    attached_until = tuple(
+        (index, until)
+        for index, until in enumerate(task.strong_until)
+        if until.target_event == event.name
+    )
+    if any(assignment.witness < until.start for _, until in attached_until):
+        raise ValueError(f"event {event.name!r} occurs before its strong-until start")
+
+    event_slots = dict(layout.event_slots)
+    predicate = event.alternatives[assignment.alternative]
+    part = _empty_rows(base, layout.capacity, schedule_id)
+    part = _set_predicate_rows(
+        part,
+        predicate,
+        event_slots[event.name],
+        range(assignment.witness, assignment.witness + event.dwell),
+        task.certification_margin,
+    )
+    for until_index, until in attached_until:
         part = _set_predicate_rows(
             part,
-            predicate,
-            event_slots[event.name],
-            range(assignment.witness, assignment.witness + event.dwell),
+            until.guard,
+            layout.until_slots[until_index],
+            range(until.start, assignment.witness),
             task.certification_margin,
         )
-        for until_index, until in until_by_target.get(event.name, []):
-            part = _set_predicate_rows(
-                part,
-                until.guard,
-                until_slots[until_index],
-                range(until.start, assignment.witness),
-                task.certification_margin,
+    return LogicRowChoice(
+        group_name=f"event:{event.name}",
+        choice_key=(assignment.witness, assignment.alternative),
+        rows=part,
+    )
+
+
+def compile_witness_probe_basis(
+    base: BaseQP,
+    task: EventGraphTask,
+    *,
+    m_cap: int | None = None,
+) -> WitnessProbeBasis:
+    """Compile all event literals in O(sum of domain sizes), not leaf count."""
+    layout = _build_fixed_row_layout(base, task, m_cap)
+    event_by_name = _event_map(task)
+    event_order = _topological_event_order(task)
+    groups = tuple(
+        tuple(
+            _compile_event_choice(base, task, layout, option, -1)
+            for option in _event_options(task, event_by_name[event_name])
+        )
+        for event_name in event_order
+    )
+    return WitnessProbeBasis(
+        event_order=event_order,
+        mandatory_rows=layout.mandatory_rows,
+        event_groups=groups,
+        row_keys=layout.row_keys,
+        m_cap=layout.capacity,
+    )
+
+
+def compile_witness_probe(
+    task: EventGraphTask,
+    basis: WitnessProbeBasis,
+    assignments: Sequence[EventAssignment],
+    *,
+    probe_id: int,
+) -> CompiledWitnessProbe:
+    """Compile a relaxation containing mandatory rows and fixed event literals."""
+    assignments = tuple(assignments)
+    names = tuple(assignment.event_name for assignment in assignments)
+    if len(set(names)) != len(names):
+        raise ValueError("a witness probe may assign an event at most once")
+    if any(name not in basis.event_order for name in names):
+        raise ValueError("witness probe references an unknown event")
+    if not _prefix_can_complete(task, basis.event_order, assignments):
+        raise ValueError("witness probe cannot be completed under precedence")
+
+    selected: list[NodeRows] = [basis.mandatory_rows]
+    group_by_name = dict(zip(basis.event_order, basis.event_groups))
+    for assignment in assignments:
+        key = (assignment.witness, assignment.alternative)
+        matches = tuple(
+            choice
+            for choice in group_by_name[assignment.event_name]
+            if choice.choice_key == key
+        )
+        if len(matches) != 1:
+            raise ValueError(
+                f"invalid literal for event {assignment.event_name!r}: {key}"
             )
+        selected.append(matches[0].rows)
+    rows = _combine_disjoint_rows(selected, probe_id)
+    return CompiledWitnessProbe(probe_id, assignments, rows)
+
+
+def compile_witness_probes(
+    task: EventGraphTask,
+    basis: WitnessProbeBasis,
+    assignments: Iterable[Sequence[EventAssignment]],
+) -> tuple[CompiledWitnessProbe, ...]:
+    return tuple(
+        compile_witness_probe(task, basis, item, probe_id=index)
+        for index, item in enumerate(assignments)
+    )
+
+
+def compile_schedule(
+    base: BaseQP,
+    task: EventGraphTask,
+    schedule: EventGraphSchedule,
+    *,
+    m_cap: int | None = None,
+) -> CompiledSchedule:
+    """Compile one convex candidate with a certified obstacle corridor.
+
+    Continuous obstacle rows require exact zero-order-hold planar double-integrator
+    dynamics, bounded acceleration, and the piecewise-linear obstacle motion declared
+    by :class:`MovingBoxObstacle`. Unsupported obstacle models fail closed here; every
+    returned trajectory must still pass :func:`validate_trajectory`.
+    """
+    _validate_base_task_dimensions(base, task)
+    if task.obstacles and (
+        not task.control_limit
+        or not _double_integrator_dynamics_supported(task, base, tolerance=1e-10)
+    ):
+        raise ValueError(
+            "continuous obstacle compilation requires bounded exact "
+            "double-integrator dynamics"
+        )
+    assignments = schedule.assignment_map()
+    if (
+        len(schedule.assignments) != len(task.events)
+        or len(assignments) != len(schedule.assignments)
+        or set(assignments) != {event.name for event in task.events}
+    ):
+        raise ValueError("schedule must assign every event exactly once")
+    if not _assignments_obey_precedence(task, schedule.assignments):
+        raise ValueError("schedule violates event precedence")
+    if len(schedule.obstacle_faces) != len(task.obstacles):
+        raise ValueError("schedule obstacle-face count does not match the task")
+    for faces in schedule.obstacle_faces:
+        if len(faces) != task.horizon + 1:
+            raise ValueError("each obstacle needs one face at every knot")
+        if any(face not in tuple(item.value for item in ObstacleFace) for face in faces):
+            raise ValueError("schedule contains an invalid obstacle face")
+
+    layout = _build_fixed_row_layout(base, task, m_cap)
+    capacity = layout.capacity
+    mandatory = layout.mandatory_rows
+    row_keys = list(layout.row_keys)
+    group_choices: list[LogicRowChoice] = []
+    for event in task.events:
+        assignment = assignments[event.name]
         group_choices.append(
-            LogicRowChoice(
-                group_name=f"event:{event.name}",
-                choice_key=(assignment.witness, assignment.alternative),
-                rows=part,
-            )
+            _compile_event_choice(base, task, layout, assignment, schedule.schedule_id)
         )
 
     if task.obstacles:
@@ -1008,7 +1141,7 @@ def compile_schedule(
                 + task.certification_margin
             )
             centers = np.asarray(obstacle.centers, dtype=np.float64)
-            segment_slot = obstacle_slot + 2 * obstacle_index
+            segment_slot = layout.obstacle_slot + 2 * obstacle_index
             transition_slot = segment_slot + 1
             for stage, face_value in enumerate(schedule.obstacle_faces[obstacle_index]):
                 face = ObstacleFace(face_value)
