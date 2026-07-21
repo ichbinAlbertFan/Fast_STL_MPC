@@ -413,34 +413,56 @@ def build_circle_direction_envelope(
     return MetricBlocks(Exx=Exx, Euu=metric.Euu, Exu=metric.Exu)
 
 
+def _assemble_metric_host(metric: MetricBlocks) -> np.ndarray:
+    Exx, Euu, Exu = jax.device_get((metric.Exx, metric.Euu, metric.Exu))
+    Exx = np.asarray(Exx, dtype=np.float64)
+    Euu = np.asarray(Euu, dtype=np.float64)
+    Exu = np.asarray(Exu, dtype=np.float64)
+    upper = np.concatenate((Exx, Exu), axis=-1)
+    lower = np.concatenate((np.swapaxes(Exu, -1, -2), Euu), axis=-1)
+    return np.concatenate((upper, lower), axis=-2)
+
+
+def _stack_full_grams(nodes: Sequence[NodeRows]) -> np.ndarray:
+    payload = jax.device_get(
+        tuple((node.C, node.D, node.active) for node in nodes)
+    )
+    C = np.stack(
+        [
+            np.where(np.asarray(active)[..., None], np.asarray(C_value), 0.0)
+            for C_value, _, active in payload
+        ],
+        axis=0,
+    )
+    D = np.stack(
+        [
+            np.where(np.asarray(active)[..., None], np.asarray(D_value), 0.0)
+            for _, D_value, active in payload
+        ],
+        axis=0,
+    )
+    full_rows = np.concatenate((C, D), axis=-1)
+    return np.einsum("btmi,btmj->btij", full_rows, full_rows)
+
+
 def verify_envelope(
     metric: MetricBlocks,
     nodes: Iterable[NodeRows],
     tol: float = 1e-9,
 ) -> EnvelopeCheck:
     nodes = _nodes_tuple(nodes)
-    envelope = np.array(
-        jax.device_get(assemble_metric(metric)), dtype=np.float64, copy=True
+    envelope = np.array(_assemble_metric_host(metric), copy=True)
+    grams = _stack_full_grams(nodes)
+    difference = envelope[None, ...] - grams
+    difference = 0.5 * (difference + np.swapaxes(difference, -1, -2))
+    minimum_eigenvalues = np.linalg.eigvalsh(difference)[..., 0]
+    flat_index = int(np.argmin(minimum_eigenvalues))
+    node_index, worst_stage = np.unravel_index(
+        flat_index, minimum_eigenvalues.shape
     )
-    worst = np.inf
-    worst_id = -1
-    worst_stage = -1
-    for fallback_id, node in enumerate(nodes):
-        gram = np.asarray(
-            jax.device_get(assemble_metric(exact_gram_metric(node))),
-            dtype=np.float64,
-        )
-        schedule_id = int(np.asarray(jax.device_get(node.schedule_id)))
-        if np.asarray(node.schedule_id).ndim != 0:
-            schedule_id = fallback_id
-        for stage in range(envelope.shape[0]):
-            difference = envelope[stage] - gram[stage]
-            difference = 0.5 * (difference + difference.T)
-            eigenvalue = float(np.linalg.eigvalsh(difference)[0])
-            if eigenvalue < worst:
-                worst = eigenvalue
-                worst_id = schedule_id
-                worst_stage = stage
+    worst = float(minimum_eigenvalues[node_index, worst_stage])
+    raw_id = np.asarray(jax.device_get(nodes[node_index].schedule_id))
+    worst_id = int(raw_id) if raw_id.ndim == 0 else int(node_index)
     return EnvelopeCheck(worst >= -tol, worst, worst_id, worst_stage)
 
 
@@ -452,33 +474,28 @@ def repair_envelope_roundoff(
     relative_margin: float = 1e-10,
 ) -> MetricBlocks:
     nodes = _nodes_tuple(nodes)
-    envelope = np.array(
-        jax.device_get(assemble_metric(metric)), dtype=np.float64, copy=True
-    )
-    grams = [
-        np.asarray(jax.device_get(assemble_metric(exact_gram_metric(node))), dtype=np.float64)
-        for node in nodes
-    ]
-    for stage in range(envelope.shape[0]):
-        stage_worst = min(
-            float(np.linalg.eigvalsh(0.5 * (
-                envelope[stage] - gram[stage]
-                + (envelope[stage] - gram[stage]).T
-            ))[0])
-            for gram in grams
+    envelope = np.array(_assemble_metric_host(metric), copy=True)
+    grams = _stack_full_grams(nodes)
+    difference = envelope[None, ...] - grams
+    difference = 0.5 * (difference + np.swapaxes(difference, -1, -2))
+    stage_worst = np.min(np.linalg.eigvalsh(difference)[..., 0], axis=0)
+    invalid_stages = np.flatnonzero(stage_worst < -tol)
+    if invalid_stages.size:
+        stage = int(invalid_stages[0])
+        raise InvalidEnvelopeError(
+            f"envelope misses stage {stage}: lambda_min={stage_worst[stage]:.3e}"
         )
-        if stage_worst < -tol:
-            raise InvalidEnvelopeError(
-                f"envelope misses stage {stage}: lambda_min={stage_worst:.3e}"
-            )
-        spectral_scale = max(float(np.linalg.norm(envelope[stage], ord=2)), 1.0)
-        delta = max(0.0, -stage_worst) + relative_margin * spectral_scale
-        envelope[stage] = 0.5 * (envelope[stage] + envelope[stage].T)
-        margin_eye = np.eye(envelope.shape[-1])
-        if stage == envelope.shape[0] - 1:
-            margin_eye[metric.Exx.shape[-1]:, :] = 0.0
-            margin_eye[:, metric.Exx.shape[-1]:] = 0.0
-        envelope[stage] += delta * margin_eye
+    envelope = 0.5 * (envelope + np.swapaxes(envelope, -1, -2))
+    spectral_scale = np.maximum(
+        np.linalg.norm(envelope, ord=2, axis=(-2, -1)), 1.0
+    )
+    delta = np.maximum(0.0, -stage_worst) + relative_margin * spectral_scale
+    margin_eye = np.broadcast_to(
+        np.eye(envelope.shape[-1], dtype=envelope.dtype), envelope.shape
+    ).copy()
+    margin_eye[-1, metric.Exx.shape[-1]:, :] = 0.0
+    margin_eye[-1, :, metric.Exx.shape[-1]:] = 0.0
+    envelope += delta[:, None, None] * margin_eye
     return split_metric(jnp.asarray(envelope, dtype=metric.Exx.dtype), metric.Exx.shape[-1])
 
 
