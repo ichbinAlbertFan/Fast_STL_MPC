@@ -57,16 +57,32 @@ class MapsConfig:
     original_tolerance: float = 1e-5
 
     def __post_init__(self):
-        if not self.rho_ladder or any(rho <= 0.0 for rho in self.rho_ladder):
+        if not self.rho_ladder or any(
+            not np.isfinite(rho) or rho <= 0.0 for rho in self.rho_ladder
+        ):
             raise ValueError("rho_ladder must contain positive values")
         if tuple(sorted(self.rho_ladder)) != self.rho_ladder:
             raise ValueError("rho_ladder must be sorted")
         if self.max_iterations <= 0 or self.quantum <= 0:
             raise ValueError("iteration limits must be positive")
-        if self.eps_abs <= 0.0 or self.eps_rel <= 0.0:
-            raise ValueError("solver tolerances must be positive")
-        if self.screen_residual_weight < 0.0:
-            raise ValueError("screen_residual_weight must be nonnegative")
+        positive_values = (
+            self.eps_abs,
+            self.eps_rel,
+            self.rho_balance,
+            self.original_tolerance,
+        )
+        if any(not np.isfinite(value) or value <= 0.0 for value in positive_values):
+            raise ValueError("solver tolerances and scales must be finite and positive")
+        nonnegative_values = (
+            self.psd_tol,
+            self.jitter_max,
+            self.screen_residual_weight,
+        )
+        if any(
+            not np.isfinite(value) or value < 0.0
+            for value in nonnegative_values
+        ):
+            raise ValueError("solver margins and weights must be finite and nonnegative")
 
 
 @register_pytree_node_class
@@ -169,7 +185,9 @@ class DualLowerBound(NamedTuple):
     lagrangian_value: Array
     box_support: Array
     stationarity_residual_l2: Array
+    stationarity_error_l2: Array
     correction: Array
+    roundoff_bound: Array
 
 
 class MapsIterationInfo(NamedTuple):
@@ -233,6 +251,10 @@ def validate_base_qp(base: BaseQP) -> None:
         actual = getattr(base, name).shape
         if actual != shape:
             raise ValueError(f"{name} must have shape {shape}, got {actual}")
+    for name in ("Q", "R"):
+        value = np.asarray(getattr(base, name))
+        if not np.array_equal(value, np.swapaxes(value, -1, -2)):
+            raise ValueError(f"{name} must be exactly symmetric")
 
 
 def validate_node_rows(base: BaseQP, rows: NodeRows) -> None:
@@ -950,6 +972,50 @@ def quadratic_objective(base: BaseQP, x: Array, u: Array) -> Array:
     return state_cost + state_linear + control_cost + control_linear + cross
 
 
+def quadratic_objective_roundoff_bound(base: BaseQP, x: Array, u: Array) -> Array:
+    """Forward-error allowance for evaluating the quadratic objective in FP64."""
+    stage_u = u[:-1]
+    scale = (
+        0.5
+        * jnp.einsum("ti,tij,tj->", jnp.abs(x), jnp.abs(base.Q), jnp.abs(x))
+        + jnp.einsum("ti,ti->", jnp.abs(base.q), jnp.abs(x))
+        + 0.5
+        * jnp.einsum(
+            "ti,tij,tj->",
+            jnp.abs(stage_u),
+            jnp.abs(base.R),
+            jnp.abs(stage_u),
+        )
+        + jnp.einsum("ti,ti->", jnp.abs(base.r), jnp.abs(stage_u))
+        + jnp.einsum(
+            "ti,tij,tj->",
+            jnp.abs(x[:-1]),
+            jnp.abs(base.M),
+            jnp.abs(stage_u),
+        )
+    )
+    operation_count = float(
+        8
+        * (base.A.shape[0] + 1)
+        * (
+            base.Q.shape[-1] * base.Q.shape[-1]
+            + base.R.shape[-1] * base.R.shape[-1]
+            + base.Q.shape[-1] * base.R.shape[-1]
+            + 1
+        )
+    )
+    unit_roundoff = jnp.asarray(jnp.finfo(base.Q.dtype).eps, dtype=base.Q.dtype)
+    numerator = operation_count * unit_roundoff
+    gamma = numerator / jnp.maximum(1.0 - numerator, 0.5)
+    bound = 4.0 * gamma * jnp.maximum(1.0, scale)
+    bound = jnp.nextafter(bound, jnp.asarray(jnp.inf, dtype=base.Q.dtype))
+    return jnp.where(
+        jnp.asarray(jnp.finfo(base.Q.dtype).bits >= 64),
+        bound,
+        jnp.asarray(jnp.inf, dtype=base.Q.dtype),
+    )
+
+
 def conservative_stage_strong_convexity(base: BaseQP) -> float:
     """Return a roundoff-deflated lower bound for the reduced control Hessian."""
     Q = np.asarray(jax.device_get(base.Q), dtype=np.float64)
@@ -1018,16 +1084,60 @@ def evaluate_dual_lower_bound(
     unconstrained_factor: MetricFactor,
     strong_convexity: float | Array,
 ) -> DualLowerBound:
-    """Evaluate a safe quadratic dual bound with a stationarity correction."""
+    """Evaluate a roundoff-deflated quadratic dual lower bound."""
     multiplier = jnp.where(rows.active, multiplier, 0.0)
     row_x, row_u = row_adjoint(rows, multiplier)
     q_linear = base.q + row_x
     r_linear = _pad_r(base) + row_u
-    x, u, _ = solve_affine_with_metric_factors(
+    _, u, _ = solve_affine_with_metric_factors(
         unconstrained_factor,
         q_linear,
         r_linear,
     )
+
+    dtype = base.Q.dtype
+    operation_count = float(
+        16
+        * (base.A.shape[0] + 1)
+        * (
+            base.Q.shape[-1] * base.Q.shape[-1]
+            + base.R.shape[-1] * base.R.shape[-1]
+            + base.Q.shape[-1] * base.R.shape[-1]
+            + rows.C.shape[1]
+            * (base.Q.shape[-1] + base.R.shape[-1])
+            + 1
+        )
+    )
+    unit_roundoff = jnp.asarray(jnp.finfo(dtype).eps, dtype=dtype)
+    gamma_numerator = operation_count * unit_roundoff
+    roundoff_valid = gamma_numerator < 0.25
+    gamma = gamma_numerator / jnp.maximum(1.0 - gamma_numerator, 0.5)
+    inflation = 8.0 * gamma
+
+    def rollout_step(carry, inputs):
+        x_t, error_t = carry
+        A_t, B_t, c_t, u_t = inputs
+        x_next = A_t @ x_t + B_t @ u_t + c_t
+        magnitude = (
+            jnp.abs(A_t) @ (jnp.abs(x_t) + error_t)
+            + jnp.abs(B_t) @ jnp.abs(u_t)
+            + jnp.abs(c_t)
+        )
+        error_next = jnp.abs(A_t) @ error_t + inflation * magnitude
+        return (x_next, error_next), (x_next, error_next)
+
+    _, (x_tail, error_tail) = lax.scan(
+        rollout_step,
+        (base.c[0], jnp.zeros_like(base.c[0])),
+        (base.A, base.B, base.c[1:], u[:-1]),
+    )
+    x = jnp.concatenate((base.c[0][None], x_tail), axis=0)
+    x_error = jnp.concatenate(
+        (jnp.zeros_like(base.c[0])[None], error_tail),
+        axis=0,
+    )
+    x_magnitude = jnp.abs(x) + x_error
+    u_magnitude = jnp.abs(u[:-1])
     row_values = apply_rows(rows, x, u)
     lagrangian_value = quadratic_objective(base, x, u) + jnp.sum(
         multiplier * row_values
@@ -1040,6 +1150,10 @@ def evaluate_dual_lower_bound(
     upper_terms = jnp.where(upper_finite, rows.ub * positive, 0.0)
     lower_terms = jnp.where(lower_finite, rows.lb * negative, 0.0)
     box_support = jnp.sum(upper_terms) + jnp.sum(lower_terms)
+    support_scale = jnp.maximum(
+        1.0,
+        jnp.sum(jnp.abs(upper_terms)) + jnp.sum(jnp.abs(lower_terms)),
+    )
     multiplier_domain_valid = (
         jnp.max(jnp.where(upper_finite, 0.0, positive)) == 0.0
     ) & (jnp.max(jnp.where(lower_finite, 0.0, -negative)) == 0.0)
@@ -1052,21 +1166,202 @@ def evaluate_dual_lower_bound(
         r_linear,
     )
     residual_l2 = jnp.linalg.norm(reduced_gradient.reshape(-1), ord=2)
-    strong_convexity = jnp.asarray(strong_convexity, dtype=base.Q.dtype)
-    correction = 0.5 * residual_l2 * residual_l2 / jnp.maximum(
-        strong_convexity,
-        jnp.finfo(base.Q.dtype).tiny,
+
+    abs_multiplier = jnp.abs(multiplier)
+    row_x_scale = jnp.einsum("tmi,tm->ti", jnp.abs(rows.C), abs_multiplier)
+    row_u_scale = jnp.einsum("tmi,tm->ti", jnp.abs(rows.D), abs_multiplier)
+    state_gradient_scale = (
+        jnp.einsum("tij,tj->ti", jnp.abs(base.Q), x_magnitude)
+        + jnp.abs(base.q)
+        + row_x_scale
     )
-    candidate = lagrangian_value - box_support - correction
+    state_gradient_scale = state_gradient_scale.at[:-1].add(
+        jnp.einsum("tij,tj->ti", jnp.abs(base.M), u_magnitude)
+    )
+    control_gradient_scale = (
+        jnp.einsum("tij,tj->ti", jnp.abs(base.R), u_magnitude)
+        + jnp.abs(base.r)
+        + row_u_scale[:-1]
+        + jnp.einsum("tji,tj->ti", jnp.abs(base.M), x_magnitude[:-1])
+    )
+    state_gradient_input_error = jnp.einsum(
+        "tij,tj->ti",
+        jnp.abs(base.Q),
+        x_error,
+    )
+    control_gradient_input_error = jnp.einsum(
+        "tji,tj->ti",
+        jnp.abs(base.M),
+        x_error[:-1],
+    )
+
+    def gradient_error_step(carry, elems):
+        costate_scale_next, costate_error_next = carry
+        (
+            A_t,
+            B_t,
+            state_scale_t,
+            control_scale_t,
+            state_error_t,
+            control_error_t,
+        ) = elems
+        gradient_scale = control_scale_t + B_t.T @ costate_scale_next
+        costate_scale = state_scale_t + A_t.T @ costate_scale_next
+        gradient_error = (
+            control_error_t
+            + B_t.T @ costate_error_next
+            + inflation * gradient_scale
+        )
+        costate_error = (
+            state_error_t
+            + A_t.T @ costate_error_next
+            + inflation * costate_scale
+        )
+        return (costate_scale, costate_error), gradient_error
+
+    terminal_costate_scale = state_gradient_scale[-1]
+    terminal_costate_error = (
+        state_gradient_input_error[-1]
+        + inflation * terminal_costate_scale
+    )
+    _, gradient_error = lax.scan(
+        gradient_error_step,
+        (terminal_costate_scale, terminal_costate_error),
+        (
+            jnp.abs(base.A),
+            jnp.abs(base.B),
+            state_gradient_scale[:-1],
+            control_gradient_scale,
+            state_gradient_input_error[:-1],
+            control_gradient_input_error,
+        ),
+        reverse=True,
+    )
+    gradient_error_l2 = jnp.linalg.norm(gradient_error.reshape(-1), ord=2)
+    gradient_upper_l2 = jnp.nextafter(
+        (residual_l2 + gradient_error_l2) * (1.0 + 8.0 * unit_roundoff),
+        jnp.asarray(jnp.inf, dtype=dtype),
+    )
+    strong_convexity = jnp.asarray(strong_convexity, dtype=base.Q.dtype)
+    correction = jnp.nextafter(
+        (
+            0.5
+            * gradient_upper_l2
+            * gradient_upper_l2
+            / jnp.maximum(strong_convexity, jnp.finfo(base.Q.dtype).tiny)
+        )
+        * (1.0 + 8.0 * unit_roundoff),
+        jnp.asarray(jnp.inf, dtype=dtype),
+    )
+
+    state_quadratic_scale = 0.5 * jnp.einsum(
+        "ti,tij,tj->",
+        x_magnitude,
+        jnp.abs(base.Q),
+        x_magnitude,
+    )
+    state_linear_scale = jnp.einsum(
+        "ti,ti->",
+        jnp.abs(base.q),
+        x_magnitude,
+    )
+    control_quadratic_scale = 0.5 * jnp.einsum(
+        "ti,tij,tj->",
+        u_magnitude,
+        jnp.abs(base.R),
+        u_magnitude,
+    )
+    control_linear_scale = jnp.einsum(
+        "ti,ti->",
+        jnp.abs(base.r),
+        u_magnitude,
+    )
+    cross_scale = jnp.einsum(
+        "ti,tij,tj->",
+        x_magnitude[:-1],
+        jnp.abs(base.M),
+        u_magnitude,
+    )
+    row_value_scale = (
+        jnp.einsum("tmi,ti->tm", jnp.abs(rows.C), x_magnitude)
+        + jnp.einsum(
+            "tmi,ti->tm",
+            jnp.abs(rows.D),
+            jnp.abs(u),
+        )
+    )
+    row_lagrangian_scale = jnp.sum(abs_multiplier * row_value_scale)
+    lagrangian_scale = jnp.maximum(
+        1.0,
+        state_quadratic_scale
+        + state_linear_scale
+        + control_quadratic_scale
+        + control_linear_scale
+        + cross_scale
+        + row_lagrangian_scale,
+    )
+
+    state_quadratic_error = 0.5 * (
+        jnp.einsum("ti,tij,tj->", x_error, jnp.abs(base.Q), jnp.abs(x))
+        + jnp.einsum("ti,tij,tj->", jnp.abs(x), jnp.abs(base.Q), x_error)
+        + jnp.einsum("ti,tij,tj->", x_error, jnp.abs(base.Q), x_error)
+    )
+    state_linear_error = jnp.einsum(
+        "ti,ti->",
+        jnp.abs(base.q),
+        x_error,
+    )
+    cross_error = jnp.einsum(
+        "ti,tij,tj->",
+        x_error[:-1],
+        jnp.abs(base.M),
+        u_magnitude,
+    )
+    row_state_error = jnp.sum(
+        abs_multiplier
+        * jnp.einsum("tmi,ti->tm", jnp.abs(rows.C), x_error)
+    )
+    base_roundoff_bound = (
+        state_quadratic_error
+        + state_linear_error
+        + cross_error
+        + row_state_error
+        + inflation * (lagrangian_scale + support_scale)
+    )
+    final_arithmetic_scale = jnp.maximum(
+        1.0,
+        jnp.abs(lagrangian_value)
+        + jnp.abs(box_support)
+        + jnp.abs(correction)
+        + jnp.abs(base_roundoff_bound),
+    )
+    roundoff_bound = jnp.nextafter(
+        base_roundoff_bound
+        + 16.0 * unit_roundoff * final_arithmetic_scale,
+        jnp.asarray(jnp.inf, dtype=dtype),
+    )
+    candidate = jnp.nextafter(
+        lagrangian_value - box_support - correction - roundoff_bound,
+        jnp.asarray(-jnp.inf, dtype=dtype),
+    )
     finite = (
         jnp.all(jnp.isfinite(x))
         & jnp.all(jnp.isfinite(u))
         & jnp.isfinite(lagrangian_value)
         & jnp.isfinite(box_support)
         & jnp.isfinite(residual_l2)
+        & jnp.isfinite(gradient_error_l2)
         & jnp.isfinite(correction)
+        & jnp.isfinite(roundoff_bound)
     )
-    valid = finite & multiplier_domain_valid & (strong_convexity > 0.0)
+    precision_valid = jnp.asarray(jnp.finfo(base.Q.dtype).bits >= 64)
+    valid = (
+        finite
+        & multiplier_domain_valid
+        & (strong_convexity > 0.0)
+        & precision_valid
+        & roundoff_valid
+    )
     value = jnp.where(
         valid,
         candidate,
@@ -1078,7 +1373,9 @@ def evaluate_dual_lower_bound(
         lagrangian_value=lagrangian_value,
         box_support=box_support,
         stationarity_residual_l2=residual_l2,
+        stationarity_error_l2=gradient_error_l2,
         correction=correction,
+        roundoff_bound=roundoff_bound,
     )
 
 
@@ -1222,6 +1519,8 @@ def solve_maps_probe_node(
     certificate_warmup: int = 8,
     certificate_frequency: int = 4,
     eps_infeas: float = 1e-7,
+    control_lower: Array | None = None,
+    control_upper: Array | None = None,
 ) -> MapsProbeResult:
     """Solve a theory probe and expose an independently checked Farkas ray."""
     if certificate_warmup < 1:
@@ -1244,6 +1543,8 @@ def solve_maps_probe_node(
         zero_ray,
         atol=eps_infeas,
         rtol=eps_infeas,
+        control_lower=control_lower,
+        control_upper=control_upper,
     )
     finite0 = (
         jnp.all(jnp.isfinite(state0.x))
@@ -1280,6 +1581,8 @@ def solve_maps_probe_node(
                 factor.rho * (new_state.y - state.y),
                 atol=eps_infeas,
                 rtol=eps_infeas,
+                control_lower=control_lower,
+                control_upper=control_upper,
             )
 
         new_certificate = lax.cond(
@@ -1360,6 +1663,8 @@ def build_maps_probe_batch_kernel(
     certificate_warmup: int = 8,
     certificate_frequency: int = 4,
     eps_infeas: float = 1e-7,
+    control_lower: Array | None = None,
+    control_upper: Array | None = None,
 ):
     solve_one = lambda base, rows, metric, factor: solve_maps_probe_node(
         cfg,
@@ -1371,6 +1676,8 @@ def build_maps_probe_batch_kernel(
         certificate_warmup=certificate_warmup,
         certificate_frequency=certificate_frequency,
         eps_infeas=eps_infeas,
+        control_lower=control_lower,
+        control_upper=control_upper,
     )
     return jax.jit(jax.vmap(solve_one, in_axes=(None, 0, None, None)))
 

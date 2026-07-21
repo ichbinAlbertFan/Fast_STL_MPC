@@ -75,8 +75,12 @@ class FarkasCertificate(NamedTuple):
     adjoint_residual_inf: jnp.ndarray
     adjoint_tolerance: jnp.ndarray
     shifted_support: jnp.ndarray
+    corrected_support: jnp.ndarray
     support_tolerance: jnp.ndarray
+    roundoff_bound: jnp.ndarray
     bound_domain_violation: jnp.ndarray
+    control_minimum: jnp.ndarray
+    control_domain_valid: jnp.ndarray
     finite: jnp.ndarray
 
 
@@ -475,8 +479,8 @@ def admm_residuals(z, w, w_prev, y, rho, eps_abs=1e-2, eps_rel=1e-2):
     return r_norm, s_norm, eps_pri, eps_dual
 
 
-def _constraint_control_adjoint_inf_norm(A, B, C, D, cert):
-    """Infinity norm of H^T cert for the condensed control parametrization."""
+def _constraint_control_adjoint(A, B, C, D, cert):
+    """Apply H^T for the dynamics-condensed constraint operator H."""
     lambda_T = jnp.einsum("mi,m->i", C[-1], cert[-1])
 
     def step(lambda_next, elems):
@@ -491,7 +495,11 @@ def _constraint_control_adjoint_inf_norm(A, B, C, D, cert):
         (A, B, C[:-1], D[:-1], cert[:-1]),
         reverse=True,
     )
-    return jnp.max(jnp.abs(grad_u))
+    return grad_u
+
+
+def _constraint_control_adjoint_inf_norm(A, B, C, D, cert):
+    return jnp.max(jnp.abs(_constraint_control_adjoint(A, B, C, D, cert)))
 
 
 def zero_control_constraint_offset(A, C, c):
@@ -519,12 +527,17 @@ def verify_box_farkas_ray(
     *,
     atol,
     rtol,
+    control_lower=None,
+    control_upper=None,
 ) -> FarkasCertificate:
-    """Independently validate a normalized numerical Farkas ray.
+    """Validate a normalized infeasibility ray by bounded-domain separation.
 
     The underlying feasibility system is obtained after eliminating affine
     dynamics: ``lb <= H u + d <= ub``.  Infinite bounds are allowed, but their
-    corresponding ray signs are checked explicitly.
+    corresponding ray signs are checked exactly.  A nonzero ``H.T @ ray`` is
+    accepted only when explicit finite control bounds make its worst-case
+    contribution smaller than the negative separation margin.  Without such
+    bounds, the condensed control operator must be structurally zero.
     """
     dtype = ray.dtype
     ray_norm = jnp.linalg.norm(ray.reshape(-1), ord=jnp.inf)
@@ -539,6 +552,11 @@ def verify_box_farkas_ray(
     bound_violation = jnp.maximum(free_upper_violation, free_lower_violation)
 
     affine_offset = zero_control_constraint_offset(A, C, c)
+    affine_scale = zero_control_constraint_offset(
+        jnp.abs(A),
+        jnp.abs(C),
+        jnp.abs(c),
+    )
     upper_terms = jnp.where(
         ub_finite,
         (ub_w - affine_offset) * pos,
@@ -550,23 +568,22 @@ def verify_box_farkas_ray(
         0.0,
     )
     support = jnp.sum(upper_terms) + jnp.sum(lower_terms)
-    support_scale = jnp.maximum(
-        1.0,
-        jnp.sum(jnp.abs(upper_terms)) + jnp.sum(jnp.abs(lower_terms)),
-    )
-    support_tolerance = (
-        jnp.asarray(atol, dtype=dtype)
-        + jnp.asarray(rtol, dtype=dtype) * support_scale
-    )
-
-    adjoint = _constraint_control_adjoint_inf_norm(
+    control_adjoint = _constraint_control_adjoint(
         A,
         B,
         C,
         D,
         normalized,
     )
+    adjoint = jnp.max(jnp.abs(control_adjoint))
     adjoint_scale = _constraint_control_adjoint_inf_norm(
+        jnp.abs(A),
+        jnp.abs(B),
+        jnp.abs(C),
+        jnp.abs(D),
+        jnp.abs(normalized),
+    )
+    control_adjoint_scale = _constraint_control_adjoint(
         jnp.abs(A),
         jnp.abs(B),
         jnp.abs(C),
@@ -577,8 +594,81 @@ def verify_box_farkas_ray(
         jnp.asarray(atol, dtype=dtype)
         + jnp.asarray(rtol, dtype=dtype) * jnp.maximum(1.0, adjoint_scale)
     )
-    bound_tolerance = jnp.asarray(atol, dtype=dtype) + jnp.asarray(
-        rtol, dtype=dtype
+
+    if (control_lower is None) != (control_upper is None):
+        raise ValueError("control_lower and control_upper must be provided together")
+    if control_lower is None:
+        structurally_zero = jnp.all(B == 0.0) & jnp.all(D == 0.0)
+        control_minimum = jnp.asarray(0.0, dtype=dtype)
+        control_domain_valid = structurally_zero
+        control_scale = jnp.asarray(0.0, dtype=dtype)
+    else:
+        expected_control_shape = (A.shape[0], B.shape[-1])
+        if control_lower.shape != expected_control_shape:
+            raise ValueError(
+                f"control_lower must have shape {expected_control_shape}"
+            )
+        if control_upper.shape != expected_control_shape:
+            raise ValueError(
+                f"control_upper must have shape {expected_control_shape}"
+            )
+        control_terms = jnp.where(
+            control_adjoint >= 0.0,
+            control_adjoint * control_lower,
+            control_adjoint * control_upper,
+        )
+        control_minimum = jnp.sum(control_terms)
+        control_scale = jnp.sum(jnp.abs(control_terms))
+        control_domain_valid = (
+            jnp.all(jnp.isfinite(control_lower))
+            & jnp.all(jnp.isfinite(control_upper))
+            & jnp.all(control_lower <= control_upper)
+        )
+
+    corrected_support = support - control_minimum
+    support_scale = jnp.maximum(
+        1.0,
+        jnp.sum(jnp.abs(upper_terms))
+        + jnp.sum(jnp.abs(lower_terms))
+        + control_scale,
+    )
+    support_tolerance = (
+        jnp.asarray(atol, dtype=dtype)
+        + jnp.asarray(rtol, dtype=dtype) * support_scale
+    )
+
+    operation_count = float(
+        8
+        * (A.shape[0] + 1)
+        * (A.shape[-1] + B.shape[-1] + C.shape[1] + 1)
+    )
+    unit_roundoff = jnp.asarray(jnp.finfo(dtype).eps, dtype=dtype)
+    gamma_numerator = operation_count * unit_roundoff
+    roundoff_valid = gamma_numerator < 0.25
+    gamma = gamma_numerator / jnp.maximum(1.0 - gamma_numerator, 0.5)
+    inflation = 4.0 * gamma
+
+    affine_error = inflation * affine_scale
+    ray_abs = pos - neg
+    support_arithmetic_error = inflation * support_scale
+    support_offset_error = jnp.sum(ray_abs * affine_error)
+    if control_lower is None:
+        control_residual_error = jnp.asarray(0.0, dtype=dtype)
+    else:
+        control_abs_bound = jnp.maximum(
+            jnp.abs(control_lower),
+            jnp.abs(control_upper),
+        )
+        adjoint_error = inflation * control_adjoint_scale
+        control_residual_error = (
+            jnp.sum(adjoint_error * control_abs_bound)
+            + inflation * control_scale
+        )
+    roundoff_bound = jnp.nextafter(
+        support_arithmetic_error
+        + support_offset_error
+        + control_residual_error,
+        jnp.asarray(jnp.inf, dtype=dtype),
     )
 
     matrix_finite = (
@@ -595,14 +685,22 @@ def verify_box_farkas_ray(
         & jnp.all(lb_w != jnp.inf)
         & jnp.all(ub_w != -jnp.inf)
     )
-    finite = matrix_finite & bounds_valid & jnp.all(jnp.isfinite(ray))
+    precision_valid = jnp.asarray(jnp.finfo(dtype).bits >= 64)
+    finite = (
+        matrix_finite
+        & bounds_valid
+        & jnp.all(jnp.isfinite(ray))
+        & precision_valid
+        & roundoff_valid
+        & jnp.isfinite(roundoff_bound)
+    )
     nonzero = ray_norm > jnp.finfo(dtype).tiny
     certified = (
         finite
         & nonzero
-        & (adjoint <= adjoint_tolerance)
-        & (bound_violation <= bound_tolerance)
-        & (support < -support_tolerance)
+        & control_domain_valid
+        & (bound_violation == 0.0)
+        & (corrected_support < -(support_tolerance + roundoff_bound))
     )
     return FarkasCertificate(
         ray=normalized,
@@ -611,8 +709,12 @@ def verify_box_farkas_ray(
         adjoint_residual_inf=adjoint,
         adjoint_tolerance=adjoint_tolerance,
         shifted_support=support,
+        corrected_support=corrected_support,
         support_tolerance=support_tolerance,
+        roundoff_bound=roundoff_bound,
         bound_domain_violation=bound_violation,
+        control_minimum=control_minimum,
+        control_domain_valid=control_domain_valid,
         finite=finite,
     )
 

@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+from dataclasses import replace
+
 import jax
 import jax.numpy as jnp
 import numpy as np
@@ -15,7 +17,10 @@ from primal_dual_ilqr.maps_rss import (
     build_maps_probe_batch_kernel,
     build_metric_factor,
     conservative_stage_strong_convexity,
+    quadratic_objective,
+    quadratic_objective_roundoff_bound,
     stack_nodes,
+    validate_base_qp,
     zero_metric,
 )
 from primal_dual_ilqr.osqp_reference import solve_osqp_node
@@ -158,6 +163,100 @@ def test_invalid_ray_or_bound_domain_never_certifies():
     assert not bool(invalid_bounds.certified)
 
 
+def test_small_nonzero_adjoint_cannot_certify_without_residual_control_bound():
+    base = replace(
+        make_fixed_state_base(0.0),
+        B=jnp.asarray([[[1e-8]]], dtype=jnp.float64),
+    )
+    rows = terminal_lower_bound(1.0, 0)
+    ray = jnp.asarray([[0.0], [-1.0]], dtype=jnp.float64)
+    unbounded = verify_box_farkas_ray(
+        base.A,
+        base.B,
+        rows.C,
+        rows.D,
+        base.c,
+        rows.lb,
+        rows.ub,
+        ray,
+        atol=1e-7,
+        rtol=1e-7,
+    )
+    assert float(unbounded.adjoint_residual_inf) == 1e-8
+    assert not bool(unbounded.control_domain_valid)
+    assert not bool(unbounded.certified)
+
+    feasible_large_control = verify_box_farkas_ray(
+        base.A,
+        base.B,
+        rows.C,
+        rows.D,
+        base.c,
+        rows.lb,
+        rows.ub,
+        ray,
+        atol=1e-7,
+        rtol=1e-7,
+        control_lower=jnp.asarray([[-1e9]], dtype=jnp.float64),
+        control_upper=jnp.asarray([[1e9]], dtype=jnp.float64),
+    )
+    assert bool(feasible_large_control.control_domain_valid)
+    assert float(feasible_large_control.corrected_support) > 0.0
+    assert not bool(feasible_large_control.certified)
+
+    infeasible_bounded_control = verify_box_farkas_ray(
+        base.A,
+        base.B,
+        rows.C,
+        rows.D,
+        base.c,
+        rows.lb,
+        rows.ub,
+        ray,
+        atol=1e-7,
+        rtol=1e-7,
+        control_lower=jnp.asarray([[-1.0]], dtype=jnp.float64),
+        control_upper=jnp.asarray([[1.0]], dtype=jnp.float64),
+    )
+    assert bool(infeasible_bounded_control.certified)
+
+
+def test_large_cancellation_roundoff_cannot_create_false_certificate():
+    A = jnp.zeros((1, 1, 1), dtype=jnp.float64)
+    B = jnp.zeros((1, 1, 2), dtype=jnp.float64)
+    C = jnp.zeros((2, 3, 1), dtype=jnp.float64)
+    D = jnp.asarray(
+        [
+            [[1e16, -1e16], [1.0, 0.0], [-1e16, 1e16]],
+            [[0.0, 0.0], [0.0, 0.0], [0.0, 0.0]],
+        ],
+        dtype=jnp.float64,
+    )
+    c = jnp.zeros((2, 1), dtype=jnp.float64)
+    feasible_control = np.asarray([-1.0, -1.0])
+    equality = np.asarray(D[0]) @ feasible_control
+    lb = jnp.asarray([equality, [-np.inf, -np.inf, -np.inf]])
+    ub = jnp.asarray([equality, [np.inf, np.inf, np.inf]])
+    ray = jnp.asarray([[1.0, 1.0, 1.0], [0.0, 0.0, 0.0]])
+    certificate = verify_box_farkas_ray(
+        A,
+        B,
+        C,
+        D,
+        c,
+        lb,
+        ub,
+        ray,
+        atol=1e-7,
+        rtol=1e-7,
+        control_lower=jnp.asarray([[-1.0, -1.0]]),
+        control_upper=jnp.asarray([[1.0, 1.0]]),
+    )
+    np.testing.assert_allclose(np.asarray(D[0]) @ feasible_control, equality)
+    assert float(certificate.roundoff_bound) > 1.0
+    assert not bool(certificate.certified)
+
+
 def test_corrected_dual_bound_is_below_reference_optimum():
     base = BaseQP(
         Q=jnp.ones((2, 1, 1), dtype=jnp.float64),
@@ -193,3 +292,114 @@ def test_corrected_dual_bound_is_below_reference_optimum():
     assert np.all(np.asarray(jax.device_get(bounds.valid)))
     np.testing.assert_allclose(values[0], 1.0, atol=1e-10)
     assert np.all(values <= float(reference.objective) + 1e-9)
+
+
+def test_random_dual_bounds_never_exceed_multistage_reference():
+    base = BaseQP(
+        Q=jnp.asarray([[[1.2]], [[1.0]], [[1.5]]], dtype=jnp.float64),
+        q=jnp.asarray([[0.1], [-0.2], [0.05]], dtype=jnp.float64),
+        R=jnp.asarray([[[0.8]], [[1.1]]], dtype=jnp.float64),
+        r=jnp.asarray([[0.05], [-0.1]], dtype=jnp.float64),
+        M=jnp.asarray([[[0.1]], [[-0.05]]], dtype=jnp.float64),
+        A=jnp.ones((2, 1, 1), dtype=jnp.float64),
+        B=jnp.ones((2, 1, 1), dtype=jnp.float64),
+        c=jnp.asarray([[0.2], [0.1], [-0.05]], dtype=jnp.float64),
+    )
+    C = np.zeros((3, 2, 1), dtype=np.float64)
+    D = np.zeros((3, 2, 1), dtype=np.float64)
+    C[:, 0, 0] = 1.0
+    D[:2, 1, 0] = 1.0
+    active = np.asarray([[True, True], [True, True], [True, False]])
+    lower = np.asarray([[-2.0, -1.0], [-2.0, -1.0], [-2.0, -np.inf]])
+    upper = np.asarray([[2.0, 1.0], [2.0, 1.0], [2.0, np.inf]])
+    rows = NodeRows(C, D, lower, upper, active, 0)
+    factor = build_metric_factor(base, zero_metric(base), rho=1.0)
+    strong_convexity = conservative_stage_strong_convexity(base)
+    rng = np.random.default_rng(7)
+    multipliers = rng.normal(size=(32, 3, 2))
+    multipliers[:, 2, 1] = 0.0
+    bounds = build_dual_bound_batch_kernel()(
+        base,
+        stack_nodes((rows,) * len(multipliers)),
+        jnp.asarray(multipliers),
+        factor,
+        strong_convexity,
+    )
+    reference, _ = solve_osqp_node(base, rows)
+    values = np.asarray(jax.device_get(bounds.value))
+    assert np.all(np.asarray(jax.device_get(bounds.valid)))
+    assert np.max(values) <= float(reference.objective) + 1e-9
+
+
+def test_dual_bound_deflates_large_objective_cancellation():
+    base = BaseQP(
+        Q=jnp.ones((3, 1, 1), dtype=jnp.float64),
+        q=jnp.asarray([[1e16], [-1.0], [-1e16]], dtype=jnp.float64),
+        R=jnp.ones((2, 1, 1), dtype=jnp.float64),
+        r=jnp.zeros((2, 1), dtype=jnp.float64),
+        M=jnp.zeros((2, 1, 1), dtype=jnp.float64),
+        A=jnp.ones((2, 1, 1), dtype=jnp.float64),
+        B=jnp.zeros((2, 1, 1), dtype=jnp.float64),
+        c=jnp.asarray([[1.0], [0.0], [0.0]], dtype=jnp.float64),
+    )
+    rows = NodeRows(
+        C=jnp.zeros((3, 1, 1), dtype=jnp.float64),
+        D=jnp.zeros((3, 1, 1), dtype=jnp.float64),
+        lb=jnp.full((3, 1), -jnp.inf, dtype=jnp.float64),
+        ub=jnp.full((3, 1), jnp.inf, dtype=jnp.float64),
+        active=jnp.zeros((3, 1), dtype=bool),
+        schedule_id=0,
+    )
+    factor = build_metric_factor(base, zero_metric(base), rho=1.0)
+    bound = build_dual_bound_batch_kernel()(
+        base,
+        stack_nodes((rows,)),
+        jnp.zeros((1, 3, 1), dtype=jnp.float64),
+        factor,
+        conservative_stage_strong_convexity(base),
+    )
+    assert bool(np.asarray(bound.valid)[0])
+    assert float(np.asarray(bound.roundoff_bound)[0]) > 1.0
+    assert float(np.asarray(bound.value)[0]) <= 0.5
+
+
+def test_objective_upper_bound_covers_large_cancellation():
+    base = BaseQP(
+        Q=jnp.ones((3, 1, 1), dtype=jnp.float64),
+        q=jnp.asarray([[1e16], [1.0], [-1e16]], dtype=jnp.float64),
+        R=jnp.ones((2, 1, 1), dtype=jnp.float64),
+        r=jnp.zeros((2, 1), dtype=jnp.float64),
+        M=jnp.zeros((2, 1, 1), dtype=jnp.float64),
+        A=jnp.ones((2, 1, 1), dtype=jnp.float64),
+        B=jnp.zeros((2, 1, 1), dtype=jnp.float64),
+        c=jnp.asarray([[1.0], [0.0], [0.0]], dtype=jnp.float64),
+    )
+    x = jnp.ones((3, 1), dtype=jnp.float64)
+    u = jnp.zeros((3, 1), dtype=jnp.float64)
+    raw = float(quadratic_objective(base, x, u))
+    error = float(quadratic_objective_roundoff_bound(base, x, u))
+
+    assert raw < 2.5
+    assert error > 1.0
+    assert raw + error >= 2.5
+
+
+def test_base_qp_rejects_nonsymmetric_quadratic_blocks():
+    base = BaseQP(
+        Q=jnp.asarray(
+            [
+                [[1.0, 1.0], [0.0, 1.0]],
+                [[1.0, 0.0], [0.0, 1.0]],
+            ],
+            dtype=jnp.float64,
+        ),
+        q=jnp.zeros((2, 2), dtype=jnp.float64),
+        R=jnp.ones((1, 1, 1), dtype=jnp.float64),
+        r=jnp.zeros((1, 1), dtype=jnp.float64),
+        M=jnp.zeros((1, 2, 1), dtype=jnp.float64),
+        A=jnp.tile(jnp.eye(2, dtype=jnp.float64)[None], (1, 1, 1)),
+        B=jnp.zeros((1, 2, 1), dtype=jnp.float64),
+        c=jnp.zeros((2, 2), dtype=jnp.float64),
+    )
+    with np.testing.assert_raises_regex(ValueError, "Q must be exactly symmetric"):
+        validate_base_qp(base)
