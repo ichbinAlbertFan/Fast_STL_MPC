@@ -13,7 +13,10 @@ if str(BNB_ROOT) not in sys.path:
 
 from bnb_solver import QPStatus, SolverAdapter
 from bnb_structs import ADMMProblemSpec, ProblemData
-from primal_dual_ilqr.admm_tvlqr import ADMMConfig
+from primal_dual_ilqr.admm_tvlqr import (
+    ADMMConfig,
+    _check_primal_infeasibility_certificate,
+)
 
 
 def build_infeasible_problem():
@@ -89,6 +92,48 @@ def main():
 
 def test_bnb_infeasibility_certificate():
     main()
+
+
+def test_farkas_check_accounts_for_affine_dynamics_offset():
+    A = np.ones((1, 1, 1), dtype=np.float64)
+    B = np.zeros((1, 1, 1), dtype=np.float64)
+    C = np.array([[[0.0]], [[1.0]]], dtype=np.float64)
+    D = np.zeros((2, 1, 1), dtype=np.float64)
+    lb = np.array([[-np.inf], [1.0]], dtype=np.float64)
+    ub = np.full((2, 1), np.inf, dtype=np.float64)
+    lower_bound_ray = np.array([[0.0], [-1.0]], dtype=np.float64)
+
+    feasible_from_initial_state = np.array([[2.0], [0.0]], dtype=np.float64)
+    detected, _, adjoint, support, _ = _check_primal_infeasibility_certificate(
+        A,
+        B,
+        C,
+        D,
+        feasible_from_initial_state,
+        lb,
+        ub,
+        lower_bound_ray,
+        1e-8,
+    )
+    assert float(adjoint) == 0.0
+    assert float(support) == 1.0
+    assert not bool(detected)
+
+    infeasible_from_initial_state = np.array([[0.0], [0.0]], dtype=np.float64)
+    detected, _, adjoint, support, _ = _check_primal_infeasibility_certificate(
+        A,
+        B,
+        C,
+        D,
+        infeasible_from_initial_state,
+        lb,
+        ub,
+        lower_bound_ray,
+        1e-8,
+    )
+    assert float(adjoint) == 0.0
+    assert float(support) == -1.0
+    assert bool(detected)
 
 
 if __name__ == "__main__":
