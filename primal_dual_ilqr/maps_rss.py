@@ -12,9 +12,11 @@ from jax import lax
 from jax.tree_util import register_pytree_node_class
 
 from .admm_tvlqr import (
+    FarkasCertificate,
     MetricFactor,
     precompute_metric_factors,
     solve_affine_with_metric_factors,
+    verify_box_farkas_ray,
 )
 
 
@@ -153,6 +155,21 @@ class MapsResult(NamedTuple):
     dual_residual: Array
     status: Array
     objective: Array
+
+
+class MapsProbeResult(NamedTuple):
+    result: MapsResult
+    certificate: FarkasCertificate
+    numerical_conflict: Array
+
+
+class DualLowerBound(NamedTuple):
+    value: Array
+    valid: Array
+    lagrangian_value: Array
+    box_support: Array
+    stationarity_residual_l2: Array
+    correction: Array
 
 
 class MapsIterationInfo(NamedTuple):
@@ -933,6 +950,144 @@ def quadratic_objective(base: BaseQP, x: Array, u: Array) -> Array:
     return state_cost + state_linear + control_cost + control_linear + cross
 
 
+def conservative_stage_strong_convexity(base: BaseQP) -> float:
+    """Return a roundoff-deflated lower bound for the reduced control Hessian."""
+    Q = np.asarray(jax.device_get(base.Q), dtype=np.float64)
+    R = np.asarray(jax.device_get(base.R), dtype=np.float64)
+    M = np.asarray(jax.device_get(base.M), dtype=np.float64)
+    candidates: list[float] = []
+    for stage in range(R.shape[0]):
+        block = np.block(
+            [
+                [Q[stage], M[stage]],
+                [M[stage].T, R[stage]],
+            ]
+        )
+        eigenvalues = np.linalg.eigvalsh(0.5 * (block + block.T))
+        scale = max(1.0, float(np.linalg.norm(block, ord=2)))
+        rounding = 64.0 * np.finfo(np.float64).eps * block.shape[0] * scale
+        candidates.append(float(eigenvalues[0] - rounding))
+    terminal = 0.5 * (Q[-1] + Q[-1].T)
+    terminal_eigenvalues = np.linalg.eigvalsh(terminal)
+    terminal_scale = max(1.0, float(np.linalg.norm(terminal, ord=2)))
+    terminal_rounding = (
+        64.0 * np.finfo(np.float64).eps * terminal.shape[0] * terminal_scale
+    )
+    if terminal_eigenvalues[0] - terminal_rounding < 0.0:
+        return 0.0
+    return max(0.0, min(candidates))
+
+
+def _reduced_lagrangian_gradient(
+    base: BaseQP,
+    x: Array,
+    u: Array,
+    q_linear: Array,
+    r_linear: Array,
+) -> Array:
+    stage_u = u[:-1]
+    state_gradient = jnp.einsum("tij,tj->ti", base.Q, x) + q_linear
+    state_gradient = state_gradient.at[:-1].add(
+        jnp.einsum("tij,tj->ti", base.M, stage_u)
+    )
+    control_gradient = (
+        jnp.einsum("tij,tj->ti", base.R, stage_u)
+        + r_linear[:-1]
+        + jnp.einsum("tji,tj->ti", base.M, x[:-1])
+    )
+
+    def step(costate_next, elems):
+        At, Bt, state_grad_t, control_grad_t = elems
+        reduced_gradient = control_grad_t + Bt.T @ costate_next
+        costate = state_grad_t + At.T @ costate_next
+        return costate, reduced_gradient
+
+    _, reduced_gradient = lax.scan(
+        step,
+        state_gradient[-1],
+        (base.A, base.B, state_gradient[:-1], control_gradient),
+        reverse=True,
+    )
+    return reduced_gradient
+
+
+def evaluate_dual_lower_bound(
+    base: BaseQP,
+    rows: NodeRows,
+    multiplier: Array,
+    unconstrained_factor: MetricFactor,
+    strong_convexity: float | Array,
+) -> DualLowerBound:
+    """Evaluate a safe quadratic dual bound with a stationarity correction."""
+    multiplier = jnp.where(rows.active, multiplier, 0.0)
+    row_x, row_u = row_adjoint(rows, multiplier)
+    q_linear = base.q + row_x
+    r_linear = _pad_r(base) + row_u
+    x, u, _ = solve_affine_with_metric_factors(
+        unconstrained_factor,
+        q_linear,
+        r_linear,
+    )
+    row_values = apply_rows(rows, x, u)
+    lagrangian_value = quadratic_objective(base, x, u) + jnp.sum(
+        multiplier * row_values
+    )
+
+    positive = jnp.maximum(multiplier, 0.0)
+    negative = jnp.minimum(multiplier, 0.0)
+    upper_finite = jnp.isfinite(rows.ub)
+    lower_finite = jnp.isfinite(rows.lb)
+    upper_terms = jnp.where(upper_finite, rows.ub * positive, 0.0)
+    lower_terms = jnp.where(lower_finite, rows.lb * negative, 0.0)
+    box_support = jnp.sum(upper_terms) + jnp.sum(lower_terms)
+    multiplier_domain_valid = (
+        jnp.max(jnp.where(upper_finite, 0.0, positive)) == 0.0
+    ) & (jnp.max(jnp.where(lower_finite, 0.0, -negative)) == 0.0)
+
+    reduced_gradient = _reduced_lagrangian_gradient(
+        base,
+        x,
+        u,
+        q_linear,
+        r_linear,
+    )
+    residual_l2 = jnp.linalg.norm(reduced_gradient.reshape(-1), ord=2)
+    strong_convexity = jnp.asarray(strong_convexity, dtype=base.Q.dtype)
+    correction = 0.5 * residual_l2 * residual_l2 / jnp.maximum(
+        strong_convexity,
+        jnp.finfo(base.Q.dtype).tiny,
+    )
+    candidate = lagrangian_value - box_support - correction
+    finite = (
+        jnp.all(jnp.isfinite(x))
+        & jnp.all(jnp.isfinite(u))
+        & jnp.isfinite(lagrangian_value)
+        & jnp.isfinite(box_support)
+        & jnp.isfinite(residual_l2)
+        & jnp.isfinite(correction)
+    )
+    valid = finite & multiplier_domain_valid & (strong_convexity > 0.0)
+    value = jnp.where(
+        valid,
+        candidate,
+        jnp.asarray(-jnp.inf, dtype=base.Q.dtype),
+    )
+    return DualLowerBound(
+        value=value,
+        valid=valid,
+        lagrangian_value=lagrangian_value,
+        box_support=box_support,
+        stationarity_residual_l2=residual_l2,
+        correction=correction,
+    )
+
+
+def build_dual_bound_batch_kernel():
+    return jax.jit(
+        jax.vmap(evaluate_dual_lower_bound, in_axes=(None, 0, 0, None, None))
+    )
+
+
 def solve_maps_node(
     cfg: MapsConfig,
     base: BaseQP,
@@ -1053,6 +1208,171 @@ def build_maps_batch_kernel(
     return jax.jit(
         jax.vmap(solve_one, in_axes=(None, 0, None, None))
     )
+
+
+def solve_maps_probe_node(
+    cfg: MapsConfig,
+    base: BaseQP,
+    rows: NodeRows,
+    metric: MetricBlocks,
+    factor: MetricFactor,
+    initial_state: MapsState | None = None,
+    *,
+    iteration_limit: int | None = None,
+    certificate_warmup: int = 8,
+    certificate_frequency: int = 4,
+    eps_infeas: float = 1e-7,
+) -> MapsProbeResult:
+    """Solve a theory probe and expose an independently checked Farkas ray."""
+    if certificate_warmup < 1:
+        raise ValueError("certificate_warmup must be positive")
+    if certificate_frequency < 1:
+        raise ValueError("certificate_frequency must be positive")
+    if eps_infeas <= 0.0:
+        raise ValueError("eps_infeas must be positive")
+    limit = cfg.max_iterations if iteration_limit is None else iteration_limit
+    state0 = initialize_maps_state(base, rows) if initial_state is None else initial_state
+    zero_ray = jnp.zeros_like(state0.y)
+    certificate0 = verify_box_farkas_ray(
+        base.A,
+        base.B,
+        rows.C,
+        rows.D,
+        base.c,
+        rows.lb,
+        rows.ub,
+        zero_ray,
+        atol=eps_infeas,
+        rtol=eps_infeas,
+    )
+    finite0 = (
+        jnp.all(jnp.isfinite(state0.x))
+        & jnp.all(jnp.isfinite(state0.u))
+        & jnp.all(jnp.isfinite(state0.w))
+        & jnp.all(jnp.isfinite(state0.y))
+        & certificate0.finite
+    )
+    scalar_inf = jnp.asarray(jnp.inf, dtype=base.Q.dtype)
+
+    def body(carry):
+        iteration, state, _, _, _, finite, _, certificate = carry
+        new_state, info = maps_iteration(base, rows, metric, factor, state, cfg)
+        converged = (
+            (info.primal_residual <= info.eps_primal)
+            & (info.dual_residual <= info.eps_dual)
+            & info.finite
+        )
+        completed = iteration + 1
+        check = (
+            (completed >= certificate_warmup)
+            & ((completed - certificate_warmup) % certificate_frequency == 0)
+        )
+
+        def verify_candidate(_):
+            return verify_box_farkas_ray(
+                base.A,
+                base.B,
+                rows.C,
+                rows.D,
+                base.c,
+                rows.lb,
+                rows.ub,
+                factor.rho * (new_state.y - state.y),
+                atol=eps_infeas,
+                rtol=eps_infeas,
+            )
+
+        new_certificate = lax.cond(
+            check,
+            verify_candidate,
+            lambda _: certificate,
+            operand=None,
+        )
+        return (
+            completed,
+            new_state,
+            info.primal_residual,
+            info.dual_residual,
+            converged,
+            finite & info.finite & new_certificate.finite,
+            check,
+            new_certificate,
+        )
+
+    def condition(carry):
+        iteration, _, _, _, converged, finite, _, certificate = carry
+        return (
+            (iteration < limit)
+            & finite
+            & ~converged
+            & ~certificate.certified
+        )
+
+    initial = (
+        jnp.asarray(0, dtype=jnp.int32),
+        state0,
+        scalar_inf,
+        scalar_inf,
+        jnp.asarray(False),
+        finite0,
+        jnp.asarray(False),
+        certificate0,
+    )
+    output = lax.while_loop(condition, body, initial)
+    iterations, state, primal, dual, converged, finite, _, certificate = output
+    numerical_conflict = converged & certificate.certified
+    status = jnp.where(
+        ~finite | numerical_conflict,
+        jnp.asarray(MapsStatus.UNKNOWN_NUMERICAL, dtype=jnp.int32),
+        jnp.where(
+            certificate.certified,
+            jnp.asarray(MapsStatus.QP_INFEASIBLE, dtype=jnp.int32),
+            jnp.where(
+                converged,
+                jnp.asarray(MapsStatus.QP_CONVERGED, dtype=jnp.int32),
+                jnp.asarray(MapsStatus.MAX_ITER, dtype=jnp.int32),
+            ),
+        ),
+    )
+    objective = jnp.where(
+        finite & ~certificate.certified,
+        quadratic_objective(base, state.x, state.u),
+        jnp.asarray(jnp.inf, dtype=base.Q.dtype),
+    )
+    result = MapsResult(
+        x=state.x,
+        u=state.u,
+        w=state.w,
+        y=state.y,
+        iterations=iterations,
+        primal_residual=primal,
+        dual_residual=dual,
+        status=status,
+        objective=objective,
+    )
+    return MapsProbeResult(result, certificate, numerical_conflict)
+
+
+def build_maps_probe_batch_kernel(
+    cfg: MapsConfig,
+    *,
+    iteration_limit: int | None = None,
+    certificate_warmup: int = 8,
+    certificate_frequency: int = 4,
+    eps_infeas: float = 1e-7,
+):
+    solve_one = lambda base, rows, metric, factor: solve_maps_probe_node(
+        cfg,
+        base,
+        rows,
+        metric,
+        factor,
+        iteration_limit=iteration_limit,
+        certificate_warmup=certificate_warmup,
+        certificate_frequency=certificate_frequency,
+        eps_infeas=eps_infeas,
+    )
+    return jax.jit(jax.vmap(solve_one, in_axes=(None, 0, None, None)))
 
 
 def rescale_scaled_dual(y: Array, old_rho: float, new_rho: float) -> Array:
