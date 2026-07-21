@@ -13,6 +13,7 @@ from primal_dual_ilqr.maps_rss import BaseQP, MapsConfig, MapsStatus
 from primal_dual_ilqr.osqp_reference import solve_osqp_node
 from primal_dual_ilqr.stl_event_graph import (
     AtomicStrongUntil,
+    EventAssignment,
     EventGraphSchedule,
     EventGraphTask,
     ObstacleFace,
@@ -31,6 +32,7 @@ from primal_dual_ilqr.stl_theory_solver import (
     TheorySolverConfig,
     _FrontierNode,
     _ProbeRuntime,
+    _complete_satisfied_state,
     _farkas_core_nogood,
     _gap_closed,
     _propagate_nogoods,
@@ -80,6 +82,7 @@ def solver_config() -> TheorySolverConfig:
         certificate_frequency=1,
         eps_infeas=1e-9,
         literal_probe_rounds=2,
+        relaxation_completion_attempts=0,
         objective_tolerance=1e-6,
     )
 
@@ -92,6 +95,9 @@ def solver_config() -> TheorySolverConfig:
         "probe_iterations",
         "literal_probe_rounds",
         "primal_heuristic_attempts",
+        "relaxation_completion_attempts",
+        "relaxation_completion_polish_attempts",
+        "relaxation_completion_max_unresolved_events",
         "leaf_polish_iterations",
     ),
 )
@@ -303,6 +309,215 @@ def test_exact_event_solver_matches_exhaustive_qp_reference():
     )
     assert without_lookahead.lower_bound <= min(reference_objectives) + 2e-5
     assert without_lookahead.stats.strong_branch_groups == 0
+
+
+def test_partial_relaxation_completion_closes_exact_root_union():
+    task = EventGraphTask(
+        name="root-relaxation-completion",
+        horizon=1,
+        state_dim=4,
+        control_dim=2,
+        dt=1.0,
+        events=(
+            TemporalEvent(
+                "target",
+                (1, 1),
+                1,
+                (
+                    box_predicate("origin", (0.0, 0.0), (0.1, 0.1)),
+                    box_predicate("far", (2.0, 0.0), (0.1, 0.1)),
+                ),
+            ),
+        ),
+    )
+    config = replace(
+        solver_config(),
+        literal_probe_rounds=0,
+        primal_heuristic_attempts=0,
+        relaxation_completion_attempts=1,
+        relaxation_completion_max_unresolved_events=1,
+    )
+
+    solved = solve_event_stl_miqp(make_base(controllable=True), task, config)
+
+    assert solved.status == TheorySolveStatus.OPTIMAL_TOLERANCE
+    assert solved.assignments == (EventAssignment("target", 1, 0),)
+    assert solved.objective == pytest.approx(0.0, abs=1e-8)
+    assert solved.stats.nodes_created == 1
+    assert solved.stats.nodes_processed == 1
+    assert solved.stats.leaf_attempts == 0
+    assert solved.stats.relaxation_completion_attempts == 1
+    assert solved.stats.relaxation_completion_successes == 1
+    assert solved.stats.relaxation_completion_closures == 1
+
+
+def test_partial_completion_without_closed_gap_still_partitions_all_children():
+    task = EventGraphTask(
+        name="open-root-relaxation-completion",
+        horizon=1,
+        state_dim=4,
+        control_dim=2,
+        dt=1.0,
+        events=(
+            TemporalEvent(
+                "target",
+                (1, 1),
+                1,
+                (
+                    box_predicate("origin", (0.0, 0.0), (0.1, 0.1)),
+                    box_predicate("far", (2.0, 0.0), (0.1, 0.1)),
+                ),
+            ),
+        ),
+    )
+    config = replace(
+        solver_config(),
+        max_nodes=1,
+        literal_probe_rounds=0,
+        primal_heuristic_attempts=0,
+        relaxation_completion_attempts=1,
+        relaxation_completion_max_unresolved_events=1,
+        objective_tolerance=1e-14,
+    )
+
+    solved = solve_event_stl_miqp(make_base(controllable=True), task, config)
+
+    assert solved.status == TheorySolveStatus.NODE_LIMIT
+    assert solved.trajectory is not None
+    assert solved.stats.relaxation_completion_successes == 1
+    assert solved.stats.relaxation_completion_closures == 0
+    assert solved.stats.nodes_created == 3
+
+
+def test_event_fixed_relaxation_is_polished_before_lazy_obstacle_closure():
+    task = EventGraphTask(
+        name="event-fixed-polish",
+        horizon=1,
+        state_dim=4,
+        control_dim=2,
+        dt=1.0,
+        events=(
+            TemporalEvent(
+                "target",
+                (1, 1),
+                1,
+                (box_predicate("target-box", (1.0, 0.0), (0.1, 0.1)),),
+            ),
+        ),
+        obstacles=(
+            static_box_obstacle(
+                "box",
+                (2.0, 0.0),
+                (0.2, 0.2),
+                horizon=1,
+                margin=0.0,
+            ),
+        ),
+        control_limit=(5.0, 5.0),
+    )
+    config = replace(
+        solver_config(),
+        probe_iterations=1,
+        literal_probe_rounds=0,
+        primal_heuristic_attempts=0,
+        relaxation_completion_attempts=1,
+        relaxation_completion_polish_attempts=1,
+        require_continuous_obstacle_validation=False,
+    )
+
+    solved = solve_event_stl_miqp(make_base(controllable=True), task, config)
+
+    assert solved.status == TheorySolveStatus.OPTIMAL_TOLERANCE
+    assert solved.stats.nodes_created == 1
+    assert solved.stats.nodes_processed == 1
+    assert solved.stats.relaxation_completion_attempts == 1
+    assert solved.stats.relaxation_completion_polishes == 1
+    assert solved.stats.relaxation_completion_successes == 1
+    assert solved.stats.relaxation_completion_closures == 1
+    assert solved.validation is not None
+    assert solved.validation.sampled_obstacle_valid
+
+
+def test_violation_guidance_changes_only_the_complete_branch_partition():
+    task = EventGraphTask(
+        name="violation-guidance",
+        horizon=1,
+        state_dim=4,
+        control_dim=2,
+        dt=1.0,
+        events=(
+            TemporalEvent(
+                "already-satisfied",
+                (1, 1),
+                1,
+                (
+                    box_predicate("origin", (0.0, 0.0), (0.1, 0.1)),
+                    box_predicate("far-a", (2.0, 0.0), (0.1, 0.1)),
+                    box_predicate("far-b", (3.0, 0.0), (0.1, 0.1)),
+                ),
+            ),
+            TemporalEvent(
+                "violated",
+                (1, 1),
+                1,
+                (
+                    box_predicate("far-c", (4.0, 0.0), (0.1, 0.1)),
+                    box_predicate("far-d", (5.0, 0.0), (0.1, 0.1)),
+                ),
+            ),
+        ),
+    )
+    config = replace(
+        solver_config(),
+        max_nodes=1,
+        literal_probe_rounds=0,
+        primal_heuristic_attempts=0,
+        relaxation_completion_attempts=1,
+        relaxation_completion_max_unresolved_events=2,
+    )
+
+    guided = solve_event_stl_miqp(make_base(controllable=True), task, config)
+    default = solve_event_stl_miqp(
+        make_base(controllable=True),
+        task,
+        replace(config, use_violation_branching=False),
+    )
+
+    assert guided.status == TheorySolveStatus.NODE_LIMIT
+    assert guided.stats.violation_branch_choices == 1
+    assert guided.stats.nodes_created == 3
+    assert default.stats.violation_branch_choices == 0
+    assert default.stats.nodes_created == 4
+
+
+def test_satisfied_completion_respects_learned_multiliteral_nogood():
+    alternatives = (
+        box_predicate("first", (0.0, 0.0), (0.1, 0.1)),
+        box_predicate("second", (1.0, 0.0), (0.1, 0.1)),
+    )
+    task = EventGraphTask(
+        name="completion-nogood",
+        horizon=1,
+        state_dim=4,
+        control_dim=2,
+        dt=1.0,
+        events=(
+            TemporalEvent("left", (1, 1), 1, alternatives),
+            TemporalEvent("right", (1, 1), 1, alternatives),
+        ),
+    )
+    model = build_event_domain_model(task)
+
+    completed = _complete_satisfied_state(
+        model,
+        root_assignment(model),
+        [((0, 0), (1, 0))],
+    )
+
+    assert completed is not None
+    selected = tuple(mask.bit_length() - 1 for mask in completed.allowed_masks)
+    assert selected != (0, 0)
+    assert all(mask.bit_count() == 1 for mask in completed.allowed_masks)
 
 
 def test_multi_event_until_dag_matches_exhaustive_reference():
@@ -735,6 +950,8 @@ def test_exact_sampled_obstacle_solver_matches_exhaustive_qps():
     config = replace(
         solver_config(),
         max_nodes=128,
+        literal_probe_rounds=0,
+        relaxation_completion_attempts=1,
         require_continuous_obstacle_validation=False,
     )
     solved = solve_event_stl_miqp(base, task, config)
@@ -743,6 +960,7 @@ def test_exact_sampled_obstacle_solver_matches_exhaustive_qps():
     assert len(solved.obstacle_assignments) == 2
     assert solved.validation is not None
     assert solved.validation.sampled_obstacle_valid
+    assert solved.stats.relaxation_completion_closures == 1
     np.testing.assert_allclose(
         solved.objective,
         min(reference_objectives),
@@ -757,3 +975,4 @@ def test_exact_sampled_obstacle_solver_matches_exhaustive_qps():
     )
     assert continuous.status == TheorySolveStatus.NUMERICAL_UNKNOWN
     assert continuous.trajectory is None
+    assert continuous.stats.relaxation_completion_closures == 0

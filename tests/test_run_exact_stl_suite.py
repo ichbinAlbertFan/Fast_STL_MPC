@@ -1,0 +1,315 @@
+from __future__ import annotations
+
+import ast
+from dataclasses import asdict, dataclass
+import json
+from pathlib import Path
+from types import SimpleNamespace
+
+import pytest
+
+from experiments import exact_stl_benchmark_worker as worker
+from experiments import run_exact_stl_suite as suite
+
+
+def _suite_args(tmp_path: Path, *extra: str):
+    return suite.parse_args(
+        (
+            "--output-dir",
+            str(tmp_path),
+            "--scenes",
+            "warehouse_dag",
+            "moving_until",
+            "--seeds",
+            "3",
+            "4",
+            "--backends",
+            "cpu",
+            "cuda",
+            "--cold-repetitions",
+            "2",
+            "--warm-repetitions",
+            "3",
+            *extra,
+        )
+    )
+
+
+def test_coordinator_has_no_jax_or_project_imports():
+    source = Path(suite.__file__).read_text(encoding="utf-8")
+    tree = ast.parse(source)
+    imported_roots: set[str] = set()
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Import):
+            imported_roots.update(alias.name.split(".", 1)[0] for alias in node.names)
+        elif isinstance(node, ast.ImportFrom) and node.module:
+            imported_roots.add(node.module.split(".", 1)[0])
+
+    assert "jax" not in imported_roots
+    assert "jaxlib" not in imported_roots
+    assert "numpy" not in imported_roots
+    assert "primal_dual_ilqr" not in imported_roots
+    assert "experiments" not in imported_roots
+
+
+def test_build_jobs_uses_fresh_cold_workers_and_one_warm_worker_per_cell(
+    tmp_path: Path,
+):
+    args = _suite_args(tmp_path)
+    jobs = suite.build_jobs(args, suite_id="suite-test")
+
+    # 2 backends x 2 scenes x 2 seeds x (2 cold processes + 1 warm process).
+    assert len(jobs) == 24
+    cold = [job for job in jobs if job.timing_mode == "cold"]
+    warm = [job for job in jobs if job.timing_mode == "warm"]
+    assert len(cold) == 16
+    assert len(warm) == 8
+    assert all(job.repetitions == 1 for job in cold)
+    assert all(job.repetitions == 3 for job in warm)
+    assert len({job.output_json for job in jobs}) == len(jobs)
+    for job in jobs:
+        assert job.command[0] == str(args.python_executable)
+        assert job.command[job.command.index("--requested-backend") + 1] == job.backend
+        assert job.command[job.command.index("--timing-mode") + 1] == job.timing_mode
+
+
+def test_worker_environment_overrides_backend_before_process_start():
+    environment = suite._worker_environment(
+        "cuda",
+        {"JAX_PLATFORMS": "cpu", "UNCHANGED": "yes"},
+        compilation_cache_dir=Path("isolated-cache"),
+    )
+
+    assert environment["JAX_PLATFORMS"] == "cuda"
+    assert environment["JAX_ENABLE_X64"] == "true"
+    assert environment["JAX_COMPILATION_CACHE_DIR"] == "isolated-cache"
+    assert environment["UNCHANGED"] == "yes"
+
+
+def test_backend_verification_accepts_jax_gpu_name_for_cuda():
+    worker._assert_backend(
+        "cuda",
+        configured_platforms="cuda",
+        default_backend="gpu",
+        device_platforms=("gpu",),
+        x64_enabled=True,
+        fp64_dtype="float64",
+    )
+
+
+@pytest.mark.parametrize(
+    ("updates", "message"),
+    (
+        ({"configured_platforms": "cpu"}, "JAX_PLATFORMS"),
+        ({"default_backend": "cpu"}, "default backend mismatch"),
+        ({"device_platforms": ("cpu",)}, "device mismatch"),
+        ({"x64_enabled": False}, "requires JAX FP64"),
+        ({"fp64_dtype": "float32"}, "requires JAX FP64"),
+    ),
+)
+def test_backend_verification_fails_closed(updates, message):
+    values = {
+        "configured_platforms": "cuda",
+        "default_backend": "gpu",
+        "device_platforms": ("gpu",),
+        "x64_enabled": True,
+        "fp64_dtype": "float64",
+    }
+    values.update(updates)
+
+    with pytest.raises(worker.BackendMismatch, match=message):
+        worker._assert_backend("cuda", **values)
+
+
+def test_worker_rejects_multiple_cold_repetitions(tmp_path: Path):
+    with pytest.raises(SystemExit):
+        worker.parse_args(
+            (
+                "--output-json",
+                str(tmp_path / "out.json"),
+                "--suite-id",
+                "suite",
+                "--job-id",
+                "job",
+                "--requested-backend",
+                "cpu",
+                "--timing-mode",
+                "cold",
+                "--repetitions",
+                "2",
+                "--scene",
+                "warehouse_dag",
+            )
+        )
+
+
+def test_warm_worker_runs_one_untimed_warmup_then_all_repetitions(monkeypatch):
+    calls: list[int] = []
+    captured: list[dict] = []
+
+    class FakeSolver:
+        @staticmethod
+        def solve_event_stl_miqp(base, task, config):
+            del base, task, config
+            calls.append(len(calls))
+            return object()
+
+    args = SimpleNamespace(
+        requested_backend="cpu",
+        timing_mode="warm",
+        repetitions=3,
+        repetition_offset=5,
+        suite_id="suite",
+        job_id="job",
+    )
+    runtime = object()
+    monkeypatch.setattr(worker, "_load_runtime", lambda backend: runtime)
+    monkeypatch.setattr(
+        worker,
+        "_build_problem",
+        lambda parsed, loaded: ("task", "base", "config", FakeSolver, 1.0),
+    )
+    monkeypatch.setattr(worker, "_block_result", lambda loaded, result: None)
+    monkeypatch.setattr(worker, "_environment_record", lambda loaded: {"env": 1})
+    monkeypatch.setattr(worker, "_git_provenance", lambda: {"revision": "a" * 40})
+
+    def fake_record(**keywords):
+        captured.append(keywords)
+        return {"repetition": keywords["repetition"]}
+
+    monkeypatch.setattr(worker, "_result_record", fake_record)
+
+    payload = worker.run_worker(args)
+
+    assert len(calls) == 4
+    assert [record["repetition"] for record in payload["records"]] == [5, 6, 7]
+    assert all(item["timing_mode"] == "warm" for item in captured)
+    assert all(item["warmup_solver_seconds"] is not None for item in captured)
+
+
+def test_atomic_json_and_jsonl_replace_complete_files(tmp_path: Path):
+    json_path = tmp_path / "worker.json"
+    jsonl_path = tmp_path / "records.jsonl"
+
+    worker._atomic_write_json(json_path, {"step": 1, "value": float("inf")})
+    worker._atomic_write_json(json_path, {"step": 2})
+    suite._write_jsonl(jsonl_path, ({"record": 1}, {"record": 2}))
+
+    assert json.loads(json_path.read_text(encoding="utf-8")) == {"step": 2}
+    assert [json.loads(line) for line in jsonl_path.read_text().splitlines()] == [
+        {"record": 1},
+        {"record": 2},
+    ]
+    assert not tuple(tmp_path.glob("*.tmp"))
+
+
+def test_run_job_sets_backend_and_validates_worker_records(tmp_path, monkeypatch):
+    args = suite.parse_args(
+        (
+            "--output-dir",
+            str(tmp_path),
+            "--scenes",
+            "warehouse_dag",
+            "--seeds",
+            "7",
+            "--backends",
+            "cuda",
+            "--cold-repetitions",
+            "1",
+            "--warm-repetitions",
+            "0",
+        )
+    )
+    job = suite.build_jobs(args, suite_id="suite-test")[0]
+    observed_environment = {}
+
+    def fake_run(command, *, cwd, env, stdout, stderr, text, check):
+        del command, cwd, stderr, text, check
+        observed_environment.update(env)
+        payload = {
+            "schema_version": suite.WORKER_OUTPUT_SCHEMA_VERSION,
+            "suite_id": "suite-test",
+            "job_id": job.job_id,
+            "timing_mode": "cold",
+            "requested_backend": "cuda",
+            "records": [
+                {
+                    "schema_version": suite.RECORD_SCHEMA_VERSION,
+                    "suite_id": "suite-test",
+                    "job_id": job.job_id,
+                    "timing_mode": "cold",
+                    "requested_backend": "cuda",
+                    "scene": "warehouse_dag",
+                    "seed": 7,
+                    "repetition": 0,
+                }
+            ],
+        }
+        job.output_json.parent.mkdir(parents=True, exist_ok=True)
+        job.output_json.write_text(json.dumps(payload), encoding="utf-8")
+        stdout.write("completed\n")
+        return SimpleNamespace(returncode=0)
+
+    provenance = {
+        "revision": "a" * 40,
+        "tracked_dirty": False,
+        "tracked_diff_sha256": "b" * 64,
+        "benchmark_source_sha256": "c" * 64,
+    }
+    monkeypatch.setattr(suite.subprocess, "run", fake_run)
+    monkeypatch.setattr(suite, "_git_provenance", lambda: dict(provenance))
+
+    result, records = suite._run_job(
+        job,
+        suite_id="suite-test",
+        source_provenance=provenance,
+    )
+
+    assert result["status"] == "completed"
+    assert result["record_count"] == 1
+    assert records[0]["requested_backend"] == "cuda"
+    assert observed_environment["JAX_PLATFORMS"] == "cuda"
+    assert observed_environment["JAX_ENABLE_X64"] == "true"
+    assert observed_environment["JAX_COMPILATION_CACHE_DIR"].endswith(job.job_id)
+
+
+def test_worker_main_returns_nonzero_on_backend_mismatch(tmp_path, monkeypatch):
+    monkeypatch.setattr(
+        worker,
+        "run_worker",
+        lambda args: (_ for _ in ()).throw(worker.BackendMismatch("wrong device")),
+    )
+
+    code = worker.main(
+        (
+            "--output-json",
+            str(tmp_path / "out.json"),
+            "--suite-id",
+            "suite",
+            "--job-id",
+            "job",
+            "--requested-backend",
+            "cuda",
+            "--timing-mode",
+            "cold",
+            "--scene",
+            "warehouse_dag",
+        )
+    )
+
+    assert code == 2
+    assert not (tmp_path / "out.json").exists()
+
+
+@dataclass(frozen=True)
+class _NestedConfig:
+    rho: tuple[float, ...]
+
+
+def test_configuration_fingerprint_is_stable_for_dataclass_payload():
+    first = {"page_size": 32, "maps": {"rho": (1.0,)}}
+    second = {"maps": asdict(_NestedConfig((1.0,))), "page_size": 32}
+
+    assert worker._configuration_fingerprint(first) == worker._configuration_fingerprint(
+        second
+    )

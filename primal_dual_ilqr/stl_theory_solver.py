@@ -91,6 +91,10 @@ class TheorySolverConfig:
     use_exact_leaf_polish: bool = True
     require_continuous_obstacle_validation: bool = True
     primal_heuristic_attempts: int = 3
+    relaxation_completion_attempts: int = 64
+    relaxation_completion_polish_attempts: int = 8
+    relaxation_completion_max_unresolved_events: int = 0
+    use_violation_branching: bool = True
     leaf_solver_tolerance: float = 1e-7
     leaf_polish_iterations: int = 800
 
@@ -104,6 +108,9 @@ class TheorySolverConfig:
             self.literal_probe_rounds,
             self.literal_events_per_round,
             self.primal_heuristic_attempts,
+            self.relaxation_completion_attempts,
+            self.relaxation_completion_polish_attempts,
+            self.relaxation_completion_max_unresolved_events,
             self.leaf_polish_iterations,
         )
         if any(
@@ -125,8 +132,16 @@ class TheorySolverConfig:
             raise ValueError("certificate tolerance and rho must be positive")
         if self.literal_probe_rounds < 0 or self.literal_events_per_round < 0:
             raise ValueError("literal probe limits must be nonnegative")
-        if self.primal_heuristic_attempts < 0 or self.leaf_polish_iterations <= 0:
-            raise ValueError("primal heuristic and leaf polish limits are invalid")
+        if (
+            self.primal_heuristic_attempts < 0
+            or self.relaxation_completion_attempts < 0
+            or self.relaxation_completion_polish_attempts < 0
+            or self.relaxation_completion_max_unresolved_events < 0
+            or self.leaf_polish_iterations <= 0
+        ):
+            raise ValueError(
+                "primal/completion heuristic and leaf polish limits are invalid"
+            )
         if (
             not np.isfinite(self.leaf_solver_tolerance)
             or self.leaf_solver_tolerance <= 0.0
@@ -179,6 +194,11 @@ class TheorySolveStats:
     primal_heuristic_attempts: int
     primal_heuristic_successes: int
     primal_guide_polishes: int
+    relaxation_completion_attempts: int
+    relaxation_completion_polishes: int
+    relaxation_completion_successes: int
+    relaxation_completion_closures: int
+    violation_branch_choices: int
     leaf_attempts: int
     validated_leaves: int
     unresolved_leaves: int
@@ -229,6 +249,13 @@ class _LiteralRecord:
     option_index: int
     state: PartialAssignment
     compiled: CompiledWitnessProbe
+
+
+@dataclass(frozen=True)
+class _RelaxationCandidate:
+    assignments: tuple[EventAssignment, ...]
+    obstacle_assignments: tuple[ObstacleFaceAssignment, ...]
+    validation: TrajectoryValidation
 
 
 @dataclass(frozen=True)
@@ -1214,6 +1241,42 @@ def _validate_leaf_candidate(
     return validation if validation.valid else None
 
 
+def _obstacle_choice_margin(
+    task: EventGraphTask,
+    assignment: ObstacleFaceAssignment,
+    point: np.ndarray,
+) -> float:
+    obstacle = next(
+        item for item in task.obstacles if item.name == assignment.obstacle_name
+    )
+    center = np.asarray(obstacle.centers[assignment.knot], dtype=np.float64)
+    half = (
+        np.asarray(obstacle.half_extent, dtype=np.float64)
+        + obstacle.margin
+        + task.certification_margin
+    )
+    face = ObstacleFace(assignment.face)
+    if face == ObstacleFace.LEFT:
+        return float(center[0] - half[0] - point[0])
+    if face == ObstacleFace.RIGHT:
+        return float(point[0] - center[0] - half[0])
+    if face == ObstacleFace.BELOW:
+        return float(
+            min(
+                center[1] - half[1] - point[1],
+                point[0] - center[0] + half[0],
+                center[0] + half[0] - point[0],
+            )
+        )
+    return float(
+        min(
+            point[1] - center[1] - half[1],
+            point[0] - center[0] + half[0],
+            center[0] + half[0] - point[0],
+        )
+    )
+
+
 def _rounded_obstacle_completion(
     task: EventGraphTask,
     model: EventDomainModel,
@@ -1224,34 +1287,20 @@ def _rounded_obstacle_completion(
     position = np.asarray(jax.device_get(trajectory), dtype=np.float64)[
         :, list(task.position_indices)
     ]
-    obstacle_by_name = {obstacle.name: obstacle for obstacle in task.obstacles}
     result: list[ObstacleFaceAssignment] = []
     for group_index in range(model.event_group_count, len(model.options)):
         mask = state.allowed_masks[group_index]
         options = model.options[group_index]
         first = options[0]
         assert isinstance(first, ObstacleFaceAssignment)
-        obstacle = obstacle_by_name[first.obstacle_name]
-        center = np.asarray(obstacle.centers[first.knot], dtype=np.float64)
-        half = (
-            np.asarray(obstacle.half_extent, dtype=np.float64)
-            + obstacle.margin
-            + task.certification_margin
-        )
         point = position[first.knot]
         margins = {
-            ObstacleFace.LEFT: center[0] - half[0] - point[0],
-            ObstacleFace.RIGHT: point[0] - center[0] - half[0],
-            ObstacleFace.BELOW: min(
-                center[1] - half[1] - point[1],
-                point[0] - center[0] + half[0],
-                center[0] + half[0] - point[0],
-            ),
-            ObstacleFace.ABOVE: min(
-                point[1] - center[1] - half[1],
-                point[0] - center[0] + half[0],
-                center[0] + half[0] - point[0],
-            ),
+            ObstacleFace(option.face): _obstacle_choice_margin(
+                task,
+                option,
+                point,
+            )
+            for option in options
         }
         candidates = tuple(
             option
@@ -1282,6 +1331,173 @@ def _rounded_obstacle_completion(
             )
         result.append(chosen)
     return tuple(result)
+
+
+def _literal_rows_satisfied(
+    rows: NodeRows,
+    state: np.ndarray,
+    control: np.ndarray,
+    tolerance: float,
+) -> bool:
+    C = np.asarray(jax.device_get(rows.C), dtype=np.float64)
+    D = np.asarray(jax.device_get(rows.D), dtype=np.float64)
+    active = np.asarray(jax.device_get(rows.active), dtype=bool)
+    lower = np.asarray(jax.device_get(rows.lb), dtype=np.float64)
+    upper = np.asarray(jax.device_get(rows.ub), dtype=np.float64)
+    if (
+        state.shape != (C.shape[0], C.shape[-1])
+        or control.shape != (D.shape[0], D.shape[-1])
+        or not np.all(np.isfinite(state))
+        or not np.all(np.isfinite(control))
+    ):
+        return False
+    values = np.einsum("tmi,ti->tm", C, state) + np.einsum(
+        "tmi,ti->tm",
+        D,
+        control,
+    )
+    satisfied = (values >= lower - tolerance) & (values <= upper + tolerance)
+    return bool(np.all(np.where(active, satisfied, True)))
+
+
+def _complete_satisfied_state(
+    model: EventDomainModel,
+    state: PartialAssignment,
+    nogoods: list[tuple[tuple[int, int], ...]],
+) -> PartialAssignment | None:
+    """Find one support- and no-good-consistent singleton completion."""
+
+    def visit(candidate: PartialAssignment) -> PartialAssignment | None:
+        propagation, _, _ = _propagate_nogoods(model, candidate, nogoods)
+        if propagation.conflict:
+            return None
+        unresolved = tuple(
+            (
+                mask.bit_count(),
+                int(group_index >= model.event_group_count),
+                group_index,
+            )
+            for group_index, mask in enumerate(propagation.state.allowed_masks)
+            if mask.bit_count() > 1
+        )
+        if not unresolved:
+            return propagation.state
+        _, _, group_index = min(unresolved)
+        mask = propagation.state.allowed_masks[group_index]
+        for option_index in range(len(model.options[group_index])):
+            bit = 1 << option_index
+            if not mask & bit:
+                continue
+            child_masks = list(propagation.state.allowed_masks)
+            child_masks[group_index] = bit
+            completed = visit(PartialAssignment(tuple(child_masks)))
+            if completed is not None:
+                return completed
+        return None
+
+    return visit(state)
+
+
+def _inspect_relaxation_candidate(
+    task: EventGraphTask,
+    base: BaseQP,
+    model: EventDomainModel,
+    basis: WitnessProbeBasis,
+    state: PartialAssignment,
+    nogoods: list[tuple[tuple[int, int], ...]],
+    result: MapsResult,
+    tolerance: float,
+    require_continuous_obstacles: bool,
+    probe_id: int,
+) -> tuple[_RelaxationCandidate | None, int | None]:
+    trajectory = np.asarray(jax.device_get(result.x), dtype=np.float64)
+    control = np.asarray(jax.device_get(result.u), dtype=np.float64)
+    groups = basis.event_groups + basis.obstacle_groups
+    if basis.event_order != model.event_order or len(groups) != len(model.options):
+        return None, None
+    satisfied_masks: list[int] = []
+    for group_index, (group, options) in enumerate(zip(groups, model.options)):
+        expected_keys = tuple(
+            (option.witness, option.alternative)
+            if isinstance(option, EventAssignment)
+            else (option.face,)
+            for option in options
+        )
+        expected_group_name = (
+            f"event:{model.group_names[group_index]}"
+            if group_index < model.event_group_count
+            else model.group_names[group_index]
+        )
+        if (
+            len(group) != len(options)
+            or any(
+                choice.group_name != expected_group_name
+                for choice in group
+            )
+            or tuple(choice.choice_key for choice in group) != expected_keys
+        ):
+            return None, None
+        allowed_mask = state.allowed_masks[group_index]
+        satisfied_mask = 0
+        for option_index, choice in enumerate(group):
+            bit = 1 << option_index
+            if allowed_mask & bit and _literal_rows_satisfied(
+                choice.rows,
+                trajectory,
+                control,
+                tolerance,
+            ):
+                satisfied_mask |= bit
+        if not satisfied_mask:
+            return (
+                None,
+                group_index if allowed_mask.bit_count() > 1 else None,
+            )
+        satisfied_masks.append(satisfied_mask)
+
+    completed_state = _complete_satisfied_state(
+        model,
+        PartialAssignment(tuple(satisfied_masks)),
+        nogoods,
+    )
+    if completed_state is None:
+        branch_hint = next(
+            (
+                group_index
+                for group_index, mask in enumerate(state.allowed_masks)
+                if mask.bit_count() > 1
+            ),
+            None,
+        )
+        return None, branch_hint
+    assignments = singleton_assignments(model, completed_state)
+    obstacle_assignments = singleton_obstacle_assignments(model, completed_state)
+
+    completed = compile_witness_probe(
+        task,
+        basis,
+        assignments,
+        obstacle_assignments,
+        probe_id=probe_id,
+    )
+    validation = _validate_leaf_candidate(
+        task,
+        base,
+        completed.rows,
+        result,
+        tolerance,
+        require_continuous_obstacles,
+    )
+    if validation is None:
+        return None, None
+    return (
+        _RelaxationCandidate(
+            assignments,
+            obstacle_assignments,
+            validation,
+        ),
+        None,
+    )
 
 
 def _literal_allowed(
@@ -1381,6 +1597,11 @@ def solve_event_stl_miqp(
         "primal_heuristic_attempts": 0,
         "primal_heuristic_successes": 0,
         "primal_guide_polishes": 0,
+        "relaxation_completion_attempts": 0,
+        "relaxation_completion_polishes": 0,
+        "relaxation_completion_successes": 0,
+        "relaxation_completion_closures": 0,
+        "violation_branch_choices": 0,
         "leaf_attempts": 0,
         "validated_leaves": 0,
         "numerical_conflicts": 0,
@@ -1502,14 +1723,32 @@ def solve_event_stl_miqp(
             if not np.isfinite(incumbent_objective)
             else 0
         )
+        remaining_completion_lanes = (
+            config.relaxation_completion_attempts
+            - counters["relaxation_completion_attempts"]
+        )
+        completion_node_ids: set[int] = set()
         need_full_list: list[bool] = []
         for node in active_nodes:
             leaf = all(
                 mask.bit_count() == 1 for mask in node.state.allowed_masks
             )
             need_primal = not leaf and remaining_primal_lanes > 0
-            need_full_list.append(leaf or need_primal)
+            unresolved_events = sum(
+                mask.bit_count() > 1
+                for mask in node.state.allowed_masks[:model.event_group_count]
+            )
+            need_completion = (
+                not leaf
+                and remaining_completion_lanes > 0
+                and unresolved_events
+                <= config.relaxation_completion_max_unresolved_events
+            )
+            if need_completion:
+                completion_node_ids.add(node.node_id)
+            need_full_list.append(leaf or need_primal or need_completion)
             remaining_primal_lanes -= int(need_primal)
+            remaining_completion_lanes -= int(need_completion)
         need_full = tuple(need_full_list)
         evaluations = runtime.solve(
             tuple(item.rows for item in compiled),
@@ -1578,6 +1817,125 @@ def solve_event_stl_miqp(
                 continue
 
             leaf = all(mask.bit_count() == 1 for mask in node.state.allowed_masks)
+            if (
+                not leaf
+                and node.node_id in completion_node_ids
+                and evaluation.probe is not None
+            ):
+                counters["relaxation_completion_attempts"] += 1
+                relaxation_candidate, violation_group = (
+                    _inspect_relaxation_candidate(
+                        task,
+                        base,
+                        model,
+                        basis,
+                        node.state,
+                        nogoods,
+                        evaluation.probe.result,
+                        config.maps.original_tolerance,
+                        config.require_continuous_obstacle_validation,
+                        node.node_id,
+                    )
+                )
+                candidate_result = evaluation.probe.result
+                if (
+                    relaxation_candidate is None
+                    and violation_group is None
+                    and counters["relaxation_completion_polishes"]
+                    < config.relaxation_completion_polish_attempts
+                    and not validate_qp_result(
+                        base,
+                        item.rows,
+                        candidate_result,
+                        tolerance=config.maps.original_tolerance,
+                    ).valid
+                ):
+                    counters["relaxation_completion_polishes"] += 1
+                    polished_evaluation = runtime.polish(
+                        item.rows,
+                        candidate_result,
+                    )
+                    candidate_result = polished_evaluation.probe.result
+                    polished_bound = _valid_lower_bound(polished_evaluation)
+                    if polished_bound is not None:
+                        node_lower_bound = max(node_lower_bound, polished_bound)
+                    relaxation_candidate, violation_group = (
+                        _inspect_relaxation_candidate(
+                            task,
+                            base,
+                            model,
+                            basis,
+                            node.state,
+                            nogoods,
+                            candidate_result,
+                            config.maps.original_tolerance,
+                            config.require_continuous_obstacle_validation,
+                            node.node_id,
+                        )
+                    )
+                    if (
+                        np.isfinite(incumbent_objective)
+                        and node_lower_bound
+                        >= incumbent_objective
+                        - _objective_allowance(
+                            incumbent_objective,
+                            config.objective_tolerance,
+                            config.objective_offset,
+                        )
+                    ):
+                        counters["bound_prunes"] += 1
+                        closed_partition_bounds.append(node_lower_bound)
+                        continue
+                if (
+                    config.use_violation_branching
+                    and violation_group is not None
+                ):
+                    branch_group = violation_group
+                    counters["violation_branch_choices"] += 1
+                if relaxation_candidate is not None:
+                    objective_error = _host_float(
+                        quadratic_objective_roundoff_bound(
+                            base,
+                            candidate_result.x,
+                            candidate_result.u,
+                        )
+                    )
+                    objective_upper = (
+                        _host_float(candidate_result.objective) + objective_error
+                    )
+                    if np.isfinite(objective_upper):
+                        counters["relaxation_completion_successes"] += 1
+                        if objective_upper < incumbent_objective:
+                            incumbent_objective = objective_upper
+                            incumbent_assignments = relaxation_candidate.assignments
+                            incumbent_obstacle_assignments = (
+                                relaxation_candidate.obstacle_assignments
+                            )
+                            incumbent_result = candidate_result._replace(
+                                status=jnp.asarray(
+                                    MapsStatus.VALIDATED_FEASIBLE,
+                                    dtype=jnp.int32,
+                                )
+                            )
+                            incumbent_validation = relaxation_candidate.validation
+                        allowance = _objective_allowance(
+                            objective_upper,
+                            config.objective_tolerance,
+                            config.objective_offset,
+                        )
+                        if node_lower_bound > objective_upper + allowance:
+                            counters["numerical_conflicts"] += 1
+                            unresolved.append(-np.inf)
+                            continue
+                        if _gap_closed(
+                            objective_upper,
+                            node_lower_bound,
+                            config.objective_tolerance,
+                            config.objective_offset,
+                        ):
+                            counters["relaxation_completion_closures"] += 1
+                            closed_partition_bounds.append(node_lower_bound)
+                            continue
             if (
                 not leaf
                 and not np.isfinite(incumbent_objective)

@@ -177,12 +177,21 @@ is a valid bound for the parent disjunction, and the corresponding child bounds
 are reused for branch selection and pruning. This is strong branching inside an
 exact search, not a replacement of the MIP by a relaxation-only controller.
 
+After a temporal event schedule is fixed, the solver applies exact lazy
+obstacle completion. It refines the event-only relaxation when necessary,
+checks which obstacle cells the trajectory actually satisfies, completes those
+cells under support/no-good constraints, and validates the full trajectory. A
+non-leaf obstacle subtree is closed only when that feasible upper bound matches
+the node's conservative lower bound. A violated obstacle only selects the next
+categorical branch; it never deletes a literal by itself.
+
 Run a complex scene and write a JSON result plus a labeled trajectory plot:
 
 ```bash
 conda run -n bnb python experiments/exact_stl_theory.py \
-  --scene warehouse_dag --T 20 --page-size 32 --max-nodes 4096 \
-  --lookahead-groups 3
+  --scene warehouse_dag --T 20 --page-size 16 --max-nodes 64 \
+  --probe-iterations 80 --lookahead-groups 1 \
+  --relaxation-completions 64 --completion-polishes 8
 ```
 
 The figure includes the path, planning knots, obstacles and safety boundaries,
@@ -205,6 +214,24 @@ directed-rounding proofs. `NODE_LIMIT` and `NUMERICAL_UNKNOWN` preserve the
 incumbent and a valid lower bound without claiming optimality. See
 [`new_idea/exact_gpu_stl_mip_solver.md`](new_idea/exact_gpu_stl_mip_solver.md)
 for the supported semantics, current evidence, and remaining publication gaps.
+
+For repeatable cold/warm cohorts, use the stdlib-only coordinator. Each cold
+trial starts a fresh worker with an isolated compilation cache; each warm cohort
+performs one untimed warmup in a single process. The worker fails if the
+requested CUDA backend or FP64 is not actually active.
+
+```bash
+conda run -n bnb python experiments/run_exact_stl_suite.py \
+  --output-dir /tmp/exact-stl-gpu-suite \
+  --backends cuda \
+  --scenes warehouse_dag moving_until multi_task_merge \
+  --seeds 0 1 2 --cold-repetitions 3 --warm-repetitions 10 \
+  --T 20 --page-size 16 --max-nodes 64 --probe-iterations 80
+```
+
+The suite refuses a dirty tracked source tree by default and writes an atomic
+manifest plus schema-versioned JSONL records containing device, environment,
+Git/source fingerprints, full-objective bounds, validation, and solver stats.
 
 ## Legacy BNB Path
 

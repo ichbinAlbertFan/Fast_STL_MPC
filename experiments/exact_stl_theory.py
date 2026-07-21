@@ -301,7 +301,11 @@ def plot_theory_result(
         f"certificate cuts: {result.stats.certificate_prunes + result.stats.literal_cuts:,} | "
         f"bound prunes: {result.stats.bound_prunes:,} | "
         f"STL robustness: {_finite_text(robustness, 4)} | "
-        f"clearance: {_finite_text(clearance, 4)}",
+        f"clearance: {_finite_text(clearance, 4)}\n"
+        f"lazy completion attempts / polishes / closures: "
+        f"{result.stats.relaxation_completion_attempts:,} / "
+        f"{result.stats.relaxation_completion_polishes:,} / "
+        f"{result.stats.relaxation_completion_closures:,}",
         fontsize=11,
         pad=11,
     )
@@ -426,6 +430,18 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--max-nodes", type=int, default=4096)
     parser.add_argument("--probe-iterations", type=int, default=120)
     parser.add_argument("--lookahead-groups", type=int, default=1)
+    parser.add_argument("--relaxation-completions", type=int, default=64)
+    parser.add_argument("--completion-polishes", type=int, default=8)
+    parser.add_argument(
+        "--completion-max-unresolved-events",
+        type=int,
+        default=0,
+    )
+    parser.add_argument(
+        "--violation-branching",
+        action=argparse.BooleanOptionalAction,
+        default=True,
+    )
     parser.add_argument("--objective-tolerance", type=float, default=1e-3)
     parser.add_argument(
         "--sampled-only",
@@ -450,6 +466,12 @@ def main() -> None:
         raise ValueError("T, page-size, and max-nodes must be positive")
     if args.lookahead_groups < 0:
         raise ValueError("lookahead-groups must be nonnegative")
+    if (
+        args.relaxation_completions < 0
+        or args.completion_polishes < 0
+        or args.completion_max_unresolved_events < 0
+    ):
+        raise ValueError("completion controls must be nonnegative")
     task, initial, goal, _, _ = SCENE_BUILDERS[args.scene](args.T, args.seed)
     base = make_double_integrator_base(
         args.T,
@@ -476,6 +498,12 @@ def main() -> None:
         objective_tolerance=args.objective_tolerance,
         objective_offset=objective_offset,
         literal_events_per_round=args.lookahead_groups,
+        relaxation_completion_attempts=args.relaxation_completions,
+        relaxation_completion_polish_attempts=args.completion_polishes,
+        relaxation_completion_max_unresolved_events=(
+            args.completion_max_unresolved_events
+        ),
+        use_violation_branching=args.violation_branching,
         leaf_polish_iterations=900,
         require_continuous_obstacle_validation=not args.sampled_only,
     )
@@ -486,6 +514,10 @@ def main() -> None:
         f"{args.scene}_T{args.T}_seed{args.seed}_{validation_mode}"
         f"_p{args.page_size}_n{args.max_nodes}_i{args.probe_iterations}"
         f"_sb{args.lookahead_groups}_tol{_filename_float(args.objective_tolerance)}"
+        f"_rc{args.relaxation_completions}"
+        f"_rp{args.completion_polishes}"
+        f"_ru{args.completion_max_unresolved_events}"
+        f"_vb{int(args.violation_branching)}"
     )
     summary_path = args.output_dir / f"{stem}.json"
     plot_path = args.output_dir / f"{stem}.png"
