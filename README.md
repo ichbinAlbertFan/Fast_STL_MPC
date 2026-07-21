@@ -66,6 +66,83 @@ The FP64 numerical MVP crosses over at realistic batch sizes, but blocked panel
 PAS, device compaction, and the full anytime STL producer remain gated because
 three difficult scenes do not yet all improve time-to-first-valid by 2x.
 
+## Complex Bounded STL Experiments
+
+The branch now also contains a bounded event-graph STL path:
+
+- `primal_dual_ilqr/stl_event_graph.py` represents sampled-time positive-normal-
+  form tasks with global safety, bounded eventually events, dwell, target
+  alternatives, precedence DAGs, atomic strong-until, and static or predicted
+  moving boxes.
+- Obstacle corridors use one separating face per integration segment. Both
+  segment endpoints share that face, transition knots satisfy the old and new
+  faces, and a double-integrator `a_max * dt^2 / 8` tightening covers quadratic
+  inter-sample motion.
+- `experiments/maps_rss_complex.py` provides `warehouse_dag`, `moving_until`,
+  `multi_task_merge`, and the five-event `weaving_patrol` stress scene.
+- `primal_dual_ilqr/osqp_reference.py` solves the same active-row QP pool with
+  high-accuracy CPU OSQP and records solver-reported solved,
+  primal-infeasible, and unresolved nodes as a pool-quality reference.
+
+Only a candidate explicitly marked `VALIDATED_FEASIBLE` can be reported or
+plotted. It must pass an independent original-unit QP check, the STL evaluator,
+and continuous double-integrator versus moving-AABB validation. A
+`QP_CONVERGED` lane is not a certified trajectory.
+
+Run one isolated GPU measurement and generate its trajectory figure:
+
+```bash
+conda run -n bnb python experiments/maps_rss_complex.py \
+  --scene weaving_patrol --seeds 7 --method family+polish \
+  --T 48 --batch-size 64 --max-families 1 \
+  --screen-iterations 64 --top-k 32 --min-valid-polish 16 \
+  --polish-iterations 800 \
+  --output-csv /tmp/family_weaving_seed7.csv \
+  --plot-dir /tmp/maps_rss_complex
+```
+
+For the pool-quality audit, run each `(scene, seed, method)` in a separate
+process. Use `family+polish`, `serial-active-gram`, and
+`osqp-pool-reference`, then analyze the one-row CSV files with:
+
+```bash
+conda run -n bnb python experiments/analyze_maps_rss_complex.py \
+  example_outputs/maps_rss_complex/v3/isolated \
+  --combined-csv example_outputs/maps_rss_complex/v3/combined.csv \
+  --aggregate-csv example_outputs/maps_rss_complex/v3/aggregate.csv \
+  --plot example_outputs/maps_rss_complex/v3/comparison.png
+```
+
+Use the dedicated runner for post-warmup, fixed-shape method timing. It performs
+one complete unmeasured warmup, synchronizes the full result pytree, and stores
+every measured repeat. Run each `(scene, seed, method)` as its own process:
+
+```bash
+conda run -n bnb python experiments/run_maps_rss_warm.py \
+  --scene weaving_patrol --seed 7 --method family+polish \
+  --T 48 --batch-size 64 --screen-iterations 64 \
+  --top-k 32 --min-valid 16 --polish-iterations 800 \
+  --warmups 1 --repeats 5 \
+  --output-csv /tmp/family_weaving_seed7_warm.csv
+
+conda run -n bnb python experiments/analyze_maps_rss_warm.py \
+  example_outputs/maps_rss_complex/warm_v1/isolated \
+  --combined-csv example_outputs/maps_rss_complex/warm_v1/combined.csv \
+  --aggregate-csv example_outputs/maps_rss_complex/warm_v1/aggregate.csv \
+  --plot example_outputs/maps_rss_complex/warm_v1/comparison.png
+```
+
+The current provenance-checked RTX 4060 pilot, exact timing definitions,
+supported fragment, and gate decision are in
+[`new_idea/maps_rss_complex_gpu_report.md`](new_idea/maps_rss_complex_gpu_report.md).
+All recorded methods found certified trajectories, and family+polish stayed
+within `1.18e-5` absolute relative tracking cost of the high-accuracy pool
+reference. Its configured warm workflow finished `1.66x` to `3.58x` faster
+than the serial workflow, but its first certified result was `3.28x` to
+`7.26x` slower. The prototype therefore remains `GATED HOLD`: the current data
+supports warm batch amortization, not a low-latency online-control claim,
+global search completeness, or cold full-planner speedup.
+
 ## Legacy BNB Path
 
 This repository contains a JAX-based branch-and-bound QP solver for STL-style
