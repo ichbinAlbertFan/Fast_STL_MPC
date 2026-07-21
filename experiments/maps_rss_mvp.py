@@ -38,7 +38,7 @@ from primal_dual_ilqr.maps_rss import (
     build_metric_factor,
     exact_gram_metric,
     initialize_maps_state,
-    original_candidate_score,
+    original_candidate_scores,
     repair_envelope_roundoff,
     scale_state,
     solve_maps_node,
@@ -92,8 +92,13 @@ class Scene:
     compiled_schedules: tuple[CompiledSchedule, ...] = ()
     logic_label: str = ""
     schedule_space_count: int | None = None
+    event_assignments_exhaustive: bool = False
+    obstacle_faces_exhaustive: bool = False
     producer_exhaustive: bool = False
+    model_setup_ms: float = 0.0
     logic_compile_ms: float = 0.0
+    objective_offset: float = 0.0
+    candidate_pool_hash: str = ""
 
 
 @dataclass(frozen=True)
@@ -440,7 +445,9 @@ def build_adaptive_scaling(
         dynamic_range = float(np.max(combined) / np.min(combined))
     else:
         dynamic_range = 1.0
-    coefficient_blocks = (base.Q, base.q, base.R, base.r, base.M, base.A, base.B)
+    coefficient_blocks = jax.device_get(
+        (base.Q, base.q, base.R, base.r, base.M, base.A, base.B)
+    )
     positive_coefficients: list[np.ndarray] = []
     for block in coefficient_blocks:
         absolute = np.abs(np.asarray(block))
@@ -500,6 +507,68 @@ def build_adaptive_scaling(
     )
 
 
+def _apply_base_scaling_host(base: BaseQP, scaling: FamilyScaling) -> BaseQP:
+    Q, q, R, r, M, A, B, c, sx, su, gamma = jax.device_get(
+        (
+            base.Q,
+            base.q,
+            base.R,
+            base.r,
+            base.M,
+            base.A,
+            base.B,
+            base.c,
+            scaling.Sx,
+            scaling.Su,
+            scaling.objective_scale,
+        )
+    )
+    sx = np.asarray(sx)
+    su = np.asarray(su)
+    gamma = float(np.asarray(gamma))
+    return BaseQP(
+        Q=jnp.asarray(gamma * np.asarray(Q) * sx[None, :, None] * sx[None, None, :]),
+        q=jnp.asarray(gamma * np.asarray(q) * sx[None, :]),
+        R=jnp.asarray(gamma * np.asarray(R) * su[None, :, None] * su[None, None, :]),
+        r=jnp.asarray(gamma * np.asarray(r) * su[None, :]),
+        M=jnp.asarray(gamma * np.asarray(M) * sx[None, :, None] * su[None, None, :]),
+        A=jnp.asarray(np.asarray(A) * sx[None, None, :] / sx[None, :, None]),
+        B=jnp.asarray(np.asarray(B) * su[None, None, :] / sx[None, :, None]),
+        c=jnp.asarray(np.asarray(c) / sx[None, :]),
+    )
+
+
+def _stack_scaled_nodes_host(
+    nodes: Sequence[NodeRows], scaling: FamilyScaling
+) -> NodeRows:
+    payload = jax.device_get(
+        tuple(
+            (node.C, node.D, node.lb, node.ub, node.active, node.schedule_id)
+            for node in nodes
+        )
+    )
+    sx, su, row_scale = jax.device_get(
+        (scaling.Sx, scaling.Su, scaling.row_scale)
+    )
+    sx = np.asarray(sx)
+    su = np.asarray(su)
+    row_scale = np.asarray(row_scale)
+    C = np.stack([np.asarray(item[0]) for item in payload])
+    D = np.stack([np.asarray(item[1]) for item in payload])
+    lb = np.stack([np.asarray(item[2]) for item in payload])
+    ub = np.stack([np.asarray(item[3]) for item in payload])
+    active = np.stack([np.asarray(item[4]) for item in payload])
+    schedule_id = np.asarray([item[5] for item in payload], dtype=np.int32)
+    return NodeRows(
+        C=jnp.asarray(C * sx[None, None, None, :] * row_scale[None, ..., None]),
+        D=jnp.asarray(D * su[None, None, None, :] * row_scale[None, ..., None]),
+        lb=jnp.asarray(lb * row_scale[None, ...]),
+        ub=jnp.asarray(ub * row_scale[None, ...]),
+        active=jnp.asarray(active),
+        schedule_id=jnp.asarray(schedule_id),
+    )
+
+
 def _box_clearance(position: np.ndarray, obstacle: BoxObstacle) -> float:
     center = np.asarray(obstacle.center)
     half = np.asarray(obstacle.half_extent)
@@ -539,7 +608,9 @@ def validate_scene_result(
             tolerance=tolerance,
         )
         return (
-            validation.valid,
+            validation.valid
+            and validation.minimum_stl_robustness >= 0.0
+            and validation.certified_obstacle_clearance_lower_bound >= 0.0,
             validation.certified_obstacle_clearance_lower_bound,
         )
     minimum_clearance = np.inf
@@ -579,11 +650,16 @@ def select_scene_incumbent(
     *,
     tolerance: float = VALIDATION_TOLERANCE,
 ) -> SceneIncumbent | None:
-    """Return the lowest-objective candidate that passes original validation."""
+    """Return the lowest-objective certified candidate that passes revalidation."""
     best: SceneIncumbent | None = None
     best_objective = np.inf
     for index in range(len(scene.nodes)):
         lane = _result_lane(results, index)
+        if (
+            MapsStatus(int(np.asarray(lane.status)))
+            != MapsStatus.VALIDATED_FEASIBLE
+        ):
+            continue
         valid, clearance = validate_scene_result(
             scene, index, lane, tolerance=tolerance
         )
@@ -880,6 +956,9 @@ def run_shared_family(
     first_run_ms = 0.0
     steady_ms = 0.0
     factor_compile_ms = 0.0
+    scaling_ms = 0.0
+    packing_ms = 0.0
+    metric_ms = 0.0
     indexed_results: dict[int, MapsResult] = {}
     kernel = build_maps_batch_kernel(
         cfg,
@@ -892,19 +971,22 @@ def run_shared_family(
         scaling = build_adaptive_scaling(
             scene.base, original_nodes, cfg
         )
+        scaling_ms += 1e3 * (time.perf_counter() - started)
         if use_logic_groups and scene.compiled_schedules:
-            base_scaled = apply_base_scaling(scene.base, scaling)
-            batched_nodes = apply_node_scaling(
-                stack_nodes(original_nodes), scaling
-            )
+            started = time.perf_counter()
+            base_scaled = _apply_base_scaling_host(scene.base, scaling)
+            batched_nodes = _stack_scaled_nodes_host(original_nodes, scaling)
+            packing_ms += 1e3 * (time.perf_counter() - started)
             compiled_family = tuple(
                 scene.compiled_schedules[index] for index in indices
             )
+            started = time.perf_counter()
             metric = build_logic_group_envelope(
                 compiled_family,
                 scaling=scaling,
                 psd_tol=cfg.psd_tol,
             )
+            metric_ms += 1e3 * (time.perf_counter() - started)
             check = None
         else:
             base_scaled, nodes_scaled = apply_family_scaling(
@@ -918,7 +1000,10 @@ def run_shared_family(
             check = verify_envelope(metric, nodes_scaled, cfg.psd_tol)
         if check is not None and not check.valid:
             raise RuntimeError(f"family metric failed PSD check: {check}")
-        envelope_ms += 1e3 * (time.perf_counter() - started)
+        if use_logic_groups and scene.compiled_schedules:
+            envelope_ms = setup_ms + scaling_ms + packing_ms + metric_ms
+        else:
+            envelope_ms += 1e3 * (time.perf_counter() - started)
 
         if family_offset == 0:
             started = time.perf_counter()
@@ -959,6 +1044,9 @@ def run_shared_family(
         "jit_compile_ms": (
             factor_compile_ms + max(0.0, first_run_ms - steady_ms)
         ),
+        "scaling_ms": scaling_ms,
+        "packing_ms": packing_ms,
+        "metric_ms": metric_ms,
     }
     sizes = [len(indices) for indices in family_indices]
     if screened:
@@ -967,7 +1055,31 @@ def run_shared_family(
             "family_count": len(sizes),
             "median_family_size": float(np.median(sizes)),
         }, ordered
-    return summarize_results(scene, method, ordered, timings, sizes), ordered
+    compute_ms = sum(
+        timings[key]
+        for key in ("envelope_build_ms", "factor_ms", "iteration_ms")
+    )
+    validation = validate_result_batch(scene, ordered, ready_ms=compute_ms)
+    if validation.valid_indices:
+        valid_indices = set(validation.valid_indices)
+        ordered = _stack_results(
+            [
+                _result_lane(ordered, index)._replace(
+                    status=jnp.asarray(
+                        MapsStatus.VALIDATED_FEASIBLE, dtype=jnp.int32
+                    )
+                )
+                if index in valid_indices
+                else _result_lane(ordered, index)
+                for index in range(len(scene.nodes))
+            ]
+        )
+    return (
+        summarize_results(
+            scene, method, ordered, timings, sizes, validation
+        ),
+        ordered,
+    )
 
 
 def automatic_family_indices(
@@ -1040,22 +1152,25 @@ def run_family_polish(
     family_summary: dict[str, object],
     *,
     top_k: int = 4,
+    stop_after_valid: int | None = None,
 ) -> tuple[dict[str, object], MapsResult]:
     if top_k <= 0:
         raise ValueError("top_k must be positive")
+    if stop_after_valid is not None and stop_after_valid <= 0:
+        raise ValueError("stop_after_valid must be positive")
     selection_started = time.perf_counter()
-    results = [_result_lane(family_result, index) for index in range(len(scene.nodes))]
-    score = np.asarray(
-        [
-            original_candidate_score(
-                scene.base,
-                scene.nodes[index],
-                results[index],
-                residual_weight=cfg.screen_residual_weight,
-            )
-            for index in range(len(scene.nodes))
-        ],
-        dtype=np.float64,
+    host_family_result = jax.device_get(family_result)
+    results = [
+        MapsResult(
+            *(getattr(host_family_result, field)[index] for field in MapsResult._fields)
+        )
+        for index in range(len(scene.nodes))
+    ]
+    score = original_candidate_scores(
+        scene.base,
+        scene.nodes,
+        host_family_result,
+        residual_weight=cfg.screen_residual_weight,
     )
     finite = np.isfinite(score)
     selected = _diverse_top_k_indices(
@@ -1070,6 +1185,7 @@ def run_family_polish(
     valid_indices: list[int] = []
     clearances: list[float] = []
     first_valid_ms = np.inf
+    processed_count = 0
     if selected:
         warm_index = selected[0]
         warm_scaling = build_adaptive_scaling(
@@ -1115,6 +1231,7 @@ def run_family_polish(
         warm_ms = 1e3 * (time.perf_counter() - started)
 
     for selected_offset, index in enumerate(selected):
+        processed_count += 1
         node = scene.nodes[index]
         started = time.perf_counter()
         scaling = build_adaptive_scaling(
@@ -1236,6 +1353,11 @@ def run_family_polish(
                     + polish_validation_ms
                 )
         results[index] = result
+        if (
+            stop_after_valid is not None
+            and len(valid_indices) >= stop_after_valid
+        ):
+            break
     batched = _stack_results(results)
     timings = {
         "jit_compile_ms": (
@@ -1258,9 +1380,23 @@ def run_family_polish(
         elapsed_ms=polish_validation_ms,
         time_first_valid_ms=float(first_valid_ms),
     )
-    return summarize_results(
+    summary = summarize_results(
         scene, "family+polish", batched, timings, sizes, validation
-    ), batched
+    )
+    if scene.logic_task is not None:
+        summary["screen_scaling_ms"] = float(
+            family_summary.get("scaling_ms", 0.0)
+        )
+        summary["screen_packing_ms"] = float(
+            family_summary.get("packing_ms", 0.0)
+        )
+        summary["screen_metric_ms"] = float(
+            family_summary.get("metric_ms", 0.0)
+        )
+        summary["polish_envelope_ms"] = polish_envelope_ms
+    if stop_after_valid is not None:
+        summary["polished_count"] = processed_count
+    return summary, batched
 
 
 def run_scene(
@@ -1561,7 +1697,10 @@ def _draw_scene_geometry(ax, scene: Scene, schedule: ScheduleSpec) -> None:
             zorder=6,
         )
         final_stage = event.start + event.dwell - 1
-        label_offset = (6, -31) if center[1] > 0.65 else (6, 7)
+        if center[1] > 0.65:
+            label_offset = (6, -31 - 12 * (event_index % 2))
+        else:
+            label_offset = (6, 7) if event_index % 2 == 0 else (6, -38)
         event_label = event.name or f"Target {event_index + 1}"
         ax.annotate(
             f"{event_label}\nt={event.start}:{final_stage}",
@@ -1689,8 +1828,8 @@ def plot_scene_results(
             ax.set_title(
                 f"{method} | no incumbent\n"
                 f"Solve: {_format_plot_ms(summary.get('total_ms'))} | "
-                f"End-to-end: {_format_plot_ms(summary.get('end_to_end_ms', summary.get('total_ms')))}\n"
-                f"First valid (E2E): {_format_plot_ms(summary.get('end_to_end_first_valid_ms', summary.get('time_first_valid_ms')))}",
+                f"Precompiled pipeline: {_format_plot_ms(summary.get('precompiled_pipeline_ms', summary.get('total_ms')))}\n"
+                f"First valid (precompiled): {_format_plot_ms(summary.get('precompiled_first_valid_ms', summary.get('time_first_valid_ms')))}",
                 fontsize=10,
                 pad=10,
             )
@@ -1730,16 +1869,37 @@ def plot_scene_results(
                 label="Planned end",
                 zorder=7,
             )
-            objective = float(np.asarray(incumbent.result.objective))
+            objective = (
+                float(np.asarray(incumbent.result.objective))
+                + scene.objective_offset
+            )
+            objective_label = (
+                "Tracking objective"
+                if scene.objective_offset != 0.0
+                else "Objective"
+            )
             iterations = int(np.asarray(incumbent.result.iterations))
             status = MapsStatus(int(np.asarray(incumbent.result.status))).name
+            robustness_value = summary.get("stl_robustness")
+            robustness = (
+                float(robustness_value)
+                if robustness_value is not None
+                else np.nan
+            )
+            quality_line = (
+                f"{objective_label}: {objective:.6g} | STL robustness: {robustness:.4f}\n"
+                f"Certified clearance: {incumbent.clearance:.4f} | "
+                f"Iterations: {iterations}"
+                if np.isfinite(robustness)
+                else f"{objective_label}: {objective:.6g} | "
+                f"Clearance: {incumbent.clearance:.4f} | Iterations: {iterations}"
+            )
             ax.set_title(
                 f"{method} | {status} | schedule {incumbent.node_index}\n"
                 f"Solve: {_format_plot_ms(summary.get('total_ms'))} | "
-                f"End-to-end: {_format_plot_ms(summary.get('end_to_end_ms', summary.get('total_ms')))} | "
-                f"First valid (E2E): {_format_plot_ms(summary.get('end_to_end_first_valid_ms', summary.get('time_first_valid_ms')))}\n"
-                f"Objective: {objective:.6g} | "
-                f"Clearance: {incumbent.clearance:.4f} | Iterations: {iterations}",
+                f"Precompiled pipeline: {_format_plot_ms(summary.get('precompiled_pipeline_ms', summary.get('total_ms')))} | "
+                f"First valid (precompiled): {_format_plot_ms(summary.get('precompiled_first_valid_ms', summary.get('time_first_valid_ms')))}\n"
+                f"{quality_line}",
                 fontsize=10,
                 pad=10,
             )
@@ -1781,12 +1941,17 @@ def plot_scene_results(
             fontsize=9,
             bbox_to_anchor=(0.5, 0.05),
         )
+    objective_note = (
+        "Tracking objective includes the configured reference offset."
+        if scene.objective_offset != 0.0
+        else "Objective uses original QP units with the constant offset omitted."
+    )
     fig.text(
         0.5,
         0.012,
-        "Solve = envelope + factorization + solve + validation (JIT excluded); "
-        "end-to-end also includes logic production and compilation. "
-        "Objective uses original QP units with the constant offset omitted.",
+        "Solve excludes JIT; precompiled pipeline also includes logic production "
+        "and compilation. Cold-start estimates additionally include measured JIT. "
+        f"{objective_note}",
         ha="center",
         fontsize=8,
         color="#4d5358",

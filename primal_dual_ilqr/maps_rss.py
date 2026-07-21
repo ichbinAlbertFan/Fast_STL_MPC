@@ -30,6 +30,7 @@ class MapsStatus(IntEnum):
     INVALID_ENVELOPE = 5
     MODEL_INVALID = 6
     UNKNOWN_SCP = 7
+    QP_INFEASIBLE = 8
 
 
 STATUS_LABELS = {status.value: status.name for status in MapsStatus}
@@ -1203,6 +1204,62 @@ def original_candidate_score(
     if not validation.finite or not np.isfinite(objective) or not np.isfinite(violation):
         return np.inf
     return objective + residual_weight * violation
+
+
+def original_candidate_scores(
+    base: BaseQP,
+    nodes: Sequence[NodeRows],
+    results: MapsResult,
+    *,
+    residual_weight: float = 1.0,
+) -> np.ndarray:
+    """Vectorized original-unit screen scores for a candidate batch."""
+    if residual_weight < 0.0:
+        raise ValueError("residual_weight must be nonnegative")
+    if not nodes:
+        raise ValueError("at least one node is required")
+    x, u, objective, A, B, c = jax.device_get(
+        (results.x, results.u, results.objective, base.A, base.B, base.c)
+    )
+    x = np.asarray(x, dtype=np.float64)
+    u = np.asarray(u, dtype=np.float64)
+    objective = np.asarray(objective, dtype=np.float64)
+    if x.shape[0] != len(nodes):
+        raise ValueError("result batch and node count do not match")
+    initial = np.max(np.abs(x[:, 0] - np.asarray(c)[0]), axis=1)
+    predicted = (
+        np.einsum("tij,btj->bti", np.asarray(A), x[:, :-1])
+        + np.einsum("tij,btj->bti", np.asarray(B), u[:, :-1])
+        + np.asarray(c)[None, 1:]
+    )
+    dynamics = np.max(np.abs(x[:, 1:] - predicted), axis=(1, 2))
+    payload = jax.device_get(
+        tuple((node.C, node.D, node.lb, node.ub, node.active) for node in nodes)
+    )
+    C = np.stack([np.asarray(item[0]) for item in payload])
+    D = np.stack([np.asarray(item[1]) for item in payload])
+    lower_bound = np.stack([np.asarray(item[2]) for item in payload])
+    upper_bound = np.stack([np.asarray(item[3]) for item in payload])
+    active = np.stack([np.asarray(item[4], dtype=bool) for item in payload])
+    values = np.einsum("btmn,btn->btm", C, x) + np.einsum(
+        "btmu,btu->btm", D, u
+    )
+    lower_violation = np.maximum(lower_bound - values, 0.0)
+    upper_violation = np.maximum(values - upper_bound, 0.0)
+    constraint = np.max(
+        np.where(active, np.maximum(lower_violation, upper_violation), 0.0),
+        axis=(1, 2),
+    )
+    violation = np.maximum.reduce((initial, dynamics, constraint))
+    finite = (
+        np.all(np.isfinite(x), axis=(1, 2))
+        & np.all(np.isfinite(u), axis=(1, 2))
+        & np.isfinite(objective)
+        & np.isfinite(violation)
+    )
+    return np.where(
+        finite, objective + residual_weight * violation, np.inf
+    )
 
 
 def mark_validated(result: MapsResult, validation: QPValidation) -> MapsResult:

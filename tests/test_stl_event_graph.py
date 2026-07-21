@@ -14,6 +14,7 @@ from primal_dual_ilqr.stl_event_graph import (
     EventGraphSchedule,
     EventGraphTask,
     MovingBoxObstacle,
+    ObstacleFace,
     LinearPredicate,
     Precedence,
     RouteSeed,
@@ -219,6 +220,139 @@ def test_schedule_rows_soundly_encode_until_witness():
     assert evaluate_formula(task, state).valid
 
 
+def test_certification_margin_tightens_predicates_and_obstacle_faces():
+    base_task = make_crossing_obstacle_task()
+    task = replace(base_task, certification_margin=0.01)
+    base = make_base(task.horizon, dt=task.dt)
+    schedule = EventGraphSchedule(
+        schedule_id=0,
+        assignments=(),
+        route_id=0,
+        obstacle_faces=((1, 1),),
+    )
+    nominal = compile_schedule(base, base_task, schedule)
+    tightened = compile_schedule(base, task, schedule)
+    active = np.asarray(tightened.rows.active)
+    assert np.max(
+        np.asarray(tightened.rows.lb)[active]
+        - np.asarray(nominal.rows.lb)[active]
+    ) == pytest.approx(0.01)
+
+
+def test_obstacle_segments_share_a_face_at_transition_knots():
+    task = EventGraphTask(
+        name="segment-corridor",
+        horizon=2,
+        state_dim=4,
+        control_dim=2,
+        dt=0.2,
+        events=(),
+        obstacles=(
+            MovingBoxObstacle(
+                "box",
+                centers=((0.0, 0.0),) * 3,
+                half_extent=(0.2, 0.2),
+                margin=0.05,
+            ),
+        ),
+        control_limit=(4.0, 4.0),
+    )
+    schedule = EventGraphSchedule(
+        schedule_id=0,
+        assignments=(),
+        route_id=0,
+        obstacle_faces=(
+            (
+                ObstacleFace.LEFT,
+                ObstacleFace.ABOVE,
+                ObstacleFace.ABOVE,
+            ),
+        ),
+    )
+    compiled = compile_schedule(make_base(2), task, schedule)
+    obstacle_rows = [
+        index
+        for index, key in enumerate(compiled.row_keys)
+        if key.startswith("obstacle:box")
+    ]
+    active = np.asarray(compiled.rows.active)
+    C = np.asarray(compiled.rows.C)
+
+    assert len(obstacle_rows) == 2
+    assert np.sum(active[1, obstacle_rows]) == 2
+    assert {tuple(C[1, row, :2]) for row in obstacle_rows} == {
+        (1.0, 0.0),
+        (0.0, 1.0),
+    }
+
+
+def test_obstacle_rows_include_double_integrator_inter_sample_padding():
+    task = EventGraphTask(
+        name="padded-corridor",
+        horizon=1,
+        state_dim=4,
+        control_dim=2,
+        dt=0.2,
+        events=(),
+        obstacles=(
+            MovingBoxObstacle(
+                "box",
+                centers=((0.0, 0.0),) * 2,
+                half_extent=(0.2, 0.2),
+                margin=0.05,
+            ),
+        ),
+        control_limit=(4.0, 4.0),
+    )
+    schedule = EventGraphSchedule(
+        0,
+        (),
+        0,
+        ((ObstacleFace.RIGHT, ObstacleFace.RIGHT),),
+    )
+    compiled = compile_schedule(make_base(1), task, schedule)
+    obstacle_row = compiled.row_keys.index("obstacle:box:segment")
+
+    assert np.asarray(compiled.rows.lb)[0, obstacle_row] == pytest.approx(0.27)
+
+
+def test_moving_obstacle_face_switch_uses_current_center_and_axis_padding():
+    task = EventGraphTask(
+        name="moving-face-switch",
+        horizon=2,
+        state_dim=4,
+        control_dim=2,
+        dt=0.2,
+        events=(),
+        obstacles=(
+            MovingBoxObstacle(
+                "box",
+                centers=((0.0, 0.0), (0.1, 0.2), (0.2, 0.4)),
+                half_extent=(0.2, 0.3),
+                margin=0.05,
+            ),
+        ),
+        control_limit=(4.0, 6.0),
+        certification_margin=0.01,
+    )
+    schedule = EventGraphSchedule(
+        0,
+        (),
+        0,
+        ((ObstacleFace.RIGHT, ObstacleFace.ABOVE, ObstacleFace.ABOVE),),
+    )
+    compiled = compile_schedule(make_base(2), task, schedule)
+    segment = compiled.row_keys.index("obstacle:box:segment")
+    transition = compiled.row_keys.index("obstacle:box:transition")
+    lower = np.asarray(compiled.rows.lb)
+
+    # x padding is 4 * dt^2 / 8 = .02; y padding is 6 * dt^2 / 8 = .03.
+    assert lower[0, segment] == pytest.approx(0.28)
+    assert lower[1, segment] == pytest.approx(0.59)
+    assert lower[1, transition] == pytest.approx(0.38)
+    assert lower[2, segment] == pytest.approx(0.79)
+
+
 def make_crossing_obstacle_task() -> EventGraphTask:
     obstacle = MovingBoxObstacle(
         "crossing",
@@ -234,7 +368,27 @@ def make_crossing_obstacle_task() -> EventGraphTask:
         dt=1.0,
         events=(),
         obstacles=(obstacle,),
+        control_limit=(4.0, 4.0),
     )
+
+
+def test_obstacle_compilation_fails_closed_without_certifiable_dynamics():
+    task = make_crossing_obstacle_task()
+    schedule = EventGraphSchedule(
+        0,
+        (),
+        0,
+        ((ObstacleFace.RIGHT, ObstacleFace.RIGHT),),
+    )
+    with pytest.raises(ValueError, match="bounded exact double-integrator"):
+        compile_schedule(make_base(1, dt=1.0), replace(task, control_limit=()), schedule)
+
+    unsupported = replace(
+        make_base(1, dt=1.0),
+        A=make_base(1, dt=1.0).A.at[0, 0, 2].set(0.5),
+    )
+    with pytest.raises(ValueError, match="bounded exact double-integrator"):
+        compile_schedule(unsupported, task, schedule)
 
 
 def test_moving_box_validator_rejects_between_knot_collision():

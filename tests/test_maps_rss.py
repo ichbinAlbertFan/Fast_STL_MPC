@@ -40,6 +40,7 @@ from primal_dual_ilqr.maps_rss import (
     mark_validated,
     merge_rows,
     original_candidate_score,
+    original_candidate_scores,
     quadratic_objective,
     repair_envelope_roundoff,
     rescale_scaled_dual,
@@ -285,6 +286,12 @@ def test_original_candidate_score_ignores_family_scaled_residual_fields():
     )
     assert original_candidate_score(base, rows, first) == original_candidate_score(
         base, rows, second
+    )
+    batch = jax.tree.map(lambda value: jnp.stack((value, value)), first)
+    expected = original_candidate_score(base, rows, first)
+    np.testing.assert_allclose(
+        original_candidate_scores(base, (rows, rows), batch),
+        (expected, expected),
     )
 
 

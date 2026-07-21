@@ -13,8 +13,6 @@ from .maps_rss import (
     FamilyScaling,
     MetricBlocks,
     NodeRows,
-    repair_envelope_roundoff,
-    verify_envelope,
 )
 
 
@@ -129,6 +127,8 @@ class AtomicStrongUntil:
 
 @dataclass(frozen=True)
 class MovingBoxObstacle:
+    """Known AABB motion with centers linearly interpolated between knots."""
+
     name: str
     centers: tuple[tuple[float, float], ...]
     half_extent: tuple[float, float]
@@ -184,6 +184,7 @@ class EventGraphTask:
     velocity_limit: tuple[float, ...] = ()
     position_indices: tuple[int, int] = (0, 1)
     velocity_indices: tuple[int, int] = (2, 3)
+    certification_margin: float = 0.0
 
     def __post_init__(self) -> None:
         if (
@@ -195,6 +196,8 @@ class EventGraphTask:
             raise ValueError("task name, horizon, and dt must be valid")
         if self.state_dim <= 0 or self.control_dim <= 0:
             raise ValueError("task dimensions must be positive")
+        if not np.isfinite(self.certification_margin) or self.certification_margin < 0.0:
+            raise ValueError("certification_margin must be finite and nonnegative")
         if self.control_limit and len(self.control_limit) != self.control_dim:
             raise ValueError("control_limit must match control_dim")
         if self.velocity_limit and len(self.velocity_limit) != len(self.velocity_indices):
@@ -218,6 +221,9 @@ class EventGraphTask:
         names = [event.name for event in self.events]
         if len(set(names)) != len(names):
             raise ValueError("event names must be unique")
+        obstacle_names = [obstacle.name for obstacle in self.obstacles]
+        if len(set(obstacle_names)) != len(obstacle_names):
+            raise ValueError("obstacle names must be unique")
         event_by_name = {event.name: event for event in self.events}
         for event in self.events:
             if event.window[1] + event.dwell - 1 > self.horizon:
@@ -554,6 +560,7 @@ def choose_obstacle_faces(
     task: EventGraphTask,
     anchor: np.ndarray,
 ) -> tuple[tuple[int, ...], ...]:
+    """Choose a common separating face for each integration segment."""
     position = anchor[:, list(task.position_indices)]
     choices: list[tuple[int, ...]] = []
     for obstacle in task.obstacles:
@@ -568,7 +575,11 @@ def choose_obstacle_faces(
                 relative[:, 1] - half[1],
             ]
         )
-        choices.append(tuple(int(face) for face in np.argmax(clearance, axis=1)))
+        segment_clearance = np.minimum(clearance[:-1], clearance[1:])
+        segment_faces = tuple(
+            int(face) for face in np.argmax(segment_clearance, axis=1)
+        )
+        choices.append(segment_faces + (segment_faces[-1],))
     return tuple(choices)
 
 
@@ -722,7 +733,7 @@ def required_row_capacity(task: EventGraphTask) -> int:
         for event in task.events
     )
     count += sum(until.guard.row_count for until in task.strong_until)
-    count += len(task.obstacles)
+    count += 2 * len(task.obstacles)
     return _capacity_bucket(count)
 
 
@@ -731,6 +742,7 @@ def _set_predicate_rows(
     predicate: LinearPredicate,
     slot: int,
     stages: Iterable[int],
+    inward_margin: float = 0.0,
 ) -> NodeRows:
     C = np.array(rows.C, copy=True)
     lb = np.array(rows.lb, copy=True)
@@ -739,6 +751,13 @@ def _set_predicate_rows(
     vectors = np.asarray(predicate.vectors, dtype=C.dtype)
     lower = np.asarray(predicate.lower, dtype=lb.dtype)
     upper = np.asarray(predicate.upper, dtype=ub.dtype)
+    row_margin = inward_margin * np.linalg.norm(vectors, axis=1)
+    lower = lower + row_margin
+    upper = upper - row_margin
+    if np.any(lower > upper):
+        raise ValueError(
+            f"predicate {predicate.name!r} is empty after certification tightening"
+        )
     for stage in stages:
         destination = slice(slot, slot + predicate.row_count)
         C[stage, destination] = vectors
@@ -777,10 +796,25 @@ def compile_schedule(
     *,
     m_cap: int | None = None,
 ) -> CompiledSchedule:
+    """Compile one convex candidate with a certified obstacle corridor.
+
+    Continuous obstacle rows require exact zero-order-hold planar double-integrator
+    dynamics, bounded acceleration, and the piecewise-linear obstacle motion declared
+    by :class:`MovingBoxObstacle`. Unsupported obstacle models fail closed here; every
+    returned trajectory must still pass :func:`validate_trajectory`.
+    """
     if base.A.shape[0] != task.horizon:
         raise ValueError("base horizon and event-graph horizon do not match")
     if base.Q.shape[-1] != task.state_dim or base.R.shape[-1] != task.control_dim:
         raise ValueError("base dimensions and event-graph dimensions do not match")
+    if task.obstacles and (
+        not task.control_limit
+        or not _double_integrator_dynamics_supported(task, base, tolerance=1e-10)
+    ):
+        raise ValueError(
+            "continuous obstacle compilation requires bounded exact "
+            "double-integrator dynamics"
+        )
     assignments = schedule.assignment_map()
     if (
         len(schedule.assignments) != len(task.events)
@@ -839,7 +873,11 @@ def compile_schedule(
         slot += len(task.velocity_indices)
     for predicate in task.always:
         mandatory = _set_predicate_rows(
-            mandatory, predicate, slot, range(task.horizon + 1)
+            mandatory,
+            predicate,
+            slot,
+            range(task.horizon + 1),
+            task.certification_margin,
         )
         row_keys.extend(
             f"always:{predicate.name}:{row}" for row in range(predicate.row_count)
@@ -864,8 +902,10 @@ def compile_schedule(
         )
         slot += until.guard.row_count
     obstacle_slot = slot
-    row_keys.extend(f"obstacle:{obstacle.name}" for obstacle in task.obstacles)
-    slot += len(task.obstacles)
+    for obstacle in task.obstacles:
+        row_keys.append(f"obstacle:{obstacle.name}:segment")
+        row_keys.append(f"obstacle:{obstacle.name}:transition")
+    slot += 2 * len(task.obstacles)
     if slot > capacity:
         raise ValueError("internal row layout exceeds m_cap")
     row_keys.extend(f"unused:{index}" for index in range(slot, capacity))
@@ -895,6 +935,7 @@ def compile_schedule(
             predicate,
             event_slots[event.name],
             range(assignment.witness, assignment.witness + event.dwell),
+            task.certification_margin,
         )
         for until_index, until in until_by_target.get(event.name, []):
             part = _set_predicate_rows(
@@ -902,6 +943,7 @@ def compile_schedule(
                 until.guard,
                 until_slots[until_index],
                 range(until.start, assignment.witness),
+                task.certification_margin,
             )
         group_choices.append(
             LogicRowChoice(
@@ -918,31 +960,77 @@ def compile_schedule(
         ub = np.array(part.ub, copy=True)
         active = np.array(part.active, copy=True)
         position_x, position_y = task.position_indices
+        inter_sample_padding = np.zeros(2, dtype=np.float64)
+        if task.control_limit and _double_integrator_dynamics_supported(
+            task, base, tolerance=1e-10
+        ):
+            # Endpoints tightened by this amount cover the quadratic segment bow.
+            inter_sample_padding = (
+                0.125
+                * task.dt
+                * task.dt
+                * np.asarray(task.control_limit, dtype=np.float64)
+            )
+
+        def set_face_row(
+            stage: int,
+            destination: int,
+            face: ObstacleFace,
+            centers: np.ndarray,
+            half: np.ndarray,
+        ) -> None:
+            if face == ObstacleFace.LEFT:
+                C[stage, destination, position_x] = 1.0
+                ub[stage, destination] = (
+                    centers[stage, 0] - half[0] - inter_sample_padding[0]
+                )
+            elif face == ObstacleFace.RIGHT:
+                C[stage, destination, position_x] = 1.0
+                lb[stage, destination] = (
+                    centers[stage, 0] + half[0] + inter_sample_padding[0]
+                )
+            elif face == ObstacleFace.BELOW:
+                C[stage, destination, position_y] = 1.0
+                ub[stage, destination] = (
+                    centers[stage, 1] - half[1] - inter_sample_padding[1]
+                )
+            else:
+                C[stage, destination, position_y] = 1.0
+                lb[stage, destination] = (
+                    centers[stage, 1] + half[1] + inter_sample_padding[1]
+                )
+            active[stage, destination] = True
+
         for obstacle_index, obstacle in enumerate(task.obstacles):
-            half = np.asarray(obstacle.half_extent, dtype=np.float64) + obstacle.margin
+            half = (
+                np.asarray(obstacle.half_extent, dtype=np.float64)
+                + obstacle.margin
+                + task.certification_margin
+            )
             centers = np.asarray(obstacle.centers, dtype=np.float64)
-            destination = obstacle_slot + obstacle_index
+            segment_slot = obstacle_slot + 2 * obstacle_index
+            transition_slot = segment_slot + 1
             for stage, face_value in enumerate(schedule.obstacle_faces[obstacle_index]):
                 face = ObstacleFace(face_value)
-                if face == ObstacleFace.LEFT:
-                    C[stage, destination, position_x] = 1.0
-                    ub[stage, destination] = centers[stage, 0] - half[0]
-                elif face == ObstacleFace.RIGHT:
-                    C[stage, destination, position_x] = 1.0
-                    lb[stage, destination] = centers[stage, 0] + half[0]
-                elif face == ObstacleFace.BELOW:
-                    C[stage, destination, position_y] = 1.0
-                    ub[stage, destination] = centers[stage, 1] - half[1]
-                else:
-                    C[stage, destination, position_y] = 1.0
-                    lb[stage, destination] = centers[stage, 1] + half[1]
-                active[stage, destination] = True
+                set_face_row(stage, segment_slot, face, centers, half)
+                if stage > 0:
+                    previous_face = ObstacleFace(
+                        schedule.obstacle_faces[obstacle_index][stage - 1]
+                    )
+                    if previous_face != face:
+                        set_face_row(
+                            stage,
+                            transition_slot,
+                            previous_face,
+                            centers,
+                            half,
+                        )
         part = NodeRows(C, part.D, lb, ub, active, part.schedule_id)
         flat_faces = tuple(face for obstacle in schedule.obstacle_faces for face in obstacle)
         group_choices.append(
             LogicRowChoice(
                 group_name="obstacle-route",
-                choice_key=(schedule.route_id,) + flat_faces,
+                choice_key=flat_faces,
                 rows=part,
             )
         )
@@ -997,62 +1085,88 @@ def build_logic_group_envelope(
 ) -> MetricBlocks:
     if not compiled:
         raise ValueError("at least one compiled schedule is required")
-
-    def scaled_rows(rows: NodeRows) -> NodeRows:
-        if scaling is None:
-            return rows
+    if scaling is None:
+        sx = su = row_scale = None
+    else:
         sx = np.asarray(scaling.Sx)
         su = np.asarray(scaling.Su)
         row_scale = np.asarray(scaling.row_scale)
-        return NodeRows(
-            C=np.asarray(rows.C) * sx[None, None, :] * row_scale[..., None],
-            D=np.asarray(rows.D) * su[None, None, :] * row_scale[..., None],
-            lb=np.asarray(rows.lb) * row_scale,
-            ub=np.asarray(rows.ub) * row_scale,
-            active=np.asarray(rows.active),
-            schedule_id=rows.schedule_id,
+
+    def full_grams(rows: Sequence[NodeRows]) -> np.ndarray:
+        active = np.stack(
+            [np.asarray(item.active, dtype=bool) for item in rows]
         )
-
-    def full_gram(rows: NodeRows) -> np.ndarray:
-        active = np.asarray(rows.active, dtype=bool)
-        C = np.where(active[..., None], np.asarray(rows.C), 0.0)
-        D = np.where(active[..., None], np.asarray(rows.D), 0.0)
+        C = np.stack([np.asarray(item.C) for item in rows])
+        D = np.stack([np.asarray(item.D) for item in rows])
+        if scaling is not None:
+            assert sx is not None and su is not None and row_scale is not None
+            C = C * sx[None, None, None, :] * row_scale[None, ..., None]
+            D = D * su[None, None, None, :] * row_scale[None, ..., None]
+        C = np.where(active[..., None], C, 0.0)
+        D = np.where(active[..., None], D, 0.0)
         full = np.concatenate((C, D), axis=-1)
-        return np.einsum("tmi,tmj->tij", full, full)
+        return np.einsum("btmi,btmj->btij", full, full)
 
-    mandatory = scaled_rows(compiled[0].mandatory_rows)
+    mandatory = compiled[0].mandatory_rows
     alternatives: dict[str, dict[tuple[object, ...], NodeRows]] = {}
     for item in compiled:
         for choice in item.group_choices:
-            rows = scaled_rows(choice.rows)
-            alternatives.setdefault(choice.group_name, {}).setdefault(
-                choice.choice_key, rows
-            )
-    full_metric = full_gram(mandatory)
+            group = alternatives.setdefault(choice.group_name, {})
+            if choice.choice_key not in group:
+                group[choice.choice_key] = choice.rows
+    full_metric = full_grams((mandatory,))[0]
     for group in alternatives.values():
-        grams = np.stack([full_gram(rows) for rows in group.values()], axis=0)
+        grams = full_grams(tuple(group.values()))
         diagonal = np.diagonal(grams, axis1=-2, axis2=-1)
         radius = np.sum(np.abs(grams), axis=-1) - np.abs(diagonal)
         envelope_diagonal = np.max(diagonal + radius, axis=0)
         full_metric += envelope_diagonal[..., :, None] * np.eye(
             full_metric.shape[-1], dtype=full_metric.dtype
         )
+    grams = full_grams(tuple(item.rows for item in compiled))
+    difference = full_metric[None, ...] - grams
+    difference = 0.5 * (difference + np.swapaxes(difference, -1, -2))
+    minimum = np.linalg.eigvalsh(difference)[..., 0]
+    stage_worst = np.min(minimum, axis=0)
+    invalid_stages = np.flatnonzero(stage_worst < -psd_tol)
+    if invalid_stages.size:
+        stage = int(invalid_stages[0])
+        raise RuntimeError(
+            "logic-group envelope failed PSD coverage before repair: "
+            f"stage={stage} lambda_min={stage_worst[stage]:.3e}"
+        )
+    full_metric = 0.5 * (full_metric + np.swapaxes(full_metric, -1, -2))
+    spectral_scale = np.maximum(
+        np.linalg.norm(full_metric, ord=2, axis=(-2, -1)), 1.0
+    )
+    delta = np.maximum(0.0, -stage_worst) + 1e-10 * spectral_scale
+    margin_eye = np.broadcast_to(
+        np.eye(full_metric.shape[-1], dtype=full_metric.dtype),
+        full_metric.shape,
+    ).copy()
     nx = mandatory.C.shape[-1]
-    metric = MetricBlocks(
+    margin_eye[-1, nx:, :] = 0.0
+    margin_eye[-1, :, nx:] = 0.0
+    full_metric += delta[:, None, None] * margin_eye
+
+    repaired_difference = full_metric[None, ...] - grams
+    repaired_difference = 0.5 * (
+        repaired_difference + np.swapaxes(repaired_difference, -1, -2)
+    )
+    repaired_minimum = np.linalg.eigvalsh(repaired_difference)[..., 0]
+    worst_flat = int(np.argmin(repaired_minimum))
+    node_index, stage = np.unravel_index(worst_flat, repaired_minimum.shape)
+    if repaired_minimum[node_index, stage] < -psd_tol:
+        raise RuntimeError(
+            "logic-group envelope failed PSD coverage after repair: "
+            f"schedule={compiled[node_index].schedule.schedule_id} stage={stage} "
+            f"lambda_min={repaired_minimum[node_index, stage]:.3e}"
+        )
+    return MetricBlocks(
         Exx=full_metric[:, :nx, :nx],
         Euu=full_metric[:, nx:, nx:],
         Exu=full_metric[:, :nx, nx:],
     )
-    nodes = tuple(scaled_rows(item.rows) for item in compiled)
-    metric = repair_envelope_roundoff(metric, nodes, tol=psd_tol)
-    check = verify_envelope(metric, nodes, psd_tol)
-    if not check.valid:
-        raise RuntimeError(
-            "logic-group envelope failed PSD coverage: "
-            f"schedule={check.worst_schedule_id} stage={check.worst_stage} "
-            f"lambda_min={check.worst_eigenvalue:.3e}"
-        )
-    return metric
 
 
 def _predicate_margin(predicate: LinearPredicate, state: np.ndarray) -> np.ndarray:
