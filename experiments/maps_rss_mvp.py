@@ -48,6 +48,13 @@ from primal_dual_ilqr.maps_rss import (
     validate_qp_result,
     verify_envelope,
 )
+from primal_dual_ilqr.stl_event_graph import (
+    CompiledSchedule,
+    EventGraphSchedule,
+    EventGraphTask,
+    build_logic_group_envelope,
+    validate_trajectory as validate_event_graph_trajectory,
+)
 
 
 @dataclass(frozen=True)
@@ -56,6 +63,7 @@ class EventSpec:
     dwell: int
     center: tuple[float, float]
     tolerance: float
+    name: str = ""
 
 
 @dataclass(frozen=True)
@@ -79,6 +87,13 @@ class Scene:
     schedules: tuple[ScheduleSpec, ...]
     boxes: tuple[BoxObstacle, ...] = ()
     circles: tuple[tuple[tuple[float, float], float], ...] = ()
+    logic_task: EventGraphTask | None = None
+    logic_schedules: tuple[EventGraphSchedule, ...] = ()
+    compiled_schedules: tuple[CompiledSchedule, ...] = ()
+    logic_label: str = ""
+    schedule_space_count: int | None = None
+    producer_exhaustive: bool = False
+    logic_compile_ms: float = 0.0
 
 
 @dataclass(frozen=True)
@@ -123,7 +138,13 @@ RESULT_COLUMNS = (
 )
 
 
-def make_double_integrator_base(T: int, dt: float = 0.2) -> BaseQP:
+def make_double_integrator_base(
+    T: int,
+    dt: float = 0.2,
+    *,
+    initial_state: Sequence[float] = (-2.0, 0.0, 0.0, 0.0),
+    goal_state: Sequence[float] = (2.0, 0.0, 0.0, 0.0),
+) -> BaseQP:
     nx = 4
     nu = 2
     A_stage = jnp.array(
@@ -149,12 +170,15 @@ def make_double_integrator_base(T: int, dt: float = 0.2) -> BaseQP:
     Q_stage = jnp.diag(jnp.array([0.05, 0.05, 0.03, 0.03]))
     Q_terminal = jnp.diag(jnp.array([60.0, 60.0, 8.0, 8.0]))
     Q = jnp.tile(Q_stage[None, :, :], (T + 1, 1, 1)).at[-1].set(Q_terminal)
-    goal = jnp.array([2.0, 0.0, 0.0, 0.0])
+    goal = jnp.asarray(goal_state, dtype=jnp.float64)
+    if goal.shape != (nx,):
+        raise ValueError("goal_state must have shape (4,)")
     q = -jnp.einsum("tij,j->ti", Q, goal)
     R = jnp.tile((0.08 * jnp.eye(nu))[None, :, :], (T, 1, 1))
-    c = jnp.zeros((T + 1, nx)).at[0].set(
-        jnp.array([-2.0, 0.0, 0.0, 0.0])
-    )
+    initial = jnp.asarray(initial_state, dtype=jnp.float64)
+    if initial.shape != (nx,):
+        raise ValueError("initial_state must have shape (4,)")
+    c = jnp.zeros((T + 1, nx)).at[0].set(initial)
     return BaseQP(
         Q=Q,
         q=q,
@@ -506,6 +530,18 @@ def validate_scene_result(
     if not qp.valid:
         return False, -np.inf
     x = np.asarray(result.x)
+    if scene.logic_task is not None:
+        validation = validate_event_graph_trajectory(
+            scene.logic_task,
+            x,
+            np.asarray(result.u),
+            scene.base,
+            tolerance=tolerance,
+        )
+        return (
+            validation.valid,
+            validation.certified_obstacle_clearance_lower_bound,
+        )
     minimum_clearance = np.inf
     if scene.circles:
         geometry = validate_circle_trajectory(
@@ -837,39 +873,65 @@ def run_shared_family(
     method: str,
     screened: bool = False,
     setup_ms: float = 0.0,
+    use_logic_groups: bool = False,
 ) -> tuple[dict[str, object], MapsResult]:
     envelope_ms = setup_ms
     factor_ms = 0.0
     first_run_ms = 0.0
     steady_ms = 0.0
+    factor_compile_ms = 0.0
     indexed_results: dict[int, MapsResult] = {}
     kernel = build_maps_batch_kernel(
         cfg,
         iteration_limit=cfg.family_iterations,
         screened=screened,
     )
-    for indices in family_indices:
+    for family_offset, indices in enumerate(family_indices):
         original_nodes = tuple(scene.nodes[index] for index in indices)
         started = time.perf_counter()
         scaling = build_adaptive_scaling(
             scene.base, original_nodes, cfg
         )
-        base_scaled, nodes_scaled = apply_family_scaling(
-            scene.base, original_nodes, scaling
-        )
-        metric = build_family_gershgorin_envelope(nodes_scaled)
-        metric = repair_envelope_roundoff(
-            metric, nodes_scaled, tol=cfg.psd_tol
-        )
-        check = verify_envelope(metric, nodes_scaled, cfg.psd_tol)
-        if not check.valid:
+        if use_logic_groups and scene.compiled_schedules:
+            base_scaled = apply_base_scaling(scene.base, scaling)
+            batched_nodes = apply_node_scaling(
+                stack_nodes(original_nodes), scaling
+            )
+            compiled_family = tuple(
+                scene.compiled_schedules[index] for index in indices
+            )
+            metric = build_logic_group_envelope(
+                compiled_family,
+                scaling=scaling,
+                psd_tol=cfg.psd_tol,
+            )
+            check = None
+        else:
+            base_scaled, nodes_scaled = apply_family_scaling(
+                scene.base, original_nodes, scaling
+            )
+            batched_nodes = stack_nodes(nodes_scaled)
+            metric = build_family_gershgorin_envelope(nodes_scaled)
+            metric = repair_envelope_roundoff(
+                metric, nodes_scaled, tol=cfg.psd_tol
+            )
+            check = verify_envelope(metric, nodes_scaled, cfg.psd_tol)
+        if check is not None and not check.valid:
             raise RuntimeError(f"family metric failed PSD check: {check}")
         envelope_ms += 1e3 * (time.perf_counter() - started)
 
+        if family_offset == 0:
+            started = time.perf_counter()
+            warm_factor = build_metric_factor(base_scaled, metric, rho=1.0)
+            jax.block_until_ready(warm_factor.control_cholesky)
+            warm_factor_ms = 1e3 * (time.perf_counter() - started)
         started = time.perf_counter()
         factor = build_metric_factor(base_scaled, metric, rho=1.0)
-        factor_ms += 1e3 * (time.perf_counter() - started)
-        batched_nodes = stack_nodes(nodes_scaled)
+        jax.block_until_ready(factor.control_cholesky)
+        elapsed_factor_ms = 1e3 * (time.perf_counter() - started)
+        factor_ms += elapsed_factor_ms
+        if family_offset == 0:
+            factor_compile_ms = max(0.0, warm_factor_ms - elapsed_factor_ms)
 
         started = time.perf_counter()
         first = kernel(base_scaled, batched_nodes, metric, factor)
@@ -894,7 +956,9 @@ def run_shared_family(
         "envelope_build_ms": envelope_ms,
         "factor_ms": factor_ms,
         "iteration_ms": steady_ms,
-        "jit_compile_ms": max(0.0, first_run_ms - steady_ms),
+        "jit_compile_ms": (
+            factor_compile_ms + max(0.0, first_run_ms - steady_ms)
+        ),
     }
     sizes = [len(indices) for indices in family_indices]
     if screened:
@@ -913,10 +977,21 @@ def automatic_family_indices(
 ):
     if max_families <= 0 or min_family_size <= 0:
         raise ValueError("family sizing parameters must be positive")
-    active_counts = np.asarray(
-        [int(np.sum(np.asarray(node.active))) for node in scene.nodes]
-    )
-    order = np.argsort(active_counts, kind="stable")
+    active_counts = [int(np.sum(np.asarray(node.active))) for node in scene.nodes]
+    if scene.compiled_schedules:
+        order = np.asarray(
+            sorted(
+                range(len(scene.nodes)),
+                key=lambda index: (
+                    scene.compiled_schedules[index].family_signature,
+                    active_counts[index],
+                    index,
+                ),
+            ),
+            dtype=np.int64,
+        )
+    else:
+        order = np.argsort(np.asarray(active_counts), kind="stable")
     family_count = min(
         max_families,
         max(1, len(scene.nodes) // min_family_size),
@@ -926,6 +1001,36 @@ def automatic_family_indices(
         for split in np.array_split(order, family_count)
         if len(split)
     )
+
+
+def _diverse_top_k_indices(
+    scene: Scene,
+    score: np.ndarray,
+    top_k: int,
+) -> list[int]:
+    ordered = [int(index) for index in np.argsort(score, kind="stable") if np.isfinite(score[index])]
+    if not scene.logic_schedules:
+        return ordered[:top_k]
+    selected: list[int] = []
+    seen: set[tuple[object, ...]] = set()
+    for index in ordered:
+        schedule = scene.logic_schedules[index]
+        key: tuple[object, ...] = (
+            schedule.route_id,
+            tuple(assignment.alternative for assignment in schedule.assignments),
+        )
+        if key in seen:
+            continue
+        seen.add(key)
+        selected.append(index)
+        if len(selected) == top_k:
+            return selected
+    for index in ordered:
+        if index not in selected:
+            selected.append(index)
+            if len(selected) == top_k:
+                break
+    return selected
 
 
 def run_family_polish(
@@ -953,11 +1058,9 @@ def run_family_polish(
         dtype=np.float64,
     )
     finite = np.isfinite(score)
-    selected = [
-        int(index)
-        for index in np.argsort(score, kind="stable")[: min(top_k, len(scene.nodes))]
-        if finite[index]
-    ]
+    selected = _diverse_top_k_indices(
+        scene, np.where(finite, score, np.inf), min(top_k, len(scene.nodes))
+    )
 
     polish_envelope_ms = 1e3 * (time.perf_counter() - selection_started)
     polish_factor_ms = 0.0
@@ -1180,6 +1283,7 @@ def run_scene(
         family_indices=family_indices,
         method="family",
         setup_ms=family_setup_ms,
+        use_logic_groups=bool(scene.compiled_schedules),
     )
     screen_cfg = replace(cfg, family_iterations=cfg.screen_iterations)
     screen_summary, screen_result = run_shared_family(
@@ -1189,6 +1293,7 @@ def run_scene(
         method="family-screen",
         screened=True,
         setup_ms=family_setup_ms,
+        use_logic_groups=bool(scene.compiled_schedules),
     )
     polish_summary, polish_result = run_family_polish(
         scene, cfg, screen_result, screen_summary, top_k=top_k
@@ -1299,6 +1404,101 @@ def _draw_scene_geometry(ax, scene: Scene, schedule: ScheduleSpec) -> None:
         )
         safety_labeled = True
 
+    if scene.logic_task is not None:
+        task = scene.logic_task
+        for obstacle in task.obstacles:
+            centers = np.asarray(obstacle.centers, dtype=np.float64)
+            half = np.asarray(obstacle.half_extent, dtype=np.float64)
+            moving = not np.allclose(centers, centers[0])
+            snapshot_stages = (
+                tuple(dict.fromkeys((0, task.horizon // 2, task.horizon)))
+                if moving
+                else (0,)
+            )
+            if moving:
+                ax.plot(
+                    centers[:, 0],
+                    centers[:, 1],
+                    linestyle=":",
+                    linewidth=1.2,
+                    color="#8b2635",
+                    label="Obstacle motion" if not obstacle_labeled else None,
+                    zorder=1,
+                )
+            for snapshot_index, stage in enumerate(snapshot_stages):
+                center = centers[stage]
+                alpha = 0.24 + 0.16 * snapshot_index
+                ax.add_patch(
+                    patches.Rectangle(
+                        center - half,
+                        2.0 * half[0],
+                        2.0 * half[1],
+                        edgecolor="#a83d47",
+                        facecolor="#e76f76",
+                        linewidth=1.2,
+                        alpha=alpha,
+                        label=(
+                            "Moving obstacle" if moving else "Obstacle"
+                        ) if not obstacle_labeled else None,
+                        zorder=1,
+                    )
+                )
+                obstacle_labeled = True
+                expanded = half + obstacle.margin
+                ax.add_patch(
+                    patches.Rectangle(
+                        center - expanded,
+                        2.0 * expanded[0],
+                        2.0 * expanded[1],
+                        edgecolor="#a83d47",
+                        facecolor="none",
+                        linestyle="--",
+                        linewidth=0.9,
+                        alpha=0.75,
+                        label=(
+                            "Safety boundary" if not safety_labeled else None
+                        ),
+                        zorder=2,
+                    )
+                )
+                safety_labeled = True
+                if moving:
+                    ax.annotate(
+                        f"t={stage}",
+                        xy=center,
+                        xytext=(4, 4),
+                        textcoords="offset points",
+                        fontsize=7,
+                        color="#8b2635",
+                    )
+
+        guard_labeled = False
+        for until in task.strong_until:
+            predicate = until.guard
+            if predicate.representative is None or predicate.row_count != 2:
+                continue
+            lower = np.asarray(predicate.lower, dtype=np.float64)
+            upper = np.asarray(predicate.upper, dtype=np.float64)
+            if not np.all(np.isfinite(lower)) or not np.all(np.isfinite(upper)):
+                continue
+            center = np.asarray(predicate.representative, dtype=np.float64)
+            half = 0.5 * (upper - lower)
+            ax.add_patch(
+                patches.Rectangle(
+                    center - half,
+                    2.0 * half[0],
+                    2.0 * half[1],
+                    edgecolor="#287c8e",
+                    facecolor="#287c8e",
+                    linewidth=1.2,
+                    linestyle="-.",
+                    alpha=0.08,
+                    label="Strong-until guard" if not guard_labeled else None,
+                    zorder=0,
+                )
+            )
+            guard_labeled = True
+
     for center_value, radius in scene.circles:
         center = np.asarray(center_value, dtype=np.float64)
         ax.add_patch(
@@ -1362,8 +1562,9 @@ def _draw_scene_geometry(ax, scene: Scene, schedule: ScheduleSpec) -> None:
         )
         final_stage = event.start + event.dwell - 1
         label_offset = (6, -31) if center[1] > 0.65 else (6, 7)
+        event_label = event.name or f"Target {event_index + 1}"
         ax.annotate(
-            f"Target {event_index + 1}\nt={event.start}:{final_stage}",
+            f"{event_label}\nt={event.start}:{final_stage}",
             xy=center,
             xytext=label_offset,
             textcoords="offset points",
@@ -1399,6 +1600,20 @@ def _scene_plot_limits(
         center = np.asarray(obstacle.center, dtype=np.float64)
         extent = np.asarray(obstacle.half_extent, dtype=np.float64) + 0.05
         point_sets.append(np.stack((center - extent, center + extent)))
+    if scene.logic_task is not None:
+        for obstacle in scene.logic_task.obstacles:
+            centers = np.asarray(obstacle.centers, dtype=np.float64)
+            extent = np.asarray(obstacle.half_extent, dtype=np.float64) + obstacle.margin
+            point_sets.append(centers - extent)
+            point_sets.append(centers + extent)
+        for until in scene.logic_task.strong_until:
+            predicate = until.guard
+            if predicate.representative is None or predicate.row_count != 2:
+                continue
+            lower = np.asarray(predicate.lower, dtype=np.float64)
+            upper = np.asarray(predicate.upper, dtype=np.float64)
+            if np.all(np.isfinite(lower)) and np.all(np.isfinite(upper)):
+                point_sets.append(np.stack((lower, upper)))
     for center_value, radius in scene.circles:
         center = np.asarray(center_value, dtype=np.float64)
         extent = np.full(2, radius + 0.05)
@@ -1473,8 +1688,9 @@ def plot_scene_results(
             )
             ax.set_title(
                 f"{method} | no incumbent\n"
-                f"Planning: {_format_plot_ms(summary.get('total_ms'))} | "
-                f"First valid: {_format_plot_ms(summary.get('time_first_valid_ms'))}",
+                f"Solve: {_format_plot_ms(summary.get('total_ms'))} | "
+                f"End-to-end: {_format_plot_ms(summary.get('end_to_end_ms', summary.get('total_ms')))}\n"
+                f"First valid (E2E): {_format_plot_ms(summary.get('end_to_end_first_valid_ms', summary.get('time_first_valid_ms')))}",
                 fontsize=10,
                 pad=10,
             )
@@ -1519,8 +1735,9 @@ def plot_scene_results(
             status = MapsStatus(int(np.asarray(incumbent.result.status))).name
             ax.set_title(
                 f"{method} | {status} | schedule {incumbent.node_index}\n"
-                f"Planning: {_format_plot_ms(summary.get('total_ms'))} | "
-                f"First valid: {_format_plot_ms(summary.get('time_first_valid_ms'))}\n"
+                f"Solve: {_format_plot_ms(summary.get('total_ms'))} | "
+                f"End-to-end: {_format_plot_ms(summary.get('end_to_end_ms', summary.get('total_ms')))} | "
+                f"First valid (E2E): {_format_plot_ms(summary.get('end_to_end_first_valid_ms', summary.get('time_first_valid_ms')))}\n"
                 f"Objective: {objective:.6g} | "
                 f"Clearance: {incumbent.clearance:.4f} | Iterations: {iterations}",
                 fontsize=10,
@@ -1546,8 +1763,9 @@ def plot_scene_results(
                 handles.append(handle)
                 labels.append(label)
                 seen.add(label)
+    logic_suffix = f" | {scene.logic_label}" if scene.logic_label else ""
     fig.suptitle(
-        f"MAPS-RSS trajectory result | scene={scene.name} | "
+        f"MAPS-RSS trajectory result | scene={scene.name}{logic_suffix} | "
         f"T={scene.base.A.shape[0]} | B={len(scene.nodes)} | "
         f"backend={jax.default_backend()}",
         fontsize=13,
@@ -1566,7 +1784,8 @@ def plot_scene_results(
     fig.text(
         0.5,
         0.012,
-        "Planning = envelope + factorization + solve + validation (JIT excluded). "
+        "Solve = envelope + factorization + solve + validation (JIT excluded); "
+        "end-to-end also includes logic production and compilation. "
         "Objective uses original QP units with the constant offset omitted.",
         ha="center",
         fontsize=8,

@@ -3,12 +3,9 @@ from __future__ import annotations
 from dataclasses import dataclass
 from enum import IntEnum
 from heapq import heappop, heappush
-from itertools import product
 from math import prod
 from typing import Iterable, Iterator, Sequence
 
-import jax
-import jax.numpy as jnp
 import numpy as np
 
 from .maps_rss import (
@@ -16,8 +13,6 @@ from .maps_rss import (
     FamilyScaling,
     MetricBlocks,
     NodeRows,
-    apply_node_scaling,
-    build_group_gershgorin_envelope,
     repair_envelope_roundoff,
     verify_envelope,
 )
@@ -146,9 +141,13 @@ class MovingBoxObstacle:
             raise ValueError(f"obstacle {self.name!r} needs a center at every knot")
         if any(len(center) != 2 for center in self.centers):
             raise ValueError(f"obstacle {self.name!r} centers must be two-dimensional")
-        if len(self.half_extent) != 2 or any(value <= 0.0 for value in self.half_extent):
+        if not np.all(np.isfinite(np.asarray(self.centers, dtype=np.float64))):
+            raise ValueError(f"obstacle {self.name!r} centers must be finite")
+        if len(self.half_extent) != 2 or any(
+            not np.isfinite(value) or value <= 0.0 for value in self.half_extent
+        ):
             raise ValueError(f"obstacle {self.name!r} half extents must be positive")
-        if self.margin < 0.0:
+        if not np.isfinite(self.margin) or self.margin < 0.0:
             raise ValueError(f"obstacle {self.name!r} margin must be nonnegative")
 
 
@@ -187,7 +186,12 @@ class EventGraphTask:
     velocity_indices: tuple[int, int] = (2, 3)
 
     def __post_init__(self) -> None:
-        if not self.name or self.horizon <= 0 or self.dt <= 0.0:
+        if (
+            not self.name
+            or self.horizon <= 0
+            or not np.isfinite(self.dt)
+            or self.dt <= 0.0
+        ):
             raise ValueError("task name, horizon, and dt must be valid")
         if self.state_dim <= 0 or self.control_dim <= 0:
             raise ValueError("task dimensions must be positive")
@@ -195,8 +199,21 @@ class EventGraphTask:
             raise ValueError("control_limit must match control_dim")
         if self.velocity_limit and len(self.velocity_limit) != len(self.velocity_indices):
             raise ValueError("velocity_limit must match velocity_indices")
-        if any(value <= 0.0 for value in self.control_limit + self.velocity_limit):
+        if any(
+            not np.isfinite(value) or value <= 0.0
+            for value in self.control_limit + self.velocity_limit
+        ):
             raise ValueError("control and velocity limits must be positive")
+        indices = self.position_indices + self.velocity_indices
+        if (
+            len(self.position_indices) != 2
+            or len(self.velocity_indices) != 2
+            or len(set(indices)) != 4
+            or any(index < 0 or index >= self.state_dim for index in indices)
+        ):
+            raise ValueError(
+                "position_indices and velocity_indices must be distinct valid pairs"
+            )
 
         names = [event.name for event in self.events]
         if len(set(names)) != len(names):
@@ -247,6 +264,10 @@ class RouteSeed:
     name: str
     lateral_bias: float = 0.0
 
+    def __post_init__(self) -> None:
+        if not self.name or not np.isfinite(self.lateral_bias):
+            raise ValueError("route seed name and lateral bias must be valid")
+
 
 @dataclass(frozen=True)
 class EventGraphSchedule:
@@ -262,7 +283,9 @@ class EventGraphSchedule:
 @dataclass(frozen=True)
 class ScheduleProduction:
     schedules: tuple[EventGraphSchedule, ...]
-    total_schedule_count: int
+    total_schedule_count: int | None
+    event_assignments_exhaustive: bool
+    obstacle_faces_exhaustive: bool
     exhaustive: bool
 
 
@@ -294,10 +317,12 @@ class FormulaEvaluation:
 @dataclass(frozen=True)
 class TrajectoryValidation:
     valid: bool
+    dynamics_valid: bool
+    bounds_valid: bool
     formula_valid: bool
     obstacle_valid: bool
     minimum_stl_robustness: float
-    minimum_obstacle_clearance: float
+    certified_obstacle_clearance_lower_bound: float
     reasons: tuple[str, ...]
 
 
@@ -332,9 +357,22 @@ def _center_out_values(lower: int, upper: int, preferred: int | None) -> tuple[i
     return tuple(sorted(range(lower, upper + 1), key=lambda value: (abs(value - center), value)))
 
 
-def _event_options(event: TemporalEvent) -> tuple[EventAssignment, ...]:
+def _event_lower_bound(task: EventGraphTask, event: TemporalEvent) -> int:
+    return max(
+        (until.start for until in task.strong_until if until.target_event == event.name),
+        default=event.window[0],
+    )
+
+
+def _event_options(
+    task: EventGraphTask, event: TemporalEvent
+) -> tuple[EventAssignment, ...]:
     options: list[EventAssignment] = []
-    witnesses = _center_out_values(event.window[0], event.window[1], event.preferred_time)
+    witnesses = _center_out_values(
+        max(event.window[0], _event_lower_bound(task, event)),
+        event.window[1],
+        event.preferred_time,
+    )
     for witness_rank, witness in enumerate(witnesses):
         alternative_order = tuple(
             (witness_rank + offset) % len(event.alternatives)
@@ -364,49 +402,100 @@ def _assignments_obey_precedence(
     return True
 
 
+def _prefix_can_complete(
+    task: EventGraphTask,
+    order: Sequence[str],
+    assignments: Sequence[EventAssignment],
+) -> bool:
+    events = _event_map(task)
+    fixed = {assignment.event_name: assignment.witness for assignment in assignments}
+    earliest: dict[str, int] = {}
+    incoming: dict[str, list[Precedence]] = {name: [] for name in order}
+    for edge in task.precedence:
+        incoming[edge.after].append(edge)
+    for name in order:
+        event = events[name]
+        required = max(event.window[0], _event_lower_bound(task, event))
+        for edge in incoming[name]:
+            required = max(
+                required,
+                earliest[edge.before] + events[edge.before].dwell + edge.min_gap,
+            )
+        if name in fixed:
+            if fixed[name] < required or fixed[name] > event.window[1]:
+                return False
+            earliest[name] = fixed[name]
+        else:
+            if required > event.window[1]:
+                return False
+            earliest[name] = required
+    return True
+
+
 def iter_event_assignments(task: EventGraphTask) -> Iterator[tuple[EventAssignment, ...]]:
     """Enumerate every legal event choice in deterministic best-first order."""
     order = _topological_event_order(task)
     events = _event_map(task)
-    option_sets = tuple(_event_options(events[name]) for name in order)
+    option_sets = tuple(_event_options(task, events[name]) for name in order)
     if not option_sets:
         yield ()
         return
-    initial = (0,) * len(option_sets)
-    heap: list[tuple[int, tuple[int, ...]]] = [(0, initial)]
-    visited = {initial}
+    heap: list[tuple[int, int, tuple[EventAssignment, ...]]] = [(0, 0, ())]
+    serial = 1
     while heap:
-        _, indices = heappop(heap)
-        assignments = tuple(
-            option_sets[axis][index] for axis, index in enumerate(indices)
-        )
-        if _assignments_obey_precedence(task, assignments):
+        priority, _, assignments = heappop(heap)
+        depth = len(assignments)
+        if depth == len(order):
             yield assignments
-        for axis in range(len(indices)):
-            if indices[axis] + 1 >= len(option_sets[axis]):
+            continue
+        for rank, assignment in enumerate(option_sets[depth]):
+            extended = assignments + (assignment,)
+            if not _prefix_can_complete(task, order, extended):
                 continue
-            neighbor = list(indices)
-            neighbor[axis] += 1
-            key = tuple(neighbor)
-            if key not in visited:
-                visited.add(key)
-                heappush(heap, (sum(key), key))
+            heappush(heap, (priority + rank, serial, extended))
+            serial += 1
 
 
-def count_event_assignments(task: EventGraphTask) -> int:
-    events = tuple(task.events)
-    if not events:
+def count_event_assignments(
+    task: EventGraphTask, *, limit: int | None = None
+) -> int | None:
+    """Count legal event assignments, returning None once a caller cap is exceeded."""
+    if limit is not None and limit <= 0:
+        raise ValueError("assignment count limit must be positive")
+    order = _topological_event_order(task)
+    if not order:
         return 1
-    witness_domains = [range(event.window[0], event.window[1] + 1) for event in events]
-    witness_count = 0
-    for witnesses in product(*witness_domains):
-        assignments = tuple(
-            EventAssignment(event.name, witness, 0)
-            for event, witness in zip(events, witnesses)
-        )
-        if _assignments_obey_precedence(task, assignments):
-            witness_count += 1
-    return witness_count * prod(len(event.alternatives) for event in events)
+    events = _event_map(task)
+    alternative_count = prod(len(event.alternatives) for event in task.events)
+    witness_limit = None if limit is None else limit // alternative_count
+
+    def visit(
+        assignments: tuple[EventAssignment, ...], budget: int | None
+    ) -> int | None:
+        depth = len(assignments)
+        if depth == len(order):
+            return 1
+        event = events[order[depth]]
+        count = 0
+        lower = max(event.window[0], _event_lower_bound(task, event))
+        for witness in range(lower, event.window[1] + 1):
+            extended = assignments + (EventAssignment(event.name, witness, 0),)
+            if _prefix_can_complete(task, order, extended):
+                child = visit(
+                    extended, None if budget is None else budget - count
+                )
+                if child is None:
+                    return None
+                count += child
+                if budget is not None and count > budget:
+                    return None
+        return count
+
+    witness_count = visit((), witness_limit)
+    if witness_count is None:
+        return None
+    total = witness_count * alternative_count
+    return None if limit is not None and total > limit else total
 
 
 def _predicate_center(predicate: LinearPredicate) -> np.ndarray:
@@ -430,20 +519,18 @@ def build_route_anchor(
     if initial.shape != (task.state_dim,) or terminal.shape != (2,):
         raise ValueError("route endpoints have invalid shapes")
     events = _event_map(task)
-    waypoints: list[tuple[int, np.ndarray]] = [
-        (0, initial[list(task.position_indices)])
-    ]
+    waypoint_groups: dict[int, list[np.ndarray]] = {}
     for assignment in sorted(assignments, key=lambda item: (item.witness, item.event_name)):
         predicate = events[assignment.event_name].alternatives[assignment.alternative]
-        waypoints.append((assignment.witness, _predicate_center(predicate)))
-    waypoints.append((task.horizon, terminal))
-
-    merged: list[tuple[int, np.ndarray]] = []
-    for stage, point in waypoints:
-        if merged and merged[-1][0] == stage:
-            merged[-1] = (stage, 0.5 * (merged[-1][1] + point))
-        else:
-            merged.append((stage, point))
+        waypoint_groups.setdefault(assignment.witness, []).append(
+            _predicate_center(predicate)
+        )
+    waypoint_groups[0] = [initial[list(task.position_indices)]]
+    waypoint_groups[task.horizon] = [terminal]
+    merged = [
+        (stage, np.mean(np.stack(points), axis=0))
+        for stage, points in sorted(waypoint_groups.items())
+    ]
     position = np.zeros((task.horizon + 1, 2), dtype=np.float64)
     for segment_index, ((start, p0), (end, p1)) in enumerate(zip(merged[:-1], merged[1:])):
         if end <= start:
@@ -485,6 +572,25 @@ def choose_obstacle_faces(
     return tuple(choices)
 
 
+def _route_anchor_score(task: EventGraphTask, anchor: np.ndarray) -> float:
+    position = anchor[:, list(task.position_indices)]
+    velocity = anchor[:, list(task.velocity_indices)]
+    acceleration = np.diff(velocity, axis=0) / task.dt
+    score = float(np.mean(np.sum(acceleration * acceleration, axis=1)))
+    score += 0.01 * float(np.sum(np.linalg.norm(np.diff(position, axis=0), axis=1)))
+    if task.velocity_limit:
+        violation = np.maximum(
+            np.abs(velocity) - np.asarray(task.velocity_limit)[None, :], 0.0
+        )
+        score += 1e3 * float(np.sum(violation * violation))
+    if task.control_limit and task.control_dim == 2:
+        violation = np.maximum(
+            np.abs(acceleration) - np.asarray(task.control_limit)[None, :], 0.0
+        )
+        score += 1e3 * float(np.sum(violation * violation))
+    return score
+
+
 def produce_schedules(
     task: EventGraphTask,
     routes: Sequence[RouteSeed],
@@ -492,33 +598,77 @@ def produce_schedules(
     initial_state: Sequence[float],
     terminal_position: Sequence[float],
     limit: int | None = None,
+    lookahead_multiplier: int = 8,
 ) -> ScheduleProduction:
     if not routes:
         raise ValueError("at least one route seed is required")
     if limit is not None and limit <= 0:
         raise ValueError("schedule limit must be positive")
-    total = count_event_assignments(task) * len(routes)
-    schedules: list[EventGraphSchedule] = []
+    if lookahead_multiplier <= 0:
+        raise ValueError("lookahead_multiplier must be positive")
+    ranked: list[tuple[float, int, EventGraphSchedule]] = []
+    seen: set[
+        tuple[tuple[EventAssignment, ...], tuple[tuple[int, ...], ...]]
+    ] = set()
+    pool_limit = None if limit is None else limit * lookahead_multiplier
+    enumeration_complete = True
     for assignments in iter_event_assignments(task):
-        for route_id, route in enumerate(routes):
-            anchor = build_route_anchor(
-                task,
-                assignments,
-                route,
-                initial_state=initial_state,
-                terminal_position=terminal_position,
-            )
-            schedules.append(
-                EventGraphSchedule(
-                    schedule_id=len(schedules),
-                    assignments=assignments,
-                    route_id=route_id,
-                    obstacle_faces=choose_obstacle_faces(task, anchor),
+        route_items = tuple(enumerate(routes)) if task.obstacles else ((0, routes[0]),)
+        for route_id, route in route_items:
+            anchor: np.ndarray | None = None
+            try:
+                anchor = build_route_anchor(
+                    task,
+                    assignments,
+                    route,
+                    initial_state=initial_state,
+                    terminal_position=terminal_position,
                 )
+            except ValueError:
+                if task.obstacles:
+                    raise
+            if task.obstacles:
+                assert anchor is not None
+                obstacle_faces = choose_obstacle_faces(task, anchor)
+            else:
+                obstacle_faces = ()
+            identity = (assignments, obstacle_faces)
+            if identity in seen:
+                continue
+            seen.add(identity)
+            schedule = EventGraphSchedule(
+                schedule_id=len(ranked),
+                assignments=assignments,
+                route_id=route_id,
+                obstacle_faces=obstacle_faces,
             )
-            if limit is not None and len(schedules) >= limit:
-                return ScheduleProduction(tuple(schedules), total, len(schedules) == total)
-    return ScheduleProduction(tuple(schedules), total, True)
+            score = _route_anchor_score(task, anchor) if anchor is not None else 0.0
+            ranked.append((score, len(ranked), schedule))
+            if pool_limit is not None and len(ranked) >= pool_limit:
+                enumeration_complete = False
+                break
+        if not enumeration_complete:
+            break
+    ranked.sort(key=lambda item: (item[0], item[1]))
+    selected = ranked if limit is None else ranked[:limit]
+    schedules = tuple(
+        EventGraphSchedule(
+            schedule_id=index,
+            assignments=item[2].assignments,
+            route_id=item[2].route_id,
+            obstacle_faces=item[2].obstacle_faces,
+        )
+        for index, item in enumerate(selected)
+    )
+    face_complete = not task.obstacles
+    returned_all_candidates = enumeration_complete and len(selected) == len(ranked)
+    return ScheduleProduction(
+        schedules=schedules,
+        total_schedule_count=len(ranked) if enumeration_complete else None,
+        event_assignments_exhaustive=returned_all_candidates,
+        obstacle_faces_exhaustive=face_complete,
+        exhaustive=returned_all_candidates and face_complete,
+    )
 
 
 def schedule_pages(
@@ -542,14 +692,14 @@ def _empty_rows(base: BaseQP, m_cap: int, schedule_id: int) -> NodeRows:
     T = base.A.shape[0]
     nx = base.Q.shape[-1]
     nu = base.R.shape[-1]
-    dtype = np.asarray(base.Q).dtype
+    dtype = np.dtype(base.Q.dtype)
     return NodeRows(
-        C=jnp.zeros((T + 1, m_cap, nx), dtype=base.Q.dtype),
-        D=jnp.zeros((T + 1, m_cap, nu), dtype=base.Q.dtype),
-        lb=jnp.full((T + 1, m_cap), -jnp.inf, dtype=base.Q.dtype),
-        ub=jnp.full((T + 1, m_cap), jnp.inf, dtype=base.Q.dtype),
-        active=jnp.zeros((T + 1, m_cap), dtype=bool),
-        schedule_id=jnp.asarray(schedule_id, dtype=jnp.int32),
+        C=np.zeros((T + 1, m_cap, nx), dtype=dtype),
+        D=np.zeros((T + 1, m_cap, nu), dtype=dtype),
+        lb=np.full((T + 1, m_cap), -np.inf, dtype=dtype),
+        ub=np.full((T + 1, m_cap), np.inf, dtype=dtype),
+        active=np.zeros((T + 1, m_cap), dtype=bool),
+        schedule_id=np.asarray(schedule_id, dtype=np.int32),
     )
 
 
@@ -582,16 +732,19 @@ def _set_predicate_rows(
     slot: int,
     stages: Iterable[int],
 ) -> NodeRows:
-    C, lb, ub, active = rows.C, rows.lb, rows.ub, rows.active
-    vectors = jnp.asarray(predicate.vectors, dtype=C.dtype)
-    lower = jnp.asarray(predicate.lower, dtype=lb.dtype)
-    upper = jnp.asarray(predicate.upper, dtype=ub.dtype)
+    C = np.array(rows.C, copy=True)
+    lb = np.array(rows.lb, copy=True)
+    ub = np.array(rows.ub, copy=True)
+    active = np.array(rows.active, copy=True)
+    vectors = np.asarray(predicate.vectors, dtype=C.dtype)
+    lower = np.asarray(predicate.lower, dtype=lb.dtype)
+    upper = np.asarray(predicate.upper, dtype=ub.dtype)
     for stage in stages:
         destination = slice(slot, slot + predicate.row_count)
-        C = C.at[stage, destination].set(vectors)
-        lb = lb.at[stage, destination].set(lower)
-        ub = ub.at[stage, destination].set(upper)
-        active = active.at[stage, destination].set(True)
+        C[stage, destination] = vectors
+        lb[stage, destination] = lower
+        ub[stage, destination] = upper
+        active[stage, destination] = True
     return NodeRows(C, rows.D, lb, ub, active, rows.schedule_id)
 
 
@@ -599,22 +752,22 @@ def _combine_disjoint_rows(parts: Sequence[NodeRows], schedule_id: int) -> NodeR
     if not parts:
         raise ValueError("at least one row part is required")
     reference = parts[0]
-    C = jnp.zeros_like(reference.C)
-    D = jnp.zeros_like(reference.D)
-    lb = jnp.full_like(reference.lb, -jnp.inf)
-    ub = jnp.full_like(reference.ub, jnp.inf)
-    active = jnp.zeros_like(reference.active)
+    C = np.zeros_like(reference.C)
+    D = np.zeros_like(reference.D)
+    lb = np.full_like(reference.lb, -np.inf)
+    ub = np.full_like(reference.ub, np.inf)
+    active = np.zeros_like(reference.active)
     for part in parts:
         overlap = np.asarray(active & part.active)
         if np.any(overlap):
             raise ValueError("compiled row groups overlap in the fixed layout")
-        mask = part.active
-        C = jnp.where(mask[..., None], part.C, C)
-        D = jnp.where(mask[..., None], part.D, D)
-        lb = jnp.where(mask, part.lb, lb)
-        ub = jnp.where(mask, part.ub, ub)
-        active = active | mask
-    return NodeRows(C, D, lb, ub, active, jnp.asarray(schedule_id, dtype=jnp.int32))
+        mask = np.asarray(part.active, dtype=bool)
+        C[mask] = np.asarray(part.C)[mask]
+        D[mask] = np.asarray(part.D)[mask]
+        lb[mask] = np.asarray(part.lb)[mask]
+        ub[mask] = np.asarray(part.ub)[mask]
+        active |= mask
+    return NodeRows(C, D, lb, ub, active, np.asarray(schedule_id, dtype=np.int32))
 
 
 def compile_schedule(
@@ -629,7 +782,11 @@ def compile_schedule(
     if base.Q.shape[-1] != task.state_dim or base.R.shape[-1] != task.control_dim:
         raise ValueError("base dimensions and event-graph dimensions do not match")
     assignments = schedule.assignment_map()
-    if set(assignments) != {event.name for event in task.events}:
+    if (
+        len(schedule.assignments) != len(task.events)
+        or len(assignments) != len(schedule.assignments)
+        or set(assignments) != {event.name for event in task.events}
+    ):
         raise ValueError("schedule must assign every event exactly once")
     if not _assignments_obey_precedence(task, schedule.assignments):
         raise ValueError("schedule violates event precedence")
@@ -649,32 +806,32 @@ def compile_schedule(
     row_keys: list[str] = []
     slot = 0
     if task.control_limit:
-        D = mandatory.D
-        lb = mandatory.lb
-        ub = mandatory.ub
-        active = mandatory.active
+        D = np.array(mandatory.D, copy=True)
+        lb = np.array(mandatory.lb, copy=True)
+        ub = np.array(mandatory.ub, copy=True)
+        active = np.array(mandatory.active, copy=True)
         for index, limit in enumerate(task.control_limit):
-            D = D.at[:-1, slot + index, index].set(1.0)
-            lb = lb.at[:-1, slot + index].set(-limit)
-            ub = ub.at[:-1, slot + index].set(limit)
-            active = active.at[:-1, slot + index].set(True)
+            D[:-1, slot + index, index] = 1.0
+            lb[:-1, slot + index] = -limit
+            ub[:-1, slot + index] = limit
+            active[:-1, slot + index] = True
             row_keys.append(f"control:{index}")
         mandatory = NodeRows(
             mandatory.C, D, lb, ub, active, mandatory.schedule_id
         )
         slot += task.control_dim
     if task.velocity_limit:
-        C = mandatory.C
-        lb = mandatory.lb
-        ub = mandatory.ub
-        active = mandatory.active
+        C = np.array(mandatory.C, copy=True)
+        lb = np.array(mandatory.lb, copy=True)
+        ub = np.array(mandatory.ub, copy=True)
+        active = np.array(mandatory.active, copy=True)
         for offset, (state_index, limit) in enumerate(
             zip(task.velocity_indices, task.velocity_limit)
         ):
-            C = C.at[:, slot + offset, state_index].set(1.0)
-            lb = lb.at[:, slot + offset].set(-limit)
-            ub = ub.at[:, slot + offset].set(limit)
-            active = active.at[:, slot + offset].set(True)
+            C[:, slot + offset, state_index] = 1.0
+            lb[:, slot + offset] = -limit
+            ub[:, slot + offset] = limit
+            active[:, slot + offset] = True
             row_keys.append(f"velocity:{state_index}")
         mandatory = NodeRows(
             C, mandatory.D, lb, ub, active, mandatory.schedule_id
@@ -723,6 +880,14 @@ def compile_schedule(
             raise ValueError(f"event {event.name!r} witness is outside its window")
         if not 0 <= assignment.alternative < len(event.alternatives):
             raise ValueError(f"event {event.name!r} alternative is invalid")
+        if any(
+            assignment.witness < until.start
+            for until in task.strong_until
+            if until.target_event == event.name
+        ):
+            raise ValueError(
+                f"event {event.name!r} occurs before its strong-until start"
+            )
         predicate = event.alternatives[assignment.alternative]
         part = _empty_rows(base, capacity, schedule.schedule_id)
         part = _set_predicate_rows(
@@ -748,7 +913,10 @@ def compile_schedule(
 
     if task.obstacles:
         part = _empty_rows(base, capacity, schedule.schedule_id)
-        C, lb, ub, active = part.C, part.lb, part.ub, part.active
+        C = np.array(part.C, copy=True)
+        lb = np.array(part.lb, copy=True)
+        ub = np.array(part.ub, copy=True)
+        active = np.array(part.active, copy=True)
         position_x, position_y = task.position_indices
         for obstacle_index, obstacle in enumerate(task.obstacles):
             half = np.asarray(obstacle.half_extent, dtype=np.float64) + obstacle.margin
@@ -757,18 +925,18 @@ def compile_schedule(
             for stage, face_value in enumerate(schedule.obstacle_faces[obstacle_index]):
                 face = ObstacleFace(face_value)
                 if face == ObstacleFace.LEFT:
-                    C = C.at[stage, destination, position_x].set(1.0)
-                    ub = ub.at[stage, destination].set(centers[stage, 0] - half[0])
+                    C[stage, destination, position_x] = 1.0
+                    ub[stage, destination] = centers[stage, 0] - half[0]
                 elif face == ObstacleFace.RIGHT:
-                    C = C.at[stage, destination, position_x].set(1.0)
-                    lb = lb.at[stage, destination].set(centers[stage, 0] + half[0])
+                    C[stage, destination, position_x] = 1.0
+                    lb[stage, destination] = centers[stage, 0] + half[0]
                 elif face == ObstacleFace.BELOW:
-                    C = C.at[stage, destination, position_y].set(1.0)
-                    ub = ub.at[stage, destination].set(centers[stage, 1] - half[1])
+                    C[stage, destination, position_y] = 1.0
+                    ub[stage, destination] = centers[stage, 1] - half[1]
                 else:
-                    C = C.at[stage, destination, position_y].set(1.0)
-                    lb = lb.at[stage, destination].set(centers[stage, 1] + half[1])
-                active = active.at[stage, destination].set(True)
+                    C[stage, destination, position_y] = 1.0
+                    lb[stage, destination] = centers[stage, 1] + half[1]
+                active[stage, destination] = True
         part = NodeRows(C, part.D, lb, ub, active, part.schedule_id)
         flat_faces = tuple(face for obstacle in schedule.obstacle_faces for face in obstacle)
         group_choices.append(
@@ -829,25 +997,53 @@ def build_logic_group_envelope(
 ) -> MetricBlocks:
     if not compiled:
         raise ValueError("at least one compiled schedule is required")
-    mandatory = compiled[0].mandatory_rows
-    if scaling is not None:
-        mandatory = apply_node_scaling(mandatory, scaling)
+
+    def scaled_rows(rows: NodeRows) -> NodeRows:
+        if scaling is None:
+            return rows
+        sx = np.asarray(scaling.Sx)
+        su = np.asarray(scaling.Su)
+        row_scale = np.asarray(scaling.row_scale)
+        return NodeRows(
+            C=np.asarray(rows.C) * sx[None, None, :] * row_scale[..., None],
+            D=np.asarray(rows.D) * su[None, None, :] * row_scale[..., None],
+            lb=np.asarray(rows.lb) * row_scale,
+            ub=np.asarray(rows.ub) * row_scale,
+            active=np.asarray(rows.active),
+            schedule_id=rows.schedule_id,
+        )
+
+    def full_gram(rows: NodeRows) -> np.ndarray:
+        active = np.asarray(rows.active, dtype=bool)
+        C = np.where(active[..., None], np.asarray(rows.C), 0.0)
+        D = np.where(active[..., None], np.asarray(rows.D), 0.0)
+        full = np.concatenate((C, D), axis=-1)
+        return np.einsum("tmi,tmj->tij", full, full)
+
+    mandatory = scaled_rows(compiled[0].mandatory_rows)
     alternatives: dict[str, dict[tuple[object, ...], NodeRows]] = {}
     for item in compiled:
         for choice in item.group_choices:
-            rows = choice.rows
-            if scaling is not None:
-                rows = apply_node_scaling(rows, scaling)
+            rows = scaled_rows(choice.rows)
             alternatives.setdefault(choice.group_name, {}).setdefault(
                 choice.choice_key, rows
             )
-    metric = build_group_gershgorin_envelope(
-        mandatory,
-        tuple(tuple(group.values()) for group in alternatives.values()),
+    full_metric = full_gram(mandatory)
+    for group in alternatives.values():
+        grams = np.stack([full_gram(rows) for rows in group.values()], axis=0)
+        diagonal = np.diagonal(grams, axis1=-2, axis2=-1)
+        radius = np.sum(np.abs(grams), axis=-1) - np.abs(diagonal)
+        envelope_diagonal = np.max(diagonal + radius, axis=0)
+        full_metric += envelope_diagonal[..., :, None] * np.eye(
+            full_metric.shape[-1], dtype=full_metric.dtype
+        )
+    nx = mandatory.C.shape[-1]
+    metric = MetricBlocks(
+        Exx=full_metric[:, :nx, :nx],
+        Euu=full_metric[:, nx:, nx:],
+        Exu=full_metric[:, :nx, nx:],
     )
-    nodes = tuple(item.rows for item in compiled)
-    if scaling is not None:
-        nodes = tuple(apply_node_scaling(node, scaling) for node in nodes)
+    nodes = tuple(scaled_rows(item.rows) for item in compiled)
     metric = repair_envelope_roundoff(metric, nodes, tol=psd_tol)
     check = verify_envelope(metric, nodes, psd_tol)
     if not check.valid:
@@ -884,7 +1080,10 @@ def _event_satisfying_options(
             until_margin = np.inf
             valid = True
             for until in untils:
-                if witness <= until.start:
+                if witness < until.start:
+                    valid = False
+                    break
+                if witness == until.start:
                     continue
                 value = float(
                     np.min(_predicate_margin(until.guard, state[until.start:witness]))
@@ -927,19 +1126,30 @@ def evaluate_formula(
     if missing:
         return FormulaEvaluation(False, -np.inf, (), f"unsatisfied event:{missing[0]}")
     order = _topological_event_order(task)
-    option_sets = [options[name] for name in order]
-    if not option_sets:
+    if not order:
         return FormulaEvaluation(True, robustness, (), "")
     best: tuple[EventAssignment, ...] | None = None
     best_margin = -np.inf
-    for combination in product(*option_sets):
-        assignments = tuple(item[0] for item in combination)
-        if not _assignments_obey_precedence(task, assignments):
-            continue
-        margin = min(item[1] for item in combination)
-        if margin > best_margin:
-            best = assignments
-            best_margin = margin
+
+    def visit(
+        chosen: tuple[EventAssignment, ...],
+        margin: float,
+    ) -> None:
+        nonlocal best, best_margin
+        depth = len(chosen)
+        if depth == len(order):
+            if margin > best_margin:
+                best = chosen
+                best_margin = margin
+            return
+        name = order[depth]
+        for assignment, option_margin in options[name]:
+            extended = chosen + (assignment,)
+            if not _prefix_can_complete(task, order, extended):
+                continue
+            visit(extended, min(margin, option_margin))
+
+    visit((), np.inf)
     if best is None:
         return FormulaEvaluation(False, -np.inf, (), "precedence has no satisfying witnesses")
     return FormulaEvaluation(True, min(robustness, best_margin), best, "")
@@ -1016,31 +1226,110 @@ def validate_continuous_obstacles(
                 certified_half,
                 depth=subdivision_depth,
             )
-            minimum = min(minimum, clearance)
+            certified_clearance = clearance - np.sqrt(2.0) * tolerance
+            if not segment_valid:
+                certified_clearance = min(certified_clearance, -tolerance)
+            minimum = min(minimum, certified_clearance)
             valid = valid and segment_valid
     return valid, float(minimum)
+
+
+def _double_integrator_dynamics_supported(
+    task: EventGraphTask,
+    base: BaseQP,
+    tolerance: float,
+) -> bool:
+    if task.state_dim != 4 or task.control_dim != 2:
+        return False
+    px, py = task.position_indices
+    vx, vy = task.velocity_indices
+    expected_A = np.eye(4, dtype=np.float64)
+    expected_A[px, vx] = task.dt
+    expected_A[py, vy] = task.dt
+    expected_B = np.zeros((4, 2), dtype=np.float64)
+    expected_B[px, 0] = 0.5 * task.dt * task.dt
+    expected_B[py, 1] = 0.5 * task.dt * task.dt
+    expected_B[vx, 0] = task.dt
+    expected_B[vy, 1] = task.dt
+    return bool(
+        np.allclose(np.asarray(base.A), expected_A[None], atol=tolerance, rtol=0.0)
+        and np.allclose(np.asarray(base.B), expected_B[None], atol=tolerance, rtol=0.0)
+        and np.allclose(np.asarray(base.c[1:]), 0.0, atol=tolerance, rtol=0.0)
+    )
 
 
 def validate_trajectory(
     task: EventGraphTask,
     state: np.ndarray,
+    control: np.ndarray,
+    base: BaseQP,
     *,
     tolerance: float = 1e-6,
 ) -> TrajectoryValidation:
+    state = np.asarray(state, dtype=np.float64)
+    control = np.asarray(control, dtype=np.float64)
+    if control.shape == (task.horizon + 1, task.control_dim):
+        stage_control = control[:-1]
+    elif control.shape == (task.horizon, task.control_dim):
+        stage_control = control
+    else:
+        stage_control = np.full((task.horizon, task.control_dim), np.nan)
+    state_shape_valid = state.shape == (task.horizon + 1, task.state_dim)
+    finite = state_shape_valid and np.all(np.isfinite(state)) and np.all(np.isfinite(stage_control))
+    dynamics_valid = False
+    bounds_valid = False
+    if finite:
+        predicted = (
+            np.einsum("tij,tj->ti", np.asarray(base.A), state[:-1])
+            + np.einsum("tij,tj->ti", np.asarray(base.B), stage_control)
+            + np.asarray(base.c[1:])
+        )
+        dynamics_valid = bool(
+            np.max(np.abs(state[0] - np.asarray(base.c[0]))) <= tolerance
+            and np.max(np.abs(state[1:] - predicted)) <= tolerance
+        )
+        bounds_valid = True
+        if task.control_limit:
+            bounds_valid = bounds_valid and bool(
+                np.all(
+                    np.abs(stage_control)
+                    <= np.asarray(task.control_limit)[None, :] + tolerance
+                )
+            )
+        if task.velocity_limit:
+            bounds_valid = bounds_valid and bool(
+                np.all(
+                    np.abs(state[:, list(task.velocity_indices)])
+                    <= np.asarray(task.velocity_limit)[None, :] + tolerance
+                )
+            )
     formula = evaluate_formula(task, state, tolerance=tolerance)
-    obstacle_valid, clearance = validate_continuous_obstacles(
-        task, np.asarray(state), tolerance=tolerance
-    )
+    continuous_model_valid = _double_integrator_dynamics_supported(task, base, tolerance)
+    if continuous_model_valid and finite:
+        obstacle_valid, clearance = validate_continuous_obstacles(
+            task, state, tolerance=tolerance
+        )
+    else:
+        obstacle_valid = not task.obstacles
+        clearance = np.inf if obstacle_valid else np.nan
     reasons: list[str] = []
+    if not dynamics_valid:
+        reasons.append("discrete dynamics")
+    if not bounds_valid:
+        reasons.append("state/control bounds")
     if not formula.valid:
         reasons.append(formula.reason)
+    if task.obstacles and not continuous_model_valid:
+        reasons.append("unsupported continuous dynamics model")
     if not obstacle_valid:
         reasons.append("continuous obstacle clearance")
     return TrajectoryValidation(
-        valid=formula.valid and obstacle_valid,
+        valid=dynamics_valid and bounds_valid and formula.valid and obstacle_valid,
+        dynamics_valid=dynamics_valid,
+        bounds_valid=bounds_valid,
         formula_valid=formula.valid,
         obstacle_valid=obstacle_valid,
         minimum_stl_robustness=formula.robustness,
-        minimum_obstacle_clearance=clearance,
+        certified_obstacle_clearance_lower_bound=clearance,
         reasons=tuple(reasons),
     )

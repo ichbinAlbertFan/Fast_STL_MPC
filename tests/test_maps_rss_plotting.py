@@ -86,7 +86,8 @@ def test_plot_scene_results_has_required_legend_and_metrics(
         "Agent (start)",
         "Planned end",
     } <= labels
-    assert "Planning: 12.5 ms" in titles
-    assert "First valid: 8.2 ms" in titles
+    assert "Solve: 12.5 ms" in titles
+    assert "End-to-end: 12.5 ms" in titles
+    assert "First valid (E2E): 8.2 ms" in titles
     assert "Objective: 4.25" in titles
     assert "Clearance: 0.1250" in titles

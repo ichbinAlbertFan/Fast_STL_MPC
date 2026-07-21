@@ -14,6 +14,7 @@ from primal_dual_ilqr.stl_event_graph import (
     EventGraphSchedule,
     EventGraphTask,
     MovingBoxObstacle,
+    LinearPredicate,
     Precedence,
     RouteSeed,
     TemporalEvent,
@@ -95,6 +96,8 @@ def make_diamond_task() -> EventGraphTask:
 def test_dag_schedule_count_paging_is_deterministic_and_unique():
     task = make_diamond_task()
     assert count_event_assignments(task) == 40
+    assert count_event_assignments(task, limit=39) is None
+    assert count_event_assignments(task, limit=40) == 40
     routes = (RouteSeed("upper", 0.3), RouteSeed("lower", -0.3))
     first = produce_schedules(
         task,
@@ -111,10 +114,12 @@ def test_dag_schedule_count_paging_is_deterministic_and_unique():
         limit=17,
     )
     assert first == second
-    assert first.total_schedule_count == 80
+    assert count_event_assignments(task) == 40
+    assert first.total_schedule_count == 40
+    assert not first.event_assignments_exhaustive
     assert not first.exhaustive
     identities = {
-        (schedule.assignments, schedule.route_id, schedule.obstacle_faces)
+        (schedule.assignments, schedule.obstacle_faces)
         for schedule in first.schedules
     }
     assert len(identities) == len(first.schedules)
@@ -234,18 +239,131 @@ def make_crossing_obstacle_task() -> EventGraphTask:
 
 def test_moving_box_validator_rejects_between_knot_collision():
     task = make_crossing_obstacle_task()
+    base = make_base(task.horizon, dt=task.dt)
+    control = np.zeros((task.horizon, task.control_dim), dtype=np.float64)
     state = np.zeros((2, 4), dtype=np.float64)
     assert evaluate_formula(task, state).valid
-    collision = validate_trajectory(task, state)
+    collision = validate_trajectory(task, state, control, base)
     assert not collision.valid
     assert collision.formula_valid
     assert not collision.obstacle_valid
 
     safe = state.copy()
     safe[:, 1] = 1.0
-    accepted = validate_trajectory(task, safe)
+    safe_base = replace(base, c=base.c.at[0, 1].set(1.0))
+    accepted = validate_trajectory(task, safe, control, safe_base)
     assert accepted.valid
-    assert accepted.minimum_obstacle_clearance > 0.0
+    assert accepted.certified_obstacle_clearance_lower_bound > 0.0
+
+
+def test_obstacle_route_candidates_are_deduplicated_and_never_claim_complete_faces():
+    task = make_crossing_obstacle_task()
+    production = produce_schedules(
+        task,
+        (RouteSeed("first", 0.0), RouteSeed("duplicate", 0.0)),
+        initial_state=(0.0, 0.0, 0.0, 0.0),
+        terminal_position=(0.0, 0.0),
+    )
+    assert len(production.schedules) == 1
+    assert production.event_assignments_exhaustive
+    assert not production.obstacle_faces_exhaustive
+    assert not production.exhaustive
+
+
+def test_strong_until_rejects_target_before_interval_start():
+    target = box_predicate("target", (0.0, 0.0), (0.1, 0.1))
+    guard = box_predicate("guard", (-1.0, 0.0), (0.5, 0.5))
+    task = EventGraphTask(
+        name="until-boundary",
+        horizon=3,
+        state_dim=4,
+        control_dim=2,
+        dt=0.2,
+        events=(TemporalEvent("target", (1, 3), 1, (target,)),),
+        strong_until=(AtomicStrongUntil(guard, "target", start=2),),
+    )
+    state = np.zeros((4, 4), dtype=np.float64)
+    state[2:, 0] = 1.0
+    assert not evaluate_formula(task, state).valid
+    schedule = EventGraphSchedule(
+        0, (EventAssignment("target", 1, 0),), 0, ()
+    )
+    with pytest.raises(ValueError, match="before its strong-until start"):
+        compile_schedule(make_base(3), task, schedule)
+
+    production = produce_schedules(
+        task,
+        (RouteSeed("direct"),),
+        initial_state=(0.0, 0.0, 0.0, 0.0),
+        terminal_position=(0.0, 0.0),
+    )
+    witnesses = [
+        schedule.assignments[0].witness for schedule in production.schedules
+    ]
+    assert witnesses == [2, 3]
+    assert count_event_assignments(task) == 2
+
+
+def test_validator_rejects_bad_shape_and_unsupported_dynamics_conservatively():
+    task = make_crossing_obstacle_task()
+    base = make_base(1, dt=1.0)
+    control = np.zeros((1, 2), dtype=np.float64)
+    bad_shape = validate_trajectory(task, np.zeros((1, 4)), control, base)
+    assert not bad_shape.valid
+    assert "discrete dynamics" in bad_shape.reasons
+
+    unsupported = replace(base, A=base.A.at[0, 0, 2].set(0.5))
+    result = validate_trajectory(task, np.zeros((2, 4)), control, unsupported)
+    assert not result.valid
+    assert "unsupported continuous dynamics model" in result.reasons
+    assert np.isnan(result.certified_obstacle_clearance_lower_bound)
+
+
+def test_no_obstacle_producer_does_not_require_predicate_representatives():
+    predicate = LinearPredicate(
+        "halfspace",
+        vectors=((1.0, 0.0, 0.0, 0.0),),
+        lower=(-np.inf,),
+        upper=(1.0,),
+    )
+    task = EventGraphTask(
+        name="no-route-anchor",
+        horizon=2,
+        state_dim=4,
+        control_dim=2,
+        dt=0.2,
+        events=(TemporalEvent("event", (1, 1), 1, (predicate,)),),
+    )
+    production = produce_schedules(
+        task,
+        (RouteSeed("unused"), RouteSeed("also-unused", 1.0)),
+        initial_state=(0.0, 0.0, 0.0, 0.0),
+        terminal_position=(0.0, 0.0),
+    )
+    assert len(production.schedules) == 1
+    assert production.exhaustive
+
+
+def test_route_scoring_accepts_nonplanar_control_dimensions():
+    predicate = box_predicate("target", (0.0, 0.0), (0.1, 0.1), state_dim=5)
+    task = EventGraphTask(
+        name="three-control",
+        horizon=2,
+        state_dim=5,
+        control_dim=3,
+        dt=0.2,
+        position_indices=(0, 1),
+        velocity_indices=(2, 3),
+        events=(TemporalEvent("target", (1, 1), 1, (predicate,)),),
+        control_limit=(1.0, 1.0, 1.0),
+    )
+    production = produce_schedules(
+        task,
+        (RouteSeed("direct"),),
+        initial_state=(0.0, 0.0, 0.0, 0.0, 0.0),
+        terminal_position=(0.0, 0.0),
+    )
+    assert len(production.schedules) == 1
 
 
 def test_invalid_event_graph_is_rejected_before_compilation():
