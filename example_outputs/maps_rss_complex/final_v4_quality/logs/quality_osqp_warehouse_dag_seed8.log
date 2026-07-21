@@ -1,0 +1,7 @@
+backend=gpu devices=[CudaDevice(id=0)]
+scene          seed  method               T   B   event_assignment_space  family_count  median_family_size  logic_compile_ms  model_setup_ms  total_ms  precompiled_pipeline_ms  precompiled_first_valid_ms  cold_start_estimate_ms  observed_pipeline_wall_ms  timing_isolated  validated_count  tracking_objective  objective  relative_pool_incumbent_gap  stl_robustness  certified_clearance_lb
+warehouse_dag  8     osqp-pool-reference  48  64  357504                  64            1                   447.66            706.81          1641.5    2089.1                   2057.3                      2795.9                  2862.5                     True             4                16.522              -273.72    0                            0.002           0.17995
+
+Aggregate across isolated runs
+scene  method  success  median_precompiled_first_valid_ms  p95_precompiled_first_valid_ms  median_pool_gap
+warehouse_dag  osqp-pool-reference  1.000  2057.3  2057.3  0

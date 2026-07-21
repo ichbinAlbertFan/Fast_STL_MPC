@@ -1,0 +1,3 @@
+method=family+polish scene=weaving_patrol seed=8 warmups=1 repeats=5
+median_wall_ms=1660.13 p95_wall_ms=1787.81 success_rate=1.000
+CSV: example_outputs/maps_rss_complex/final_v4_warm/warm/isolated/family_weaving_patrol_seed8.csv

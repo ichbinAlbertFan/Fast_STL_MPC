@@ -85,63 +85,44 @@ The branch now also contains a bounded event-graph STL path:
   primal-infeasible, and unresolved nodes as a pool-quality reference.
 
 Only a candidate explicitly marked `VALIDATED_FEASIBLE` can be reported or
-plotted. It must pass an independent original-unit QP check, the STL evaluator,
-and continuous double-integrator versus moving-AABB validation. A
-`QP_CONVERGED` lane is not a certified trajectory.
+plotted. It must pass the original-unit QP primal-feasibility check, sampled-knot
+STL evaluator, and the continuous double-integrator versus moving-AABB
+validator. This is a numerical feasibility certificate under the stated model,
+not a KKT, global-optimality, or general continuous-time STL certificate.
 
-Run one isolated GPU measurement and generate its trajectory figure:
-
-```bash
-conda run -n bnb python experiments/maps_rss_complex.py \
-  --scene weaving_patrol --seeds 7 --method family+polish \
-  --T 48 --batch-size 64 --max-families 1 \
-  --screen-iterations 64 --top-k 32 --min-valid-polish 16 \
-  --polish-iterations 800 \
-  --output-csv /tmp/family_weaving_seed7.csv \
-  --plot-dir /tmp/maps_rss_complex
-```
-
-For the pool-quality audit, run each `(scene, seed, method)` in a separate
-process. Use `family+polish`, `serial-active-gram`, and
-`osqp-pool-reference`, then analyze the one-row CSV files with:
+Run the complete randomized, process-isolated quality suite:
 
 ```bash
-conda run -n bnb python experiments/analyze_maps_rss_complex.py \
-  example_outputs/maps_rss_complex/v3/isolated \
-  --combined-csv example_outputs/maps_rss_complex/v3/combined.csv \
-  --aggregate-csv example_outputs/maps_rss_complex/v3/aggregate.csv \
-  --plot example_outputs/maps_rss_complex/v3/comparison.png
+conda run -n bnb python experiments/run_maps_rss_suite.py \
+  --output-dir example_outputs/maps_rss_complex/reproduced_quality \
+  --mode quality --T 48 --batch-size 64 \
+  --screen-iterations 16 --top-k 4 --max-families 1 --min-valid 4 \
+  --polish-iterations 800 --seeds 7 8 9 --order-seed 20260721
 ```
 
-Use the dedicated runner for post-warmup, fixed-shape method timing. It performs
-one complete unmeasured warmup, synchronizes the full result pytree, and stores
-every measured repeat. Run each `(scene, seed, method)` as its own process:
+Run the post-warmup timing suite with the same solver configuration:
 
 ```bash
-conda run -n bnb python experiments/run_maps_rss_warm.py \
-  --scene weaving_patrol --seed 7 --method family+polish \
-  --T 48 --batch-size 64 --screen-iterations 64 \
-  --top-k 32 --min-valid 16 --polish-iterations 800 \
-  --warmups 1 --repeats 5 \
-  --output-csv /tmp/family_weaving_seed7_warm.csv
-
-conda run -n bnb python experiments/analyze_maps_rss_warm.py \
-  example_outputs/maps_rss_complex/warm_v1/isolated \
-  --combined-csv example_outputs/maps_rss_complex/warm_v1/combined.csv \
-  --aggregate-csv example_outputs/maps_rss_complex/warm_v1/aggregate.csv \
-  --plot example_outputs/maps_rss_complex/warm_v1/comparison.png
+conda run -n bnb python experiments/run_maps_rss_suite.py \
+  --output-dir example_outputs/maps_rss_complex/reproduced_warm \
+  --mode warm --T 48 --batch-size 64 \
+  --screen-iterations 16 --top-k 4 --max-families 1 --min-valid 4 \
+  --polish-iterations 800 --warmups 1 --repeats 5 \
+  --seeds 7 8 9 --order-seed 20260722
 ```
 
-The current provenance-checked RTX 4060 pilot, exact timing definitions,
-supported fragment, and gate decision are in
+The runner refuses a dirty source tree, writes raw per-process logs/manifests,
+and invokes strict analyzers that require complete method matrices and matching
+pool/configuration provenance. The current RTX 4060 results, timing definitions,
+supported fragment, plots, environment lock, and gate decision are in
 [`new_idea/maps_rss_complex_gpu_report.md`](new_idea/maps_rss_complex_gpu_report.md).
-All recorded methods found certified trajectories, and family+polish stayed
-within `1.18e-5` absolute relative tracking cost of the high-accuracy pool
-reference. Its configured warm workflow finished `1.66x` to `3.58x` faster
-than the serial workflow, but its first certified result was `3.28x` to
-`7.26x` slower. The prototype therefore remains `GATED HOLD`: the current data
-supports warm batch amortization, not a low-latency online-control claim,
-global search completeness, or cold full-planner speedup.
+Family+polish found certified trajectories in all runs; its worst absolute
+relative tracking-cost numerical difference from the same-pool OSQP reference
+was `1.75e-5`. This is a solver-consistency check, not an optimality bound. Its
+configured warm workflow finished `9.97x` to `12.95x` faster than the serial
+workflow, but first certification remained `3.07x` to `3.55x` slower. The
+prototype therefore remains `GATED HOLD` for an online-control claim; the next
+implementation milestone is fixed-page streaming with an equal-stop baseline.
 
 ## Legacy BNB Path
 

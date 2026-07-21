@@ -663,7 +663,10 @@ def plot_comparison(
         ]
     )
     finite_gaps = gaps[np.isfinite(gaps) & (gaps >= 0.0)]
-    extent = max(0.5, float(np.max(finite_gaps)) if finite_gaps.size else 0.5)
+    extent = max(
+        1e-4,
+        float(np.max(finite_gaps)) if finite_gaps.size else 1e-4,
+    )
     gap_axis.set_xlim(0.0, 1.4 * extent)
     gap_axis.axvline(0.0, color="#333333", linewidth=1.0)
     for index, (row, value) in enumerate(zip(ordered, gaps)):
@@ -683,7 +686,7 @@ def plot_comparison(
         gap_axis.text(
             value + 0.04 * extent,
             index,
-            f"{value:.3f}%",
+            f"{value:.4f}%",
             va="center",
             ha="left",
             fontsize=7.5,

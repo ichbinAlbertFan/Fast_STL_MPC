@@ -1,0 +1,3 @@
+method=family+polish scene=moving_until seed=9 warmups=1 repeats=5
+median_wall_ms=1212.98 p95_wall_ms=1231.27 success_rate=1.000
+CSV: example_outputs/maps_rss_complex/final_v4_warm/warm/isolated/family_moving_until_seed9.csv

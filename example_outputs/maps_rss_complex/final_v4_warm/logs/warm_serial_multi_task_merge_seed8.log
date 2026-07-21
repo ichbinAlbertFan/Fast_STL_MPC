@@ -1,0 +1,3 @@
+method=serial-active-gram scene=multi_task_merge seed=8 warmups=1 repeats=5
+median_wall_ms=16677 p95_wall_ms=17206.8 success_rate=1.000
+CSV: example_outputs/maps_rss_complex/final_v4_warm/warm/isolated/serial_multi_task_merge_seed8.csv

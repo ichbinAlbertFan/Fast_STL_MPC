@@ -1,0 +1,7 @@
+backend=gpu devices=[CudaDevice(id=0)]
+scene             seed  method              T   B   event_assignment_space  family_count  median_family_size  logic_compile_ms  model_setup_ms  total_ms  precompiled_pipeline_ms  precompiled_first_valid_ms  cold_start_estimate_ms  observed_pipeline_wall_ms  timing_isolated  validated_count  tracking_objective  objective  relative_pool_incumbent_gap  stl_robustness  certified_clearance_lb
+multi_task_merge  7     serial-active-gram  48  64  503808                  64            1                   475.58            757.87          16871     17347                    871.32                      22774                   24221                      True             33               16.229              -293.35    nan                          0.0020004       0.1395
+
+Aggregate across isolated runs
+scene  method  success  median_precompiled_first_valid_ms  p95_precompiled_first_valid_ms  median_pool_gap
+multi_task_merge  serial-active-gram  1.000  871.32  871.32  nan

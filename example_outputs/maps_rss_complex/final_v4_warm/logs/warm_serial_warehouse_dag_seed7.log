@@ -1,0 +1,3 @@
+method=serial-active-gram scene=warehouse_dag seed=7 warmups=1 repeats=5
+median_wall_ms=17902.2 p95_wall_ms=18197.8 success_rate=1.000
+CSV: example_outputs/maps_rss_complex/final_v4_warm/warm/isolated/serial_warehouse_dag_seed7.csv

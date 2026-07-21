@@ -1,0 +1,8 @@
+GPU: NVIDIA GeForce RTX 4060 Laptop GPU
+GPU memory: 8188 MiB
+NVIDIA driver: 591.44
+CPU: Intel(R) Core(TM) i7-14700HX
+Logical CPUs: 28
+Cores: 14
+Threads per core: 2
+OS: Linux 6.18.33.2-microsoft-standard-WSL2 x86_64 GNU/Linux
