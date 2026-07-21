@@ -162,28 +162,42 @@ space.
 The solver combines exact domain propagation, outward-rounded affine interval
 reachability, symmetry-reduced obstacle cells, categorical branching, GPU MAPS
 probe pages, conservative dual lower bounds, numerically verified
-bounded-domain Farkas cuts, and global no-good learning. A route producer is
-used only to seed a feasible incumbent; it cannot delete a branch or prove
-infeasibility. Pure screening pages return metadata only, while full trajectory
-state is retained for leaf/primal validation and rare certificate replay. The
-current exact-theory API intentionally requires an FP64 `BaseQP`.
+bounded-domain Farkas cuts, and global no-good learning. Verified rays remove
+singleton literals with exactly zero multipliers from learned clauses; fixed-row
+ownership is checked against the compiled QP and any mismatch falls back to the
+original conjunction. Certificate materialization replays also use the replay's
+own status, bound, and certificate metadata. A route producer is used only to
+seed a feasible incumbent; it cannot delete a branch or prove infeasibility.
+Pure screening pages return metadata only, while full trajectory state is
+retained for leaf/primal validation and rare certificate replay. The current
+exact-theory API intentionally requires an FP64 `BaseQP`.
+
+Categorical literal probes also return conservative child bounds. Their minimum
+is a valid bound for the parent disjunction, and the corresponding child bounds
+are reused for branch selection and pruning. This is strong branching inside an
+exact search, not a replacement of the MIP by a relaxation-only controller.
 
 Run a complex scene and write a JSON result plus a labeled trajectory plot:
 
 ```bash
 conda run -n bnb python experiments/exact_stl_theory.py \
-  --scene warehouse_dag --T 20 --page-size 32 --max-nodes 4096
+  --scene warehouse_dag --T 20 --page-size 32 --max-nodes 4096 \
+  --lookahead-groups 3
 ```
 
 The figure includes the path, planning knots, obstacles and safety boundaries,
 selected STL target regions and target points, the agent start/final state, the
-planning goal, cold end-to-end time, objective/lower bound, gap, robustness,
+planning goal, cold solver-call time, objective/lower bound, gap, robustness,
 clearance, node count, and cut statistics. The JSON distinguishes the raw
 trajectory objective from its conservative upper bound and records solver,
 environment, and Git provenance. Configuration-qualified artifacts are written
 under `example_outputs/exact_stl_theory/` and are ignored by Git by default.
-The displayed time is explicitly a cold end-to-end measurement that includes
-first JAX compilation; warm steady-state timing remains a separate experiment.
+`TheorySolverConfig.objective_offset` must contain any omitted additive cost
+constant; stopping tests and `relative_gap` then use the full objective rather
+than the offset-dependent raw QP value. The displayed time is explicitly a cold
+solver-call measurement that includes first JAX compilation but excludes process
+startup, imports, scene construction, and plotting; warm steady-state timing
+remains a separate experiment.
 
 `OPTIMAL_TOLERANCE` is the only normal solved status at present: certificates
 and bounds are conservative FP64 numerical checks, not rational or

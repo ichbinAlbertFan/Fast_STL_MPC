@@ -291,12 +291,12 @@ def plot_theory_result(
     ax.set_title(
         f"Exact STL theory solver | backend={jax.default_backend()} | "
         f"{task.name} | {result.status.name}\n"
-        f"Cold end-to-end: {result.stats.elapsed_ms:,.1f} ms | "
+        f"Cold solver call (incl. JIT): {result.stats.elapsed_ms:,.1f} ms | "
         f"tracking objective: {_finite_text(displayed_raw_objective)} | "
         f"objective UB: {_finite_text(displayed_objective)} | "
         f"tracking lower bound: {_finite_text(displayed_lower_bound)} | "
         f"absolute gap: {_finite_text(absolute_gap)} | "
-        f"solver gap: {_finite_text(100.0 * result.relative_gap, 4)}%\n"
+        f"full-objective gap: {_finite_text(100.0 * result.relative_gap, 4)}%\n"
         f"nodes: {result.stats.nodes_processed:,} | "
         f"certificate cuts: {result.stats.certificate_prunes + result.stats.literal_cuts:,} | "
         f"bound prunes: {result.stats.bound_prunes:,} | "
@@ -373,8 +373,8 @@ def result_summary(
         },
         "git": {"revision": revision, "dirty": dirty},
         "solver_config": asdict(config),
-        "obstacle_validation": "sampled" if sampled_only else "continuous",
-        "timing_scope": "end_to_end_including_first_jax_compilation",
+        "incumbent_obstacle_gate": "sampled" if sampled_only else "continuous",
+        "timing_scope": "cold_solver_call_including_first_jax_compilation",
         "status": result.status.name,
         "objective": result.objective,
         "objective_upper_bound": result.objective,
@@ -402,6 +402,7 @@ def result_summary(
             else np.inf
         ),
         "relative_gap": result.relative_gap,
+        "full_objective_relative_gap": result.relative_gap,
         "assignments": [asdict(item) for item in result.assignments],
         "obstacle_assignments": [
             asdict(item) for item in result.obstacle_assignments
@@ -424,8 +425,13 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--page-size", type=int, default=32)
     parser.add_argument("--max-nodes", type=int, default=4096)
     parser.add_argument("--probe-iterations", type=int, default=120)
+    parser.add_argument("--lookahead-groups", type=int, default=1)
     parser.add_argument("--objective-tolerance", type=float, default=1e-3)
-    parser.add_argument("--sampled-only", action="store_true")
+    parser.add_argument(
+        "--sampled-only",
+        action="store_true",
+        help="validate incumbents with the exact sampled obstacle semantics only",
+    )
     parser.add_argument(
         "--output-dir",
         type=Path,
@@ -442,12 +448,18 @@ def main() -> None:
     args = parse_args()
     if args.T <= 0 or args.page_size <= 0 or args.max_nodes <= 0:
         raise ValueError("T, page-size, and max-nodes must be positive")
+    if args.lookahead_groups < 0:
+        raise ValueError("lookahead-groups must be nonnegative")
     task, initial, goal, _, _ = SCENE_BUILDERS[args.scene](args.T, args.seed)
     base = make_double_integrator_base(
         args.T,
         task.dt,
         initial_state=initial,
         goal_state=goal,
+    )
+    goal_value = np.asarray(goal, dtype=np.float64)
+    objective_offset = 0.5 * float(
+        np.einsum("i,tij,j->", goal_value, np.asarray(base.Q), goal_value)
     )
     config = TheorySolverConfig(
         maps=MapsConfig(
@@ -462,20 +474,18 @@ def main() -> None:
         max_nodes=args.max_nodes,
         probe_iterations=args.probe_iterations,
         objective_tolerance=args.objective_tolerance,
+        objective_offset=objective_offset,
+        literal_events_per_round=args.lookahead_groups,
         leaf_polish_iterations=900,
         require_continuous_obstacle_validation=not args.sampled_only,
     )
     result = solve_event_stl_miqp(base, task, config)
-    goal_value = np.asarray(goal, dtype=np.float64)
-    objective_offset = 0.5 * float(
-        np.einsum("i,tij,j->", goal_value, np.asarray(base.Q), goal_value)
-    )
     args.output_dir.mkdir(parents=True, exist_ok=True)
-    validation_mode = "sampled" if args.sampled_only else "continuous"
+    validation_mode = "sampled_gate" if args.sampled_only else "continuous_gate"
     stem = (
         f"{args.scene}_T{args.T}_seed{args.seed}_{validation_mode}"
         f"_p{args.page_size}_n{args.max_nodes}_i{args.probe_iterations}"
-        f"_tol{_filename_float(args.objective_tolerance)}"
+        f"_sb{args.lookahead_groups}_tol{_filename_float(args.objective_tolerance)}"
     )
     summary_path = args.output_dir / f"{stem}.json"
     plot_path = args.output_dir / f"{stem}.png"

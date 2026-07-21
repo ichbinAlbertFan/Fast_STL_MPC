@@ -31,15 +31,22 @@ the exact fragment.
    pages use a metadata-only JIT result; full trajectories are retained only
    for leaves, bounded primal attempts, or certified-conflict replay.
 5. Use conservative quadratic dual bounds for objective pruning.
-6. Promote infeasibility only after an independent FP64 bounded-domain Farkas
-   verifier accepts the ray.
-7. Turn accepted conflicts into no-good clauses and apply global unit
-   propagation.
-8. Branch categorically on one STL group so its alternatives form a complete
+6. Reuse categorical literal probes as strong-branch lookahead: the minimum
+   valid child bound strengthens the parent union, and child-specific bounds
+   drive branch ordering and pruning without changing exactness.
+7. Promote infeasibility only after an independent FP64 bounded-domain Farkas
+   verifier accepts the ray. A metadata-only detection replay is accepted only
+   with the replay's own status, bound, certificate flag, and ray.
+8. Turn accepted conflicts into no-good clauses and apply global unit
+   propagation. Literals whose fixed-layout rows have exactly zero ray
+   multipliers are removed only after model/basis ordering, unique row
+   ownership, and actual compiled-row equality checks; any mismatch retains the
+   original conjunction.
+9. Branch categorically on one STL group so its alternatives form a complete
    schedule partition and map naturally to a GPU page.
-9. Seed incumbents with preferred event completions and route-guided trajectories;
+10. Seed incumbents with preferred event completions and route-guided trajectories;
    these heuristics never remove values or generate lower bounds.
-10. Exact-Gram polish and original-unit STL/geometry validation gate every
+11. Exact-Gram polish and original-unit STL/geometry validation gate every
     incumbent.
 
 The dynamics remain stage-local: all continuous kernels preserve the
@@ -69,13 +76,22 @@ lower bound. On the current sandbox process JAX cannot initialize CUDA and
 falls back to CPU; a representative run reported:
 
 - status `NODE_LIMIT`;
-- solver-relative gap about `0.586%` in the offset-omitted QP units;
+- tracking-objective upper/lower bounds about `11.2023 / 9.6043`, hence a
+  full-objective relative gap about `14.265%`;
 - 64 processed nodes;
-- 77 certificate/literal cuts and 44 bound prunes;
+- 78 certificate/literal cuts and 117 bound prunes, including 99 child
+  partitions pruned using lookahead bounds;
+- Farkas support cores removed 1,514 irrelevant singleton literals, producing
+  34 global no-good unit cuts and seven no-good conflicts;
 - positive continuous clearance and positive STL robustness.
 
+The previously displayed `0.586%` divided the same absolute gap by the
+offset-omitted raw QP objective. Relative gaps are not invariant to additive
+constants, so that number is retained only as historical debugging context and
+must not be used in comparisons.
+
 The generated JSON and PNG are in `example_outputs/exact_stl_theory/`; filenames
-encode the scene, horizon, seed, obstacle-validation mode, page size, node
+encode the scene, horizon, seed, incumbent obstacle-gate mode, page size, node
 budget, iteration budget, and tolerance. Each JSON also records the full solver
 configuration, software versions, and Git revision/dirty state. GPU timings
 must be rerun in the user's CUDA-visible terminal before they are publication
@@ -93,8 +109,9 @@ a complete paper result. Remaining work is:
    branching, certificates, no-goods, and shared factors.
 3. Demonstrate solved instances with a declared optimality tolerance, not only
    good node-limited incumbents.
-4. Add stronger STL-specific lower-bound relaxations or conflict generalization;
-   current partial disjunctions can still have weak root bounds.
+4. Strengthen the new categorical lookahead and conflict generalization;
+   current partial disjunctions still have weak root bounds and the 64-node
+   complex run remains far from a publishable gap.
 5. Decide whether the paper claims sampled-time exactness only or adds a separate
    exact segment-corridor formulation. Continuous validation alone is a safety
    gate, not completeness for all continuous-time collision-free trajectories.

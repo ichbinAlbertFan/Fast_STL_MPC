@@ -102,6 +102,10 @@ def _plot_result() -> tuple[EventGraphTask, TheorySolveResult]:
         bound_prunes=3,
         literal_probes=16,
         literal_cuts=4,
+        strong_branch_bound_probes=12,
+        strong_branch_groups=3,
+        strong_branch_bound_prunes=2,
+        farkas_core_literals_removed=5,
         learned_nogoods=4,
         nogood_unit_cuts=1,
         nogood_conflicts=0,
@@ -175,10 +179,10 @@ def test_theory_plot_contains_required_geometry_and_metrics(tmp_path: Path, monk
         "Agent final state",
         "Planning goal",
     } <= labels
-    assert "Cold end-to-end: 12.5 ms" in titles
+    assert "Cold solver call (incl. JIT): 12.5 ms" in titles
     assert "objective: 3.25" in titles
     assert "lower bound: 3.24" in titles
-    assert "gap: 0.3%" in titles
+    assert "full-objective gap: 0.3%" in titles
     assert safety_boundary.get_width() == pytest.approx(2.0 * (0.2 + 0.05 + 0.02))
 
 
@@ -196,6 +200,7 @@ def test_summary_records_configuration_and_objective_semantics():
         maps=MapsConfig(rho_ladder=(1.0,)),
         page_size=7,
         max_nodes=23,
+        objective_offset=1.5,
     )
 
     summary = result_summary(
@@ -209,14 +214,14 @@ def test_summary_records_configuration_and_objective_semantics():
     )
 
     assert summary["seed"] == 11
-    assert summary["obstacle_validation"] == "continuous"
+    assert summary["incumbent_obstacle_gate"] == "continuous"
     assert summary["solver_config"]["page_size"] == 7
     assert summary["solver_config"]["max_nodes"] == 23
     assert summary["raw_trajectory_objective"] == pytest.approx(3.25)
     assert summary["objective_upper_bound"] == pytest.approx(3.250001)
     assert summary["tracking_objective"] == pytest.approx(4.75)
     assert summary["tracking_objective_upper_bound"] == pytest.approx(4.750001)
-    assert summary["timing_scope"] == "end_to_end_including_first_jax_compilation"
+    assert summary["timing_scope"] == "cold_solver_call_including_first_jax_compilation"
     assert set(summary["versions"]) == {"python", "jax", "jaxlib", "numpy"}
     assert set(summary["git"]) == {"revision", "dirty"}
 

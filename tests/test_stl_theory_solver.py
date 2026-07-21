@@ -2,6 +2,7 @@ from __future__ import annotations
 
 from dataclasses import replace
 from itertools import product
+from types import SimpleNamespace
 
 import jax
 import jax.numpy as jnp
@@ -28,7 +29,12 @@ from primal_dual_ilqr.stl_event_graph import (
 from primal_dual_ilqr.stl_theory_solver import (
     TheorySolveStatus,
     TheorySolverConfig,
+    _FrontierNode,
+    _ProbeRuntime,
+    _farkas_core_nogood,
+    _gap_closed,
     _propagate_nogoods,
+    _strong_branch_choice,
     solve_event_stl_miqp,
 )
 from primal_dual_ilqr.stl_theory import build_event_domain_model, root_assignment
@@ -92,6 +98,50 @@ def solver_config() -> TheorySolverConfig:
 def test_solver_config_rejects_noninteger_capacity_controls(field):
     with pytest.raises(TypeError, match="must be integers"):
         replace(TheorySolverConfig(), **{field: 1.5})
+
+
+def test_gap_tolerance_uses_full_objective_offset():
+    assert not _gap_closed(-90.0, -91.0, 0.01, 100.0)
+    assert _gap_closed(-90.0, -90.05, 0.01, 100.0)
+
+
+def test_strong_branch_choice_uses_complete_categorical_minimum():
+    alternatives = tuple(
+        box_predicate(f"target-{index}", (float(index), 0.0), (0.1, 0.1))
+        for index in range(3)
+    )
+    task = EventGraphTask(
+        name="strong-branch-choice",
+        horizon=1,
+        state_dim=4,
+        control_dim=2,
+        dt=1.0,
+        events=(
+            TemporalEvent("three-way", (1, 1), 1, alternatives),
+            TemporalEvent("two-way", (1, 1), 1, alternatives[:2]),
+        ),
+    )
+    model = build_event_domain_model(task)
+    node = _FrontierNode(7, 0, root_assignment(model), 1.0)
+    probed_groups = {(7, 0), (7, 1)}
+    option_bounds = {
+        (7, 0, 0): 2.0,
+        (7, 0, 1): 5.0,
+        # Missing option 2 must fall back to the parent bound.
+        (7, 1, 0): 3.0,
+        (7, 1, 1): 4.0,
+    }
+
+    group, parent_bound = _strong_branch_choice(
+        model,
+        node,
+        1.0,
+        probed_groups,
+        option_bounds,
+    )
+
+    assert group == 1
+    assert parent_bound == 3.0
 
 
 def test_root_domain_conflict_is_counted():
@@ -237,6 +287,22 @@ def test_exact_event_solver_matches_exhaustive_qp_reference():
     )
     assert solved.lower_bound <= solved.objective
     assert solved.relative_gap <= solver_config().objective_tolerance
+    assert solved.stats.strong_branch_bound_probes >= 2
+    assert solved.stats.strong_branch_groups >= 1
+
+    without_lookahead = solve_event_stl_miqp(
+        base,
+        task,
+        replace(solver_config(), literal_probe_rounds=0),
+    )
+    np.testing.assert_allclose(
+        without_lookahead.objective,
+        min(reference_objectives),
+        atol=2e-5,
+        rtol=0.0,
+    )
+    assert without_lookahead.lower_bound <= min(reference_objectives) + 2e-5
+    assert without_lookahead.stats.strong_branch_groups == 0
 
 
 def test_multi_event_until_dag_matches_exhaustive_reference():
@@ -404,6 +470,182 @@ def test_learned_single_literal_nogood_propagates_globally():
     assert not propagated.conflict
     assert unit_cuts == 1
     assert propagated.state.allowed_masks == (1 << 1,)
+
+
+def test_farkas_core_omits_singletons_outside_the_ray_support():
+    task = EventGraphTask(
+        name="farkas-core",
+        horizon=1,
+        state_dim=4,
+        control_dim=2,
+        dt=1.0,
+        events=(
+            TemporalEvent(
+                "first",
+                (1, 1),
+                1,
+                (box_predicate("first-target", (0.0, 0.0), (0.1, 0.1)),),
+            ),
+            TemporalEvent(
+                "second",
+                (1, 1),
+                1,
+                (box_predicate("second-target", (1.0, 0.0), (0.1, 0.1)),),
+            ),
+        ),
+    )
+    base = make_base(controllable=True)
+    model = build_event_domain_model(task, base=base)
+    basis = compile_witness_probe_basis(base, task)
+    state = root_assignment(model)
+    active = np.asarray(basis.event_groups[0][0].rows.active, dtype=bool)
+    stage, row = np.argwhere(active)[0]
+    compiled = compile_witness_probe(
+        task,
+        basis,
+        tuple(option[0] for option in model.options),
+        probe_id=0,
+    )
+
+    core = _farkas_core_nogood(
+        model,
+        basis,
+        state,
+        ((int(stage), int(row), 1.0),),
+        compiled.rows,
+    )
+
+    assert core == ((0, 0),)
+
+
+def test_farkas_core_falls_back_when_actual_row_does_not_match_owner():
+    task = EventGraphTask(
+        name="farkas-core-row-mismatch",
+        horizon=1,
+        state_dim=4,
+        control_dim=2,
+        dt=1.0,
+        events=(
+            TemporalEvent(
+                "first",
+                (1, 1),
+                1,
+                (box_predicate("first-target", (0.0, 0.0), (0.1, 0.1)),),
+            ),
+            TemporalEvent(
+                "second",
+                (1, 1),
+                1,
+                (box_predicate("second-target", (1.0, 0.0), (0.1, 0.1)),),
+            ),
+        ),
+    )
+    base = make_base(controllable=True)
+    model = build_event_domain_model(task, base=base)
+    basis = compile_witness_probe_basis(base, task)
+    state = root_assignment(model)
+    compiled = compile_witness_probe(
+        task,
+        basis,
+        tuple(option[0] for option in model.options),
+        probe_id=0,
+    )
+    active = np.asarray(basis.event_groups[0][0].rows.active, dtype=bool)
+    stage, row = np.argwhere(active)[0]
+    modified_C = np.asarray(compiled.rows.C).copy()
+    modified_C[stage, row, 0] += 1.0
+    mismatched = replace(compiled.rows, C=jnp.asarray(modified_C))
+
+    core = _farkas_core_nogood(
+        model,
+        basis,
+        state,
+        ((int(stage), int(row), 1.0),),
+        mismatched,
+    )
+
+    assert core == ((0, 0), (1, 0))
+
+
+def test_farkas_core_allows_mandatory_only_empty_clause():
+    task = EventGraphTask(
+        name="farkas-core-mandatory",
+        horizon=1,
+        state_dim=4,
+        control_dim=2,
+        dt=1.0,
+        events=(),
+        always=(box_predicate("workspace", (0.0, 0.0), (1.0, 1.0)),),
+    )
+    base = make_base(controllable=True)
+    model = build_event_domain_model(task, base=base)
+    basis = compile_witness_probe_basis(base, task)
+    state = root_assignment(model)
+    active = np.asarray(basis.mandatory_rows.active, dtype=bool)
+    stage, row = np.argwhere(active)[0]
+
+    core = _farkas_core_nogood(
+        model,
+        basis,
+        state,
+        ((int(stage), int(row), 1.0),),
+        basis.mandatory_rows,
+    )
+
+    assert core == ()
+
+
+def test_materialization_replay_uses_replay_certificate_metadata():
+    base = make_base(controllable=True)
+    task = EventGraphTask(
+        name="replay-metadata",
+        horizon=1,
+        state_dim=4,
+        control_dim=2,
+        dt=1.0,
+        events=(),
+    )
+    rows = compile_witness_probe_basis(base, task).mandatory_rows
+    runtime = object.__new__(_ProbeRuntime)
+    runtime.base = base
+    runtime.config = SimpleNamespace(page_size=1)
+    runtime.metric = None
+    runtime.factor = SimpleNamespace(rho=1.0)
+    runtime.dual_factor = None
+    runtime.strong_convexity = None
+    runtime.counters = {
+        "probe_batches": 0,
+        "probe_lanes": 0,
+        "padded_lanes": 0,
+        "materialization_replays": 0,
+    }
+    runtime.metadata_kernel = lambda *args: (
+        jnp.asarray([MapsStatus.QP_INFEASIBLE], dtype=jnp.int32),
+        jnp.asarray([True]),
+        jnp.asarray([False]),
+        jnp.asarray([True]),
+        jnp.asarray([-1.0]),
+    )
+    runtime.probe_kernel = lambda *args: SimpleNamespace(
+        result=SimpleNamespace(
+            status=jnp.asarray([MapsStatus.QP_CONVERGED], dtype=jnp.int32),
+            y=jnp.zeros((1,) + rows.lb.shape, dtype=jnp.float64),
+        ),
+        certificate=SimpleNamespace(certified=jnp.asarray([False])),
+        numerical_conflict=jnp.asarray([False]),
+    )
+    runtime.bound_kernel = lambda *args: SimpleNamespace(
+        valid=jnp.asarray([True]),
+        value=jnp.asarray([-0.5]),
+    )
+
+    evaluation = runtime.solve((rows,), need_full=(False,))[0]
+
+    assert evaluation.status == MapsStatus.QP_CONVERGED
+    assert not evaluation.certified
+    assert evaluation.probe is None
+    assert evaluation.lower_bound == pytest.approx(-0.5)
+    assert runtime.counters["materialization_replays"] == 1
 
 
 def test_nonfinite_objective_upper_bound_cannot_close_a_feasible_leaf(monkeypatch):
