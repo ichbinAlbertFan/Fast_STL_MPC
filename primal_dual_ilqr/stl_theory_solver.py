@@ -1,8 +1,9 @@
 from __future__ import annotations
 
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from enum import IntEnum
 from heapq import heappop, heappush
+import hashlib
 import time
 
 import jax
@@ -12,7 +13,6 @@ import numpy as np
 from .admm_tvlqr import verify_box_farkas_ray
 from .maps_rss import (
     BaseQP,
-    DualLowerBound,
     MapsConfig,
     MapsProbeResult,
     MapsResult,
@@ -25,6 +25,7 @@ from .maps_rss import (
     conservative_stage_strong_convexity,
     evaluate_dual_lower_bound,
     exact_polish,
+    initialize_maps_state,
     quadratic_objective_roundoff_bound,
     stack_nodes,
     validate_base_qp,
@@ -35,21 +36,33 @@ from .stl_event_graph import (
     CompiledWitnessProbe,
     EventAssignment,
     EventGraphTask,
+    ObstacleFaceAssignment,
+    ObstacleFace,
+    RouteSeed,
     TrajectoryValidation,
     WitnessProbeBasis,
     compile_witness_probe,
     compile_witness_probe_basis,
+    compile_schedule,
+    produce_schedules,
     validate_trajectory,
 )
 from .stl_theory import (
     DomainProbe,
+    DomainPropagation,
     EventDomainModel,
     PartialAssignment,
+    TheoryLiteral,
     build_event_domain_model,
-    partition_domain,
+    branch_domain,
+    preferred_event_completion,
     propagate_domains,
     root_assignment,
+    restrict_initial_obstacle_domains,
+    restrict_reachable_domains,
     singleton_assignments,
+    singleton_literals,
+    singleton_obstacle_assignments,
 )
 
 
@@ -75,8 +88,29 @@ class TheorySolverConfig:
     literal_events_per_round: int = 1
     objective_tolerance: float = 1e-5
     use_exact_leaf_polish: bool = True
+    require_continuous_obstacle_validation: bool = True
+    primal_heuristic_attempts: int = 3
+    leaf_solver_tolerance: float = 1e-7
+    leaf_polish_iterations: int = 800
 
     def __post_init__(self) -> None:
+        integer_controls = (
+            self.page_size,
+            self.max_nodes,
+            self.probe_iterations,
+            self.certificate_warmup,
+            self.certificate_frequency,
+            self.literal_probe_rounds,
+            self.literal_events_per_round,
+            self.primal_heuristic_attempts,
+            self.leaf_polish_iterations,
+        )
+        if any(
+            isinstance(value, (bool, np.bool_))
+            or not isinstance(value, (int, np.integer))
+            for value in integer_controls
+        ):
+            raise TypeError("solver iteration and capacity controls must be integers")
         if self.page_size <= 0 or self.max_nodes <= 0 or self.probe_iterations <= 0:
             raise ValueError("page, node, and iteration limits must be positive")
         if self.certificate_warmup <= 0 or self.certificate_frequency <= 0:
@@ -90,6 +124,13 @@ class TheorySolverConfig:
             raise ValueError("certificate tolerance and rho must be positive")
         if self.literal_probe_rounds < 0 or self.literal_events_per_round < 0:
             raise ValueError("literal probe limits must be nonnegative")
+        if self.primal_heuristic_attempts < 0 or self.leaf_polish_iterations <= 0:
+            raise ValueError("primal heuristic and leaf polish limits are invalid")
+        if (
+            not np.isfinite(self.leaf_solver_tolerance)
+            or self.leaf_solver_tolerance <= 0.0
+        ):
+            raise ValueError("leaf_solver_tolerance must be finite and positive")
         if not np.isfinite(self.objective_tolerance) or self.objective_tolerance <= 0.0:
             raise ValueError("objective_tolerance must be finite and positive")
 
@@ -98,8 +139,13 @@ class TheorySolverConfig:
 class TheoryConflict:
     source: str
     context_masks: tuple[int, ...]
-    assumptions: tuple[EventAssignment, ...]
-    rejected: EventAssignment | None
+    assumptions: tuple[TheoryLiteral, ...]
+    rejected: TheoryLiteral | None
+    nogood: tuple[tuple[int, int], ...]
+    verifier_version: str
+    problem_fingerprint: str
+    eps_infeas: float
+    dtype: str
     shifted_support: float
     corrected_support: float
     control_minimum: float
@@ -120,13 +166,20 @@ class TheorySolveStats:
     bound_prunes: int
     literal_probes: int
     literal_cuts: int
+    learned_nogoods: int
+    nogood_unit_cuts: int
+    nogood_conflicts: int
+    primal_heuristic_attempts: int
+    primal_heuristic_successes: int
+    primal_guide_polishes: int
     leaf_attempts: int
     validated_leaves: int
     unresolved_leaves: int
     numerical_conflicts: int
-    gpu_batches: int
-    gpu_lanes: int
+    probe_batches: int
+    probe_lanes: int
     padded_lanes: int
+    materialization_replays: int
     elapsed_ms: float
 
 
@@ -137,6 +190,7 @@ class TheorySolveResult:
     lower_bound: float
     relative_gap: float
     assignments: tuple[EventAssignment, ...]
+    obstacle_assignments: tuple[ObstacleFaceAssignment, ...]
     trajectory: MapsResult | None
     validation: TrajectoryValidation | None
     conflicts: tuple[TheoryConflict, ...]
@@ -153,8 +207,11 @@ class _FrontierNode:
 
 @dataclass(frozen=True)
 class _ProbeEvaluation:
-    probe: MapsProbeResult
-    bound: DualLowerBound
+    probe: MapsProbeResult | None
+    status: MapsStatus
+    certified: bool
+    numerical_conflict: bool
+    lower_bound: float | None
 
 
 @dataclass(frozen=True)
@@ -216,7 +273,7 @@ class _ProbeRuntime:
         self.counters = counters
         groups = tuple(
             tuple(choice.rows for choice in group)
-            for group in basis.event_groups
+            for group in basis.event_groups + basis.obstacle_groups
         )
         self.metric = build_group_gershgorin_envelope(
             basis.mandatory_rows,
@@ -226,6 +283,21 @@ class _ProbeRuntime:
         self.factor = build_metric_factor(base, self.metric, rho=config.rho)
         self.dual_factor = build_metric_factor(base, zero_metric(base), rho=1.0)
         self.strong_convexity = conservative_stage_strong_convexity(base)
+        strict_tolerance = min(
+            config.leaf_solver_tolerance,
+            0.1 * config.maps.original_tolerance,
+            config.maps.eps_abs,
+            config.maps.eps_rel,
+        )
+        self.polish_config = replace(
+            config.maps,
+            eps_abs=strict_tolerance,
+            eps_rel=strict_tolerance,
+            polish_iterations=max(
+                config.maps.polish_iterations,
+                config.leaf_polish_iterations,
+            ),
+        )
         if task.control_limit:
             limit = jnp.asarray(task.control_limit, dtype=base.Q.dtype)
             control_lower = -jnp.tile(limit[None], (task.horizon, 1))
@@ -244,9 +316,36 @@ class _ProbeRuntime:
         )
         self.bound_kernel = build_dual_bound_batch_kernel()
 
-    def solve(self, rows: tuple[NodeRows, ...]) -> tuple[_ProbeEvaluation, ...]:
+        def metadata_kernel(base, rows, metric, factor, dual_factor, strong_convexity):
+            solved = self.probe_kernel(base, rows, metric, factor)
+            bounds = self.bound_kernel(
+                base,
+                rows,
+                factor.rho * solved.result.y,
+                dual_factor,
+                strong_convexity,
+            )
+            return (
+                solved.result.status,
+                solved.certificate.certified,
+                solved.numerical_conflict,
+                bounds.valid,
+                bounds.value,
+            )
+
+        self.metadata_kernel = jax.jit(metadata_kernel)
+
+    def solve(
+        self,
+        rows: tuple[NodeRows, ...],
+        need_full: tuple[bool, ...] | None = None,
+    ) -> tuple[_ProbeEvaluation, ...]:
         if not rows:
             return ()
+        if need_full is None:
+            need_full = (True,) * len(rows)
+        if len(need_full) != len(rows):
+            raise ValueError("need_full must match the probe row count")
         output: list[_ProbeEvaluation] = []
         page_size = self.config.page_size
         for start in range(0, len(rows), page_size):
@@ -254,27 +353,79 @@ class _ProbeRuntime:
             actual = len(page)
             page.extend([page[-1]] * (page_size - actual))
             batched_rows = stack_nodes(page)
-            solved = self.probe_kernel(
-                self.base,
-                batched_rows,
-                self.metric,
-                self.factor,
+            page_need_full = need_full[start:start + actual]
+            solved = None
+            if any(page_need_full):
+                solved = self.probe_kernel(
+                    self.base,
+                    batched_rows,
+                    self.metric,
+                    self.factor,
+                )
+                bounds = self.bound_kernel(
+                    self.base,
+                    batched_rows,
+                    self.factor.rho * solved.result.y,
+                    self.dual_factor,
+                    self.strong_convexity,
+                )
+                metadata = jax.device_get(
+                    (
+                        solved.result.status,
+                        solved.certificate.certified,
+                        solved.numerical_conflict,
+                        bounds.valid,
+                        bounds.value,
+                    )
+                )
+            else:
+                metadata = jax.device_get(
+                    self.metadata_kernel(
+                        self.base,
+                        batched_rows,
+                        self.metric,
+                        self.factor,
+                        self.dual_factor,
+                        self.strong_convexity,
+                    )
+                )
+            status, certified, numerical_conflict, bound_valid, bound_value = (
+                np.asarray(value) for value in metadata
             )
-            bounds = self.bound_kernel(
-                self.base,
-                batched_rows,
-                self.factor.rho * solved.result.y,
-                self.dual_factor,
-                self.strong_convexity,
-            )
-            jax.block_until_ready(bounds.value)
-            self.counters["gpu_batches"] += 1
-            self.counters["gpu_lanes"] += actual
+            self.counters["probe_batches"] += 1
+            self.counters["probe_lanes"] += actual
             self.counters["padded_lanes"] += page_size - actual
+            if solved is None and bool(np.any(certified[:actual])):
+                solved = self.probe_kernel(
+                    self.base,
+                    batched_rows,
+                    self.metric,
+                    self.factor,
+                )
+                self.counters["probe_batches"] += 1
+                self.counters["probe_lanes"] += actual
+                self.counters["padded_lanes"] += page_size - actual
+                self.counters["materialization_replays"] += 1
             for index in range(actual):
-                probe = jax.tree.map(lambda value: value[index], solved)
-                bound = jax.tree.map(lambda value: value[index], bounds)
-                output.append(_ProbeEvaluation(probe, bound))
+                global_index = start + index
+                materialize = bool(certified[index]) or need_full[global_index]
+                if materialize and solved is None:
+                    raise RuntimeError("full probe output was not materialized")
+                probe = jax.tree.map(lambda value: value[index], solved) if materialize else None
+                lower_bound = (
+                    float(bound_value[index])
+                    if bool(bound_valid[index]) and np.isfinite(bound_value[index])
+                    else None
+                )
+                output.append(
+                    _ProbeEvaluation(
+                        probe=probe,
+                        status=MapsStatus(int(status[index])),
+                        certified=bool(certified[index]),
+                        numerical_conflict=bool(numerical_conflict[index]),
+                        lower_bound=lower_bound,
+                    )
+                )
         return tuple(output)
 
     def solve_certificates(
@@ -324,8 +475,8 @@ class _ProbeRuntime:
             ) = (
                 np.asarray(value) for value in metadata
             )
-            self.counters["gpu_batches"] += 1
-            self.counters["gpu_lanes"] += actual
+            self.counters["probe_batches"] += 1
+            self.counters["probe_lanes"] += actual
             self.counters["padded_lanes"] += page_size - actual
             output.extend(
                 _CertificateSummary(
@@ -352,12 +503,24 @@ class _ProbeRuntime:
         self,
         rows: NodeRows,
         warm_start: MapsResult,
+        *,
+        primal_only: bool = False,
     ) -> _ProbeEvaluation:
+        transported = (
+            initialize_maps_state(
+                self.base,
+                rows,
+                x=warm_start.x,
+                u=warm_start.u,
+            )
+            if primal_only
+            else warm_start
+        )
         polished = exact_polish(
-            self.config.maps,
+            self.polish_config,
             self.base,
             rows,
-            warm_start,
+            transported,
             rho=self.config.rho,
         )
         bound = evaluate_dual_lower_bound(
@@ -381,20 +544,28 @@ class _ProbeRuntime:
             rtol=self.config.eps_infeas,
         )
         return _ProbeEvaluation(
-            MapsProbeResult(
+            probe=MapsProbeResult(
                 polished,
                 certificate,
                 jnp.asarray(False),
             ),
-            bound,
+            status=_maps_status(polished),
+            certified=False,
+            numerical_conflict=False,
+            lower_bound=(
+                _host_float(bound.value)
+                if _host_bool(bound.valid)
+                and np.isfinite(_host_float(bound.value))
+                else None
+            ),
         )
 
 
 def _is_certified_infeasible(evaluation: _ProbeEvaluation) -> bool:
     return (
-        _maps_status(evaluation.probe.result) == MapsStatus.QP_INFEASIBLE
-        and _host_bool(evaluation.probe.certificate.certified)
-        and not _host_bool(evaluation.probe.numerical_conflict)
+        evaluation.status == MapsStatus.QP_INFEASIBLE
+        and evaluation.certified
+        and not evaluation.numerical_conflict
     )
 
 
@@ -407,10 +578,7 @@ def _summary_is_certified_infeasible(summary: _CertificateSummary) -> bool:
 
 
 def _valid_lower_bound(evaluation: _ProbeEvaluation) -> float | None:
-    if not _host_bool(evaluation.bound.valid):
-        return None
-    value = _host_float(evaluation.bound.value)
-    return value if np.isfinite(value) else None
+    return evaluation.lower_bound
 
 
 def _gap_closed(objective: float, lower_bound: float, tolerance: float) -> bool:
@@ -419,19 +587,156 @@ def _gap_closed(objective: float, lower_bound: float, tolerance: float) -> bool:
     return -allowance <= gap <= allowance
 
 
+_FARKAS_VERIFIER_VERSION = "bounded-box-farkas-fp64-v2"
+
+
+def _certificate_problem_fingerprint(
+    base: BaseQP,
+    rows: NodeRows,
+    task: EventGraphTask,
+    eps_infeas: float,
+) -> str:
+    digest = hashlib.sha256()
+    digest.update(_FARKAS_VERIFIER_VERSION.encode("ascii"))
+    digest.update(np.asarray(eps_infeas, dtype="<f8").tobytes())
+    for name, value, dtype in (
+        ("A", base.A, "<f8"),
+        ("B", base.B, "<f8"),
+        ("c", base.c, "<f8"),
+        ("C", rows.C, "<f8"),
+        ("D", rows.D, "<f8"),
+        ("lb", rows.lb, "<f8"),
+        ("ub", rows.ub, "<f8"),
+        ("active", rows.active, np.uint8),
+    ):
+        array = np.ascontiguousarray(
+            np.asarray(jax.device_get(value), dtype=dtype)
+        )
+        digest.update(name.encode("ascii"))
+        digest.update(np.asarray(array.shape, dtype="<i8").tobytes())
+        digest.update(array.tobytes())
+    if task.control_limit:
+        limits = np.asarray(task.control_limit, dtype="<f8")
+        control_lower = np.tile(-limits[None], (task.horizon, 1))
+        control_upper = np.tile(limits[None], (task.horizon, 1))
+        digest.update(control_lower.tobytes())
+        digest.update(control_upper.tobytes())
+    else:
+        digest.update(b"unbounded-control")
+    return digest.hexdigest()
+
+
+def _nogood_from_state(state: PartialAssignment) -> tuple[tuple[int, int], ...]:
+    return tuple(
+        (group_index, mask.bit_length() - 1)
+        for group_index, mask in enumerate(state.allowed_masks)
+        if mask and mask & (mask - 1) == 0
+    )
+
+
+def _learn_nogood(
+    nogoods: list[tuple[tuple[int, int], ...]],
+    candidate: tuple[tuple[int, int], ...],
+) -> bool:
+    candidate_set = frozenset(candidate)
+    if any(frozenset(existing) <= candidate_set for existing in nogoods):
+        return False
+    nogoods[:] = [
+        existing
+        for existing in nogoods
+        if not candidate_set < frozenset(existing)
+    ]
+    nogoods.append(candidate)
+    return True
+
+
+def _propagate_nogoods(
+    model: EventDomainModel,
+    state: PartialAssignment,
+    nogoods: tuple[tuple[tuple[int, int], ...], ...]
+    | list[tuple[tuple[int, int], ...]],
+    probe: DomainProbe | None = None,
+) -> tuple[DomainPropagation, int, bool]:
+    propagation = propagate_domains(model, state, probe)
+    removed = list(propagation.removed)
+    unit_cuts = 0
+    clause_conflict = False
+    while not propagation.conflict:
+        masks = list(propagation.state.allowed_masks)
+        changed = False
+        for nogood in nogoods:
+            if any(not masks[group] & (1 << option) for group, option in nogood):
+                continue
+            unresolved = tuple(
+                (group, option)
+                for group, option in nogood
+                if masks[group] != 1 << option
+            )
+            if not unresolved:
+                clause_conflict = True
+                conflict_masks = list(masks)
+                if conflict_masks:
+                    conflict_masks[nogood[0][0] if nogood else 0] = 0
+                propagation = DomainPropagation(
+                    PartialAssignment(tuple(conflict_masks)),
+                    True,
+                    tuple(removed),
+                )
+                break
+            if len(unresolved) == 1:
+                group, option = unresolved[0]
+                masks[group] &= ~(1 << option)
+                removed.append((group, option))
+                unit_cuts += 1
+                propagation = propagate_domains(
+                    model,
+                    PartialAssignment(tuple(masks)),
+                )
+                removed.extend(propagation.removed)
+                changed = True
+                break
+        if propagation.conflict or not changed:
+            break
+    return (
+        DomainPropagation(
+            propagation.state,
+            propagation.conflict,
+            tuple(dict.fromkeys(removed)),
+        ),
+        unit_cuts,
+        clause_conflict,
+    )
+
+
 def _conflict_from_evaluation(
     source: str,
     context: PartialAssignment,
-    assumptions: tuple[EventAssignment, ...],
-    rejected: EventAssignment | None,
+    assumptions: tuple[TheoryLiteral, ...],
+    rejected: TheoryLiteral | None,
     evaluation: _ProbeEvaluation,
+    base: BaseQP,
+    rows: NodeRows,
+    task: EventGraphTask,
+    eps_infeas: float,
 ) -> TheoryConflict:
+    if evaluation.probe is None:
+        raise ValueError("certified conflict must retain its full probe result")
     certificate = evaluation.probe.certificate
     return TheoryConflict(
         source=source,
         context_masks=context.allowed_masks,
         assumptions=assumptions,
         rejected=rejected,
+        nogood=_nogood_from_state(context),
+        verifier_version=_FARKAS_VERIFIER_VERSION,
+        problem_fingerprint=_certificate_problem_fingerprint(
+            base,
+            rows,
+            task,
+            eps_infeas,
+        ),
+        eps_infeas=eps_infeas,
+        dtype=str(np.dtype(base.Q.dtype)),
         shifted_support=_host_float(certificate.shifted_support),
         corrected_support=_host_float(certificate.corrected_support),
         control_minimum=_host_float(certificate.control_minimum),
@@ -446,15 +751,30 @@ def _conflict_from_evaluation(
 
 def _conflict_from_summary(
     context: PartialAssignment,
-    assumptions: tuple[EventAssignment, ...],
-    rejected: EventAssignment,
+    certificate_state: PartialAssignment,
+    assumptions: tuple[TheoryLiteral, ...],
+    rejected: TheoryLiteral,
     summary: _CertificateSummary,
+    base: BaseQP,
+    rows: NodeRows,
+    task: EventGraphTask,
+    eps_infeas: float,
 ) -> TheoryConflict:
     return TheoryConflict(
         source="literal-farkas",
         context_masks=context.allowed_masks,
         assumptions=assumptions,
         rejected=rejected,
+        nogood=_nogood_from_state(certificate_state),
+        verifier_version=_FARKAS_VERIFIER_VERSION,
+        problem_fingerprint=_certificate_problem_fingerprint(
+            base,
+            rows,
+            task,
+            eps_infeas,
+        ),
+        eps_infeas=eps_infeas,
+        dtype=str(np.dtype(base.Q.dtype)),
         shifted_support=summary.shifted_support,
         corrected_support=summary.corrected_support,
         control_minimum=summary.control_minimum,
@@ -468,17 +788,22 @@ def _conflict_from_summary(
 
 
 def _literal_event_indices(
+    model: EventDomainModel,
     state: PartialAssignment,
     limit: int,
 ) -> tuple[int, ...]:
     candidates = sorted(
         (
-            (mask.bit_count(), event_index)
+            (
+                0 if event_index < model.event_group_count else 1,
+                mask.bit_count(),
+                event_index,
+            )
             for event_index, mask in enumerate(state.allowed_masks)
             if mask.bit_count() > 1
         )
     )
-    return tuple(event_index for _, event_index in candidates[:limit])
+    return tuple(event_index for _, _, event_index in candidates[:limit])
 
 
 def _filter_literal_domains(
@@ -490,6 +815,7 @@ def _filter_literal_domains(
     config: TheorySolverConfig,
     counters: dict[str, int],
     conflicts: list[TheoryConflict],
+    nogoods: list[tuple[tuple[int, int], ...]],
 ) -> None:
     for _ in range(config.literal_probe_rounds):
         removed_any = False
@@ -519,15 +845,22 @@ def _filter_literal_domains(
                     continue
                 masks[record.event_index] &= ~bit
                 rejected = model.options[record.event_index][record.option_index]
-                assumptions = singleton_assignments(model, record.state)
+                assumptions = singleton_literals(model, record.state)
+                if _learn_nogood(nogoods, _nogood_from_state(record.state)):
+                    counters["learned_nogoods"] += 1
                 parent = nodes[record.parent_index]
                 assert parent is not None
                 conflicts.append(
                     _conflict_from_summary(
                         parent.state,
+                        record.state,
                         assumptions,
                         rejected,
                         summary,
+                        runtime.base,
+                        record.compiled.rows,
+                        task,
+                        config.eps_infeas,
                     )
                 )
                 counters["literal_cuts"] += 1
@@ -538,17 +871,21 @@ def _filter_literal_domains(
             if node is None:
                 continue
             for event_index in _literal_event_indices(
+                model,
                 node.state,
                 config.literal_events_per_round,
             ):
                 for option_index in range(len(model.options[event_index])):
                     if not node.state.allowed_masks[event_index] & (1 << option_index):
                         continue
-                    propagation = propagate_domains(
+                    propagation, unit_cuts, clause_conflict = _propagate_nogoods(
                         model,
                         node.state,
+                        nogoods,
                         DomainProbe(event_index, 1 << option_index),
                     )
+                    counters["nogood_unit_cuts"] += unit_cuts
+                    counters["nogood_conflicts"] += int(clause_conflict)
                     if propagation.conflict:
                         assert pending_masks[parent_index] is not None
                         pending_masks[parent_index][event_index] &= ~(1 << option_index)
@@ -556,10 +893,15 @@ def _filter_literal_domains(
                         removed_any = True
                         continue
                     assignments = singleton_assignments(model, propagation.state)
+                    obstacle_assignments = singleton_obstacle_assignments(
+                        model,
+                        propagation.state,
+                    )
                     compiled = compile_witness_probe(
                         task,
                         basis,
                         assignments,
+                        obstacle_assignments,
                         probe_id=probe_serial,
                     )
                     probe_serial += 1
@@ -581,10 +923,13 @@ def _filter_literal_domains(
                 continue
             masks = pending_masks[parent_index]
             assert masks is not None
-            propagation = propagate_domains(
+            propagation, unit_cuts, clause_conflict = _propagate_nogoods(
                 model,
                 PartialAssignment(tuple(masks)),
+                nogoods,
             )
+            counters["nogood_unit_cuts"] += unit_cuts
+            counters["nogood_conflicts"] += int(clause_conflict)
             if propagation.conflict:
                 counters["logical_conflicts"] += 1
                 nodes[parent_index] = None
@@ -605,6 +950,7 @@ def _validate_leaf_candidate(
     rows: NodeRows,
     result: MapsResult,
     tolerance: float,
+    require_continuous_obstacles: bool,
 ) -> TrajectoryValidation | None:
     if _maps_status(result) != MapsStatus.QP_CONVERGED:
         return None
@@ -617,8 +963,140 @@ def _validate_leaf_candidate(
         np.asarray(jax.device_get(result.u)),
         base,
         tolerance=tolerance,
+        require_continuous_obstacles=require_continuous_obstacles,
     )
     return validation if validation.valid else None
+
+
+def _rounded_obstacle_completion(
+    task: EventGraphTask,
+    model: EventDomainModel,
+    state: PartialAssignment,
+    trajectory,
+    fallback_face: ObstacleFace | None,
+) -> tuple[ObstacleFaceAssignment, ...]:
+    position = np.asarray(jax.device_get(trajectory), dtype=np.float64)[
+        :, list(task.position_indices)
+    ]
+    obstacle_by_name = {obstacle.name: obstacle for obstacle in task.obstacles}
+    result: list[ObstacleFaceAssignment] = []
+    for group_index in range(model.event_group_count, len(model.options)):
+        mask = state.allowed_masks[group_index]
+        options = model.options[group_index]
+        first = options[0]
+        assert isinstance(first, ObstacleFaceAssignment)
+        obstacle = obstacle_by_name[first.obstacle_name]
+        center = np.asarray(obstacle.centers[first.knot], dtype=np.float64)
+        half = (
+            np.asarray(obstacle.half_extent, dtype=np.float64)
+            + obstacle.margin
+            + task.certification_margin
+        )
+        point = position[first.knot]
+        margins = {
+            ObstacleFace.LEFT: center[0] - half[0] - point[0],
+            ObstacleFace.RIGHT: point[0] - center[0] - half[0],
+            ObstacleFace.BELOW: min(
+                center[1] - half[1] - point[1],
+                point[0] - center[0] + half[0],
+                center[0] + half[0] - point[0],
+            ),
+            ObstacleFace.ABOVE: min(
+                point[1] - center[1] - half[1],
+                point[0] - center[0] + half[0],
+                center[0] + half[0] - point[0],
+            ),
+        }
+        candidates = tuple(
+            option
+            for option_index, option in enumerate(options)
+            if mask & (1 << option_index)
+        )
+        if not candidates:
+            raise ValueError("cannot round an empty obstacle domain")
+        preferred = next(
+            (
+                option
+                for option in candidates
+                if fallback_face is not None
+                and option.face == int(fallback_face)
+            ),
+            None,
+        )
+        best_margin = max(margins[ObstacleFace(option.face)] for option in candidates)
+        if preferred is not None and best_margin < 0.0:
+            chosen = preferred
+        else:
+            chosen = max(
+                candidates,
+                key=lambda option: (
+                    margins[ObstacleFace(option.face)],
+                    -option.face,
+                ),
+            )
+        result.append(chosen)
+    return tuple(result)
+
+
+def _literal_allowed(
+    model: EventDomainModel,
+    state: PartialAssignment,
+    literal: TheoryLiteral,
+) -> bool:
+    for group_index, options in enumerate(model.options):
+        for option_index, option in enumerate(options):
+            if option == literal:
+                return bool(state.allowed_masks[group_index] & (1 << option_index))
+    return False
+
+
+def _route_primal_seeds(
+    base: BaseQP,
+    task: EventGraphTask,
+    limit: int,
+) -> tuple[tuple[tuple[EventAssignment, ...], NodeRows], ...]:
+    """Build heuristic complete leaves; these seeds never remove a domain value."""
+    if not task.obstacles or limit <= 0:
+        return ()
+    maximum_half_height = max(
+        obstacle.half_extent[1] + obstacle.margin
+        for obstacle in task.obstacles
+    )
+    routes = (
+        RouteSeed("theory-direct", 0.0),
+        RouteSeed("theory-upper", maximum_half_height + 0.25),
+        RouteSeed("theory-lower", -(maximum_half_height + 0.25)),
+    )
+    Q_terminal = np.asarray(jax.device_get(base.Q[-1]), dtype=np.float64)
+    q_terminal = np.asarray(jax.device_get(base.q[-1]), dtype=np.float64)
+    try:
+        terminal_reference = np.linalg.lstsq(
+            0.5 * (Q_terminal + Q_terminal.T),
+            -q_terminal,
+            rcond=None,
+        )[0]
+    except np.linalg.LinAlgError:
+        terminal_reference = np.asarray(jax.device_get(base.c[0]), dtype=np.float64)
+    if not np.all(np.isfinite(terminal_reference)):
+        terminal_reference = np.asarray(jax.device_get(base.c[0]), dtype=np.float64)
+    try:
+        schedules = produce_schedules(
+            task,
+            routes,
+            initial_state=np.asarray(jax.device_get(base.c[0]), dtype=np.float64),
+            terminal_position=terminal_reference[list(task.position_indices)],
+            limit=limit,
+        ).schedules
+    except ValueError:
+        return ()
+    seeds: list[tuple[tuple[EventAssignment, ...], NodeRows]] = []
+    for schedule in schedules:
+        try:
+            guide_rows = compile_schedule(base, task, schedule).rows
+        except ValueError:
+            continue
+        seeds.append((schedule.assignments, guide_rows))
+    return tuple(seeds)
 
 
 def solve_event_stl_miqp(
@@ -628,17 +1106,16 @@ def solve_event_stl_miqp(
 ) -> TheorySolveResult:
     """Solve the event-graph STL MIQP with exact logic branching and GPU probes.
 
-    This first exact fragment covers temporal witnesses, target alternatives,
-    precedence, dwell, always, and the restricted strong-until operator.  The
-    current obstacle-route generator is heuristic, so obstacle disjunctions are
-    deliberately rejected instead of being included in an exactness claim.
+    The exact sampled-time fragment covers temporal witnesses, target
+    alternatives, precedence, dwell, always, restricted strong-until, and
+    moving AABB outside-set face disjunctions. Continuous obstacle clearance is
+    checked separately before a trajectory is accepted as an incumbent.
     """
     config = TheorySolverConfig() if config is None else config
-    if task.obstacles:
-        raise ValueError(
-            "exact event-STL solver does not yet cover obstacle-face disjunctions"
-        )
     validate_base_qp(base)
+    base_arrays = (base.Q, base.q, base.R, base.r, base.M, base.A, base.B, base.c)
+    if any(np.dtype(array.dtype) != np.dtype(np.float64) for array in base_arrays):
+        raise TypeError("exact STL theory solving requires a fully float64 BaseQP")
     started = time.perf_counter()
     counters = {
         "nodes_created": 1,
@@ -648,17 +1125,38 @@ def solve_event_stl_miqp(
         "bound_prunes": 0,
         "literal_probes": 0,
         "literal_cuts": 0,
+        "learned_nogoods": 0,
+        "nogood_unit_cuts": 0,
+        "nogood_conflicts": 0,
+        "primal_heuristic_attempts": 0,
+        "primal_heuristic_successes": 0,
+        "primal_guide_polishes": 0,
         "leaf_attempts": 0,
         "validated_leaves": 0,
         "numerical_conflicts": 0,
-        "gpu_batches": 0,
-        "gpu_lanes": 0,
+        "probe_batches": 0,
+        "probe_lanes": 0,
         "padded_lanes": 0,
+        "materialization_replays": 0,
     }
     conflicts: list[TheoryConflict] = []
-    model = build_event_domain_model(task)
-    root = propagate_domains(model, root_assignment(model))
+    nogoods: list[tuple[tuple[int, int], ...]] = []
+    model = build_event_domain_model(task, base=base)
+    root_state = restrict_initial_obstacle_domains(
+        model,
+        task,
+        root_assignment(model),
+        np.asarray(jax.device_get(base.c[0]), dtype=np.float64),
+    )
+    root_state = restrict_reachable_domains(
+        model,
+        task,
+        root_state,
+        base,
+    )
+    root = propagate_domains(model, root_state)
     if root.conflict:
+        counters["logical_conflicts"] += 1
         elapsed_ms = 1e3 * (time.perf_counter() - started)
         stats = TheorySolveStats(
             **counters,
@@ -670,6 +1168,7 @@ def solve_event_stl_miqp(
             np.inf,
             np.inf,
             0.0,
+            (),
             (),
             None,
             None,
@@ -686,10 +1185,16 @@ def solve_event_stl_miqp(
     next_node_id = 1
     incumbent_objective = np.inf
     incumbent_assignments: tuple[EventAssignment, ...] = ()
+    incumbent_obstacle_assignments: tuple[ObstacleFaceAssignment, ...] = ()
     incumbent_result: MapsResult | None = None
     incumbent_validation: TrajectoryValidation | None = None
     unresolved: list[float] = []
     closed_partition_bounds: list[float] = []
+    route_primal_seeds = _route_primal_seeds(
+        base,
+        task,
+        config.primal_heuristic_attempts,
+    )
 
     while frontier and counters["nodes_processed"] < config.max_nodes:
         page: list[_FrontierNode | None] = []
@@ -697,6 +1202,27 @@ def solve_event_stl_miqp(
         while frontier and len(page) < min(config.page_size, remaining_capacity):
             _, _, node = heappop(frontier)
             page.append(node)
+
+        for page_index, node in enumerate(page):
+            if node is None or not nogoods:
+                continue
+            propagation, unit_cuts, clause_conflict = _propagate_nogoods(
+                model,
+                node.state,
+                nogoods,
+            )
+            counters["nogood_unit_cuts"] += unit_cuts
+            counters["nogood_conflicts"] += int(clause_conflict)
+            if propagation.conflict:
+                counters["logical_conflicts"] += 1
+                page[page_index] = None
+            else:
+                page[page_index] = _FrontierNode(
+                    node.node_id,
+                    node.depth,
+                    propagation.state,
+                    node.inherited_lower_bound,
+                )
 
         _filter_literal_domains(
             task,
@@ -707,6 +1233,7 @@ def solve_event_stl_miqp(
             config,
             counters,
             conflicts,
+            nogoods,
         )
         active_nodes = [node for node in page if node is not None]
         compiled = tuple(
@@ -714,17 +1241,38 @@ def solve_event_stl_miqp(
                 task,
                 basis,
                 singleton_assignments(model, node.state),
+                singleton_obstacle_assignments(model, node.state),
                 probe_id=node.node_id,
             )
             for node in active_nodes
         )
-        evaluations = runtime.solve(tuple(item.rows for item in compiled))
+        remaining_primal_lanes = (
+            config.primal_heuristic_attempts
+            - counters["primal_heuristic_attempts"]
+            if not np.isfinite(incumbent_objective)
+            else 0
+        )
+        need_full_list: list[bool] = []
+        for node in active_nodes:
+            leaf = all(
+                mask.bit_count() == 1 for mask in node.state.allowed_masks
+            )
+            need_primal = not leaf and remaining_primal_lanes > 0
+            need_full_list.append(leaf or need_primal)
+            remaining_primal_lanes -= int(need_primal)
+        need_full = tuple(need_full_list)
+        evaluations = runtime.solve(
+            tuple(item.rows for item in compiled),
+            need_full,
+        )
 
         for node, item, evaluation in zip(active_nodes, compiled, evaluations):
             counters["nodes_processed"] += 1
-            assumptions = singleton_assignments(model, node.state)
+            assumptions = singleton_literals(model, node.state)
             if _is_certified_infeasible(evaluation):
                 counters["certificate_prunes"] += 1
+                if _learn_nogood(nogoods, _nogood_from_state(node.state)):
+                    counters["learned_nogoods"] += 1
                 conflicts.append(
                     _conflict_from_evaluation(
                         "node-farkas",
@@ -732,6 +1280,10 @@ def solve_event_stl_miqp(
                         assumptions,
                         None,
                         evaluation,
+                        base,
+                        item.rows,
+                        task,
+                        config.eps_infeas,
                     )
                 )
                 continue
@@ -751,9 +1303,135 @@ def solve_event_stl_miqp(
                 continue
 
             leaf = all(mask.bit_count() == 1 for mask in node.state.allowed_masks)
+            if (
+                not leaf
+                and not np.isfinite(incumbent_objective)
+                and counters["primal_heuristic_attempts"]
+                < config.primal_heuristic_attempts
+                and evaluation.probe is not None
+            ):
+                event_completion = preferred_event_completion(model, node.state)
+                heuristic_specs: list[
+                    tuple[
+                        tuple[EventAssignment, ...],
+                        tuple[ObstacleFaceAssignment, ...] | None,
+                        NodeRows | None,
+                    ]
+                ] = [
+                    (events, None, guide_rows)
+                    for events, guide_rows in route_primal_seeds
+                    if all(
+                        _literal_allowed(model, node.state, literal)
+                        for literal in events
+                    )
+                ]
+                if event_completion is not None:
+                    modes: tuple[ObstacleFace | None, ...] = (
+                        (None, ObstacleFace.ABOVE, ObstacleFace.BELOW)
+                        if task.obstacles
+                        else (None,)
+                    )
+                    heuristic_specs.extend(
+                        (
+                            event_completion,
+                            _rounded_obstacle_completion(
+                                task,
+                                model,
+                                node.state,
+                                evaluation.probe.result.x,
+                                fallback_face,
+                            ),
+                            None,
+                        )
+                        for fallback_face in modes
+                    )
+                tried_completions: set[
+                    tuple[
+                        tuple[EventAssignment, ...],
+                        tuple[ObstacleFaceAssignment, ...],
+                    ]
+                ] = set()
+                for event_candidate, obstacle_candidate, guide_rows in heuristic_specs:
+                    if (
+                        counters["primal_heuristic_attempts"]
+                        >= config.primal_heuristic_attempts
+                    ):
+                        break
+                    warm_start = evaluation.probe.result
+                    if guide_rows is not None:
+                        counters["primal_guide_polishes"] += 1
+                        guide_evaluation = runtime.polish(
+                            guide_rows,
+                            warm_start,
+                            primal_only=True,
+                        )
+                        warm_start = guide_evaluation.probe.result
+                        obstacle_candidate = _rounded_obstacle_completion(
+                            task,
+                            model,
+                            node.state,
+                            warm_start.x,
+                            None,
+                        )
+                    assert obstacle_candidate is not None
+                    completion_key = (event_candidate, obstacle_candidate)
+                    if completion_key in tried_completions:
+                        continue
+                    tried_completions.add(completion_key)
+                    heuristic_rows = compile_witness_probe(
+                        task,
+                        basis,
+                        event_candidate,
+                        obstacle_candidate,
+                        probe_id=-(counters["primal_heuristic_attempts"] + 1),
+                    ).rows
+                    counters["primal_heuristic_attempts"] += 1
+                    heuristic_evaluation = runtime.polish(
+                        heuristic_rows,
+                        warm_start,
+                        primal_only=True,
+                    )
+                    heuristic_candidate = heuristic_evaluation.probe.result
+                    heuristic_validation = _validate_leaf_candidate(
+                        task,
+                        base,
+                        heuristic_rows,
+                        heuristic_candidate,
+                        config.maps.original_tolerance,
+                        config.require_continuous_obstacle_validation,
+                    )
+                    if heuristic_validation is None:
+                        continue
+                    objective_error = _host_float(
+                        quadratic_objective_roundoff_bound(
+                            base,
+                            heuristic_candidate.x,
+                            heuristic_candidate.u,
+                        )
+                    )
+                    objective_upper = (
+                        _host_float(heuristic_candidate.objective)
+                        + objective_error
+                    )
+                    if not np.isfinite(objective_upper):
+                        continue
+                    counters["primal_heuristic_successes"] += 1
+                    incumbent_objective = objective_upper
+                    incumbent_assignments = event_candidate
+                    incumbent_obstacle_assignments = obstacle_candidate
+                    incumbent_result = heuristic_candidate._replace(
+                        status=jnp.asarray(
+                            MapsStatus.VALIDATED_FEASIBLE,
+                            dtype=jnp.int32,
+                        )
+                    )
+                    incumbent_validation = heuristic_validation
+                    break
             if leaf:
                 counters["leaf_attempts"] += 1
                 candidate_evaluation = evaluation
+                if candidate_evaluation.probe is None:
+                    raise RuntimeError("leaf probe was not materialized")
                 candidate = candidate_evaluation.probe.result
                 validation = _validate_leaf_candidate(
                     task,
@@ -761,6 +1439,7 @@ def solve_event_stl_miqp(
                     item.rows,
                     candidate,
                     config.maps.original_tolerance,
+                    config.require_continuous_obstacle_validation,
                 )
                 candidate_bound = _valid_lower_bound(candidate_evaluation)
                 if validation is None and config.use_exact_leaf_polish:
@@ -772,6 +1451,7 @@ def solve_event_stl_miqp(
                         item.rows,
                         candidate,
                         config.maps.original_tolerance,
+                        config.require_continuous_obstacle_validation,
                     )
                     candidate_bound = _valid_lower_bound(candidate_evaluation)
                 if candidate_bound is not None:
@@ -792,6 +1472,9 @@ def solve_event_stl_miqp(
                         incumbent_assignments = singleton_assignments(
                             model,
                             node.state,
+                        )
+                        incumbent_obstacle_assignments = (
+                            singleton_obstacle_assignments(model, node.state)
                         )
                         incumbent_result = candidate._replace(
                             status=jnp.asarray(
@@ -824,9 +1507,15 @@ def solve_event_stl_miqp(
                         unresolved.append(node_lower_bound)
                 continue
 
-            left_probe, right_probe = partition_domain(model, node.state)
-            for branch_probe in (left_probe, right_probe):
-                propagation = propagate_domains(model, node.state, branch_probe)
+            for branch_probe in branch_domain(model, node.state):
+                propagation, unit_cuts, clause_conflict = _propagate_nogoods(
+                    model,
+                    node.state,
+                    nogoods,
+                    branch_probe,
+                )
+                counters["nogood_unit_cuts"] += unit_cuts
+                counters["nogood_conflicts"] += int(clause_conflict)
                 if propagation.conflict:
                     counters["logical_conflicts"] += 1
                     continue
@@ -913,6 +1602,7 @@ def solve_event_stl_miqp(
         lower_bound=global_lower_bound,
         relative_gap=relative_gap,
         assignments=incumbent_assignments,
+        obstacle_assignments=incumbent_obstacle_assignments,
         trajectory=incumbent_result,
         validation=incumbent_validation,
         conflicts=tuple(conflicts),

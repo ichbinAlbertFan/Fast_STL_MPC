@@ -3,15 +3,83 @@ from __future__ import annotations
 from dataclasses import dataclass
 from typing import Iterable
 
+import numpy as np
+
+from .maps_rss import BaseQP
 from .stl_event_graph import (
     EventAssignment,
     EventGraphTask,
+    LinearPredicate,
+    ObstacleFace,
+    ObstacleFaceAssignment,
     Precedence,
     TemporalEvent,
     _event_map,
     _event_options,
+    _double_integrator_dynamics_supported,
     _topological_event_order,
 )
+
+
+TheoryLiteral = EventAssignment | ObstacleFaceAssignment
+
+
+def _exact_double_integrator_dynamics_supported(
+    task: EventGraphTask,
+    base: BaseQP,
+) -> bool:
+    """Recognize the model exactly before applying domain-deleting shortcuts."""
+    return _double_integrator_dynamics_supported(task, base, tolerance=0.0)
+
+
+def _outward_affine_interval(
+    coefficients: np.ndarray,
+    lower: np.ndarray,
+    upper: np.ndarray,
+    offset: float = 0.0,
+) -> tuple[float, float]:
+    """Enclose an affine form using directed one-ulp rounding per operation."""
+    result_lower = float(offset)
+    result_upper = float(offset)
+    with np.errstate(over="ignore", invalid="ignore"):
+        for coefficient, item_lower, item_upper in zip(
+            np.asarray(coefficients, dtype=np.float64),
+            np.asarray(lower, dtype=np.float64),
+            np.asarray(upper, dtype=np.float64),
+        ):
+            coefficient = float(coefficient)
+            if coefficient == 0.0:
+                continue
+            if coefficient > 0.0:
+                term_lower = coefficient * float(item_lower)
+                term_upper = coefficient * float(item_upper)
+            else:
+                term_lower = coefficient * float(item_upper)
+                term_upper = coefficient * float(item_lower)
+            term_lower = float(np.nextafter(term_lower, -np.inf))
+            term_upper = float(np.nextafter(term_upper, np.inf))
+            result_lower = float(
+                np.nextafter(result_lower + term_lower, -np.inf)
+            )
+            result_upper = float(
+                np.nextafter(result_upper + term_upper, np.inf)
+            )
+    if np.isnan(result_lower) or np.isnan(result_upper):
+        return -np.inf, np.inf
+    return result_lower, result_upper
+
+
+def _outward_nonnegative_dot(
+    coefficients: np.ndarray,
+    magnitudes: np.ndarray,
+) -> float:
+    zeros = np.zeros_like(np.asarray(magnitudes, dtype=np.float64))
+    _, upper = _outward_affine_interval(
+        np.abs(np.asarray(coefficients, dtype=np.float64)),
+        zeros,
+        np.asarray(magnitudes, dtype=np.float64),
+    )
+    return upper
 
 
 @dataclass(frozen=True)
@@ -25,7 +93,9 @@ class EdgeSupport:
 @dataclass(frozen=True)
 class EventDomainModel:
     event_order: tuple[str, ...]
-    options: tuple[tuple[EventAssignment, ...], ...]
+    event_group_count: int
+    group_names: tuple[str, ...]
+    options: tuple[tuple[TheoryLiteral, ...], ...]
     full_masks: tuple[int, ...]
     incoming_edges: tuple[tuple[int, ...], ...]
     edges: tuple[EdgeSupport, ...]
@@ -84,19 +154,136 @@ def _support_for_edge(
     )
 
 
-def build_event_domain_model(task: EventGraphTask) -> EventDomainModel:
-    """Build exact literal catalogs and precedence support tables for a task."""
+def _obstacle_cell_bounds(
+    task: EventGraphTask,
+    assignment: ObstacleFaceAssignment,
+) -> tuple[np.ndarray, np.ndarray]:
+    obstacle = next(
+        item for item in task.obstacles if item.name == assignment.obstacle_name
+    )
+    center = np.asarray(obstacle.centers[assignment.knot], dtype=np.float64)
+    half = (
+        np.asarray(obstacle.half_extent, dtype=np.float64)
+        + obstacle.margin
+        + task.certification_margin
+    )
+    lower = np.full(2, -np.inf, dtype=np.float64)
+    upper = np.full(2, np.inf, dtype=np.float64)
+    face = ObstacleFace(assignment.face)
+    if face == ObstacleFace.LEFT:
+        upper[0] = center[0] - half[0]
+    elif face == ObstacleFace.RIGHT:
+        lower[0] = center[0] + half[0]
+    elif face == ObstacleFace.BELOW:
+        lower[0] = center[0] - half[0]
+        upper[0] = center[0] + half[0]
+        upper[1] = center[1] - half[1]
+    else:
+        lower[0] = center[0] - half[0]
+        upper[0] = center[0] + half[0]
+        lower[1] = center[1] + half[1]
+    return lower, upper
+
+
+def _obstacle_pair_support(
+    task: EventGraphTask,
+    before_index: int,
+    after_index: int,
+    before_options: tuple[TheoryLiteral, ...],
+    after_options: tuple[TheoryLiteral, ...],
+    maximum_displacement: np.ndarray,
+) -> EdgeSupport:
+    forward: list[int] = []
+    for before in before_options:
+        assert isinstance(before, ObstacleFaceAssignment)
+        before_lower, before_upper = _obstacle_cell_bounds(task, before)
+        mask = 0
+        for option_index, after in enumerate(after_options):
+            assert isinstance(after, ObstacleFaceAssignment)
+            after_lower, after_upper = _obstacle_cell_bounds(task, after)
+            with np.errstate(over="ignore", invalid="ignore"):
+                forward_gap = np.nextafter(
+                    after_lower - before_upper,
+                    -np.inf,
+                )
+                reverse_gap = np.nextafter(
+                    before_lower - after_upper,
+                    -np.inf,
+                )
+            gap = np.maximum(
+                np.maximum(
+                    np.nan_to_num(
+                        forward_gap,
+                        nan=-np.inf,
+                        posinf=np.inf,
+                        neginf=-np.inf,
+                    ),
+                    np.nan_to_num(
+                        reverse_gap,
+                        nan=-np.inf,
+                        posinf=np.inf,
+                        neginf=-np.inf,
+                    ),
+                ),
+                0.0,
+            )
+            scale = max(
+                1.0,
+                float(np.max(np.abs(gap))),
+                float(np.max(maximum_displacement)),
+            )
+            margin = 64.0 * np.finfo(np.float64).eps * scale
+            if np.all(gap <= maximum_displacement + margin):
+                mask |= 1 << option_index
+        forward.append(mask)
+    reverse: list[int] = []
+    for after_option_index in range(len(after_options)):
+        mask = 0
+        for before_option_index, support in enumerate(forward):
+            if support & (1 << after_option_index):
+                mask |= 1 << before_option_index
+        reverse.append(mask)
+    return EdgeSupport(
+        before_index=before_index,
+        after_index=after_index,
+        before_to_after=tuple(forward),
+        after_to_before=tuple(reverse),
+    )
+
+
+def build_event_domain_model(
+    task: EventGraphTask,
+    *,
+    base: BaseQP | None = None,
+) -> EventDomainModel:
+    """Build exact event and sampled-obstacle literal domains for a task."""
     event_order = _topological_event_order(task)
     event_by_name = _event_map(task)
-    options = tuple(
+    event_options = tuple(
         _event_options(task, event_by_name[event_name])
         for event_name in event_order
+    )
+    obstacle_group_names = tuple(
+        f"obstacle:{obstacle.name}:{knot}"
+        for obstacle in task.obstacles
+        for knot in range(task.horizon + 1)
+    )
+    obstacle_options = tuple(
+        tuple(
+            ObstacleFaceAssignment(obstacle.name, knot, int(face))
+            for face in ObstacleFace
+        )
+        for obstacle in task.obstacles
+        for knot in range(task.horizon + 1)
+    )
+    options: tuple[tuple[TheoryLiteral, ...], ...] = (
+        tuple(event_options) + tuple(obstacle_options)
     )
     full_masks = tuple((1 << len(items)) - 1 for items in options)
     index_by_name = {name: index for index, name in enumerate(event_order)}
 
     supports: list[EdgeSupport] = []
-    incoming: list[list[int]] = [[] for _ in event_order]
+    incoming: list[list[int]] = [[] for _ in options]
     for edge in task.precedence:
         before_index = index_by_name[edge.before]
         after_index = index_by_name[edge.after]
@@ -110,8 +297,78 @@ def build_event_domain_model(task: EventGraphTask) -> EventDomainModel:
         )
         incoming[after_index].append(len(supports))
         supports.append(support)
+
+    event_group_count = len(event_order)
+    knots = task.horizon + 1
+    zero_displacement = np.zeros(2, dtype=np.float64)
+    for first_obstacle in range(len(task.obstacles)):
+        for second_obstacle in range(first_obstacle + 1, len(task.obstacles)):
+            for knot in range(knots):
+                before_index = event_group_count + first_obstacle * knots + knot
+                after_index = event_group_count + second_obstacle * knots + knot
+                support = _obstacle_pair_support(
+                    task,
+                    before_index,
+                    after_index,
+                    options[before_index],
+                    options[after_index],
+                    zero_displacement,
+                )
+                incoming[after_index].append(len(supports))
+                supports.append(support)
+
+    if (
+        base is not None
+        and task.obstacles
+        and task.control_limit
+        and task.velocity_limit
+        and _exact_double_integrator_dynamics_supported(task, base)
+    ):
+        dynamics = np.asarray(base.A, dtype=np.float64)
+        controls = np.asarray(base.B, dtype=np.float64)
+        velocity_limit = np.asarray(task.velocity_limit, dtype=np.float64)
+        control_limit = np.asarray(task.control_limit, dtype=np.float64)
+        maximum_displacement = np.empty(2, dtype=np.float64)
+        for axis, (position_index, velocity_index) in enumerate(
+            zip(task.position_indices, task.velocity_indices)
+        ):
+            coefficients = np.concatenate(
+                (
+                    np.asarray(
+                        [dynamics[0, position_index, velocity_index]],
+                        dtype=np.float64,
+                    ),
+                    controls[0, position_index],
+                )
+            )
+            magnitudes = np.concatenate(
+                (
+                    np.asarray([velocity_limit[axis]], dtype=np.float64),
+                    control_limit,
+                )
+            )
+            maximum_displacement[axis] = _outward_nonnegative_dot(
+                coefficients,
+                magnitudes,
+            )
+        for obstacle_index in range(len(task.obstacles)):
+            for knot in range(task.horizon):
+                before_index = event_group_count + obstacle_index * knots + knot
+                after_index = before_index + 1
+                support = _obstacle_pair_support(
+                    task,
+                    before_index,
+                    after_index,
+                    options[before_index],
+                    options[after_index],
+                    maximum_displacement,
+                )
+                incoming[after_index].append(len(supports))
+                supports.append(support)
     return EventDomainModel(
         event_order=event_order,
+        event_group_count=event_group_count,
+        group_names=event_order + obstacle_group_names,
         options=options,
         full_masks=full_masks,
         incoming_edges=tuple(tuple(indices) for indices in incoming),
@@ -121,6 +378,237 @@ def build_event_domain_model(task: EventGraphTask) -> EventDomainModel:
 
 def root_assignment(model: EventDomainModel) -> PartialAssignment:
     return PartialAssignment(model.full_masks)
+
+
+def restrict_initial_obstacle_domains(
+    model: EventDomainModel,
+    task: EventGraphTask,
+    state: PartialAssignment,
+    initial_state,
+) -> PartialAssignment:
+    """Delete knot-zero faces contradicted by the fixed initial state."""
+    _validate_state(model, state)
+    value = np.asarray(initial_state, dtype=np.float64)
+    if value.shape != (task.state_dim,) or not np.all(np.isfinite(value)):
+        raise ValueError("initial_state must be a finite task state")
+    obstacle_by_name = {obstacle.name: obstacle for obstacle in task.obstacles}
+    px, py = task.position_indices
+    masks = list(state.allowed_masks)
+    for group_index in range(model.event_group_count, len(model.options)):
+        options = model.options[group_index]
+        first = options[0]
+        assert isinstance(first, ObstacleFaceAssignment)
+        if first.knot != 0:
+            continue
+        obstacle = obstacle_by_name[first.obstacle_name]
+        center = np.asarray(obstacle.centers[0], dtype=np.float64)
+        half = (
+            np.asarray(obstacle.half_extent, dtype=np.float64)
+            + obstacle.margin
+            + task.certification_margin
+        )
+        keep_mask = 0
+        for option_index, option in enumerate(options):
+            assert isinstance(option, ObstacleFaceAssignment)
+            face = ObstacleFace(option.face)
+            satisfied = (
+                value[px] <= center[0] - half[0]
+                if face == ObstacleFace.LEFT
+                else value[px] >= center[0] + half[0]
+                if face == ObstacleFace.RIGHT
+                else (
+                    center[0] - half[0] <= value[px] <= center[0] + half[0]
+                    and value[py] <= center[1] - half[1]
+                )
+                if face == ObstacleFace.BELOW
+                else (
+                    center[0] - half[0] <= value[px] <= center[0] + half[0]
+                    and value[py] >= center[1] + half[1]
+                )
+            )
+            if satisfied:
+                keep_mask |= 1 << option_index
+        masks[group_index] &= keep_mask
+    return PartialAssignment(tuple(masks))
+
+
+def _axis_aligned_predicate_bounds(
+    predicate: LinearPredicate,
+    lower: np.ndarray,
+    upper: np.ndarray,
+    inward_margin: float,
+) -> None:
+    vectors = np.asarray(predicate.vectors, dtype=np.float64)
+    row_margins = inward_margin * np.linalg.norm(vectors, axis=1)
+    for vector, row_lower, row_upper, margin in zip(
+        vectors,
+        predicate.lower,
+        predicate.upper,
+        row_margins,
+    ):
+        indices = np.flatnonzero(vector)
+        if len(indices) != 1:
+            continue
+        index = int(indices[0])
+        coefficient = float(vector[index])
+        effective_lower = row_lower + margin
+        effective_upper = row_upper - margin
+        with np.errstate(over="ignore", invalid="ignore"):
+            if coefficient > 0.0:
+                row_state_lower = np.nextafter(
+                    effective_lower / coefficient,
+                    -np.inf,
+                )
+                row_state_upper = np.nextafter(
+                    effective_upper / coefficient,
+                    np.inf,
+                )
+            else:
+                row_state_lower = np.nextafter(
+                    effective_upper / coefficient,
+                    -np.inf,
+                )
+                row_state_upper = np.nextafter(
+                    effective_lower / coefficient,
+                    np.inf,
+                )
+        lower[:, index] = np.maximum(lower[:, index], row_state_lower)
+        upper[:, index] = np.minimum(upper[:, index], row_state_upper)
+
+
+def _predicate_intersects_box(
+    predicate: LinearPredicate,
+    lower: np.ndarray,
+    upper: np.ndarray,
+    inward_margin: float,
+) -> bool:
+    vectors = np.asarray(predicate.vectors, dtype=np.float64)
+    row_lower = np.asarray(predicate.lower, dtype=np.float64)
+    row_upper = np.asarray(predicate.upper, dtype=np.float64)
+    row_margin = inward_margin * np.linalg.norm(vectors, axis=1)
+    effective_lower = row_lower + row_margin
+    effective_upper = row_upper - row_margin
+    for stage_lower, stage_upper in zip(lower, upper):
+        for row, bound_lower, bound_upper in zip(
+            vectors,
+            effective_lower,
+            effective_upper,
+        ):
+            minimum, maximum = _outward_affine_interval(
+                row,
+                stage_lower,
+                stage_upper,
+            )
+            if maximum < bound_lower or minimum > bound_upper:
+                return False
+    return True
+
+
+def restrict_reachable_domains(
+    model: EventDomainModel,
+    task: EventGraphTask,
+    state: PartialAssignment,
+    base: BaseQP,
+) -> PartialAssignment:
+    """Apply sound outward-rounded interval reachability filters."""
+    _validate_state(model, state)
+    if not task.control_limit:
+        return state
+    initial = np.asarray(base.c[0], dtype=np.float64)
+    lower = np.empty((task.horizon + 1, task.state_dim), dtype=np.float64)
+    upper = np.empty_like(lower)
+    lower[0] = initial
+    upper[0] = initial
+    dynamics = np.asarray(base.A, dtype=np.float64)
+    controls = np.asarray(base.B, dtype=np.float64)
+    offsets = np.asarray(base.c, dtype=np.float64)
+    control_limit = np.asarray(task.control_limit, dtype=np.float64)
+    control_lower = -control_limit
+    control_upper = control_limit
+    for knot in range(task.horizon):
+        input_lower = np.concatenate((lower[knot], control_lower))
+        input_upper = np.concatenate((upper[knot], control_upper))
+        for state_index in range(task.state_dim):
+            coefficients = np.concatenate(
+                (
+                    dynamics[knot, state_index],
+                    controls[knot, state_index],
+                )
+            )
+            lower[knot + 1, state_index], upper[knot + 1, state_index] = (
+                _outward_affine_interval(
+                    coefficients,
+                    input_lower,
+                    input_upper,
+                    float(offsets[knot + 1, state_index]),
+                )
+            )
+    px, py = task.position_indices
+    vx, vy = task.velocity_indices
+    if task.velocity_limit:
+        velocity_limit = np.asarray(task.velocity_limit, dtype=np.float64)
+        lower[:, [vx, vy]] = np.maximum(
+            lower[:, [vx, vy]],
+            -velocity_limit[None],
+        )
+        upper[:, [vx, vy]] = np.minimum(
+            upper[:, [vx, vy]],
+            velocity_limit[None],
+        )
+    for predicate in task.always:
+        _axis_aligned_predicate_bounds(
+            predicate,
+            lower,
+            upper,
+            task.certification_margin,
+        )
+
+    event_by_name = _event_map(task)
+    masks = list(state.allowed_masks)
+    for event_index in range(model.event_group_count):
+        keep_mask = 0
+        for option_index, literal in enumerate(model.options[event_index]):
+            assert isinstance(literal, EventAssignment)
+            predicate = event_by_name[literal.event_name].alternatives[
+                literal.alternative
+            ]
+            event = event_by_name[literal.event_name]
+            stages = slice(literal.witness, literal.witness + event.dwell)
+            feasible = _predicate_intersects_box(
+                predicate,
+                lower[stages],
+                upper[stages],
+                task.certification_margin,
+            )
+            for until in task.strong_until:
+                if not feasible or until.target_event != literal.event_name:
+                    continue
+                feasible = _predicate_intersects_box(
+                    until.guard,
+                    lower[until.start:literal.witness],
+                    upper[until.start:literal.witness],
+                    task.certification_margin,
+                )
+            if feasible:
+                keep_mask |= 1 << option_index
+        masks[event_index] &= keep_mask
+
+    position_lower = lower[:, [px, py]]
+    position_upper = upper[:, [px, py]]
+    for group_index in range(model.event_group_count, len(model.options)):
+        keep_mask = 0
+        for option_index, literal in enumerate(model.options[group_index]):
+            assert isinstance(literal, ObstacleFaceAssignment)
+            cell_lower, cell_upper = _obstacle_cell_bounds(task, literal)
+            knot = literal.knot
+            intersects = np.all(
+                np.maximum(position_lower[knot], cell_lower)
+                <= np.minimum(position_upper[knot], cell_upper)
+            )
+            if intersects:
+                keep_mask |= 1 << option_index
+        masks[group_index] &= keep_mask
+    return PartialAssignment(tuple(masks))
 
 
 def _validate_state(model: EventDomainModel, state: PartialAssignment) -> None:
@@ -177,7 +665,9 @@ def _earliest_completion(
 ) -> tuple[int, ...] | None:
     """Exact feasibility check for the current scalar precedence-gap fragment."""
     chosen: list[int] = []
-    for event_index, (mask, options) in enumerate(zip(masks, model.options)):
+    for event_index in range(model.event_group_count):
+        mask = masks[event_index]
+        options = model.options[event_index]
         candidates: list[int] = []
         for option_index in _iter_indices(mask):
             supported = True
@@ -194,9 +684,20 @@ def _earliest_completion(
         chosen.append(
             min(
                 candidates,
-                key=lambda index: (options[index].witness, index),
+                key=lambda index: (
+                    options[index].witness
+                    if isinstance(options[index], EventAssignment)
+                    else index,
+                    index,
+                ),
             )
         )
+    if not all(masks[model.event_group_count:]):
+        return None
+    chosen.extend(
+        min(_iter_indices(mask))
+        for mask in masks[model.event_group_count:]
+    )
     return tuple(chosen)
 
 
@@ -257,11 +758,82 @@ def singleton_assignments(
 ) -> tuple[EventAssignment, ...]:
     _validate_state(model, state)
     assignments: list[EventAssignment] = []
-    for mask, options in zip(state.allowed_masks, model.options):
+    for mask, options in zip(
+        state.allowed_masks[:model.event_group_count],
+        model.options[:model.event_group_count],
+    ):
         if mask and mask & (mask - 1) == 0:
             option_index = mask.bit_length() - 1
-            assignments.append(options[option_index])
+            assignment = options[option_index]
+            assert isinstance(assignment, EventAssignment)
+            assignments.append(assignment)
     return tuple(assignments)
+
+
+def singleton_obstacle_assignments(
+    model: EventDomainModel,
+    state: PartialAssignment,
+) -> tuple[ObstacleFaceAssignment, ...]:
+    _validate_state(model, state)
+    assignments: list[ObstacleFaceAssignment] = []
+    for mask, options in zip(
+        state.allowed_masks[model.event_group_count:],
+        model.options[model.event_group_count:],
+    ):
+        if mask and mask & (mask - 1) == 0:
+            option_index = mask.bit_length() - 1
+            assignment = options[option_index]
+            assert isinstance(assignment, ObstacleFaceAssignment)
+            assignments.append(assignment)
+    return tuple(assignments)
+
+
+def singleton_literals(
+    model: EventDomainModel,
+    state: PartialAssignment,
+) -> tuple[TheoryLiteral, ...]:
+    _validate_state(model, state)
+    result: list[TheoryLiteral] = []
+    for mask, options in zip(state.allowed_masks, model.options):
+        if mask and mask & (mask - 1) == 0:
+            result.append(options[mask.bit_length() - 1])
+    return tuple(result)
+
+
+def preferred_event_completion(
+    model: EventDomainModel,
+    state: PartialAssignment,
+) -> tuple[EventAssignment, ...] | None:
+    """Return the first option-ordered event completion, with exact backtracking."""
+    _validate_state(model, state)
+    chosen: list[int] = []
+
+    def visit(event_index: int) -> bool:
+        if event_index == model.event_group_count:
+            return True
+        for option_index in _iter_indices(state.allowed_masks[event_index]):
+            if any(
+                not model.edges[edge_index].before_to_after[
+                    chosen[model.edges[edge_index].before_index]
+                ]
+                & (1 << option_index)
+                for edge_index in model.incoming_edges[event_index]
+            ):
+                continue
+            chosen.append(option_index)
+            if visit(event_index + 1):
+                return True
+            chosen.pop()
+        return False
+
+    if not visit(0):
+        return None
+    result: list[EventAssignment] = []
+    for event_index, option_index in enumerate(chosen):
+        assignment = model.options[event_index][option_index]
+        assert isinstance(assignment, EventAssignment)
+        result.append(assignment)
+    return tuple(result)
 
 
 def partition_domain(
@@ -279,7 +851,10 @@ def partition_domain(
         )
         if not unresolved:
             raise ValueError("partial assignment has no unresolved event")
-        _, event_index = max(unresolved)
+        unresolved_events = tuple(
+            item for item in unresolved if item[1] < model.event_group_count
+        )
+        _, event_index = max(unresolved_events or unresolved)
     if not 0 <= event_index < len(state.allowed_masks):
         raise ValueError("branch event index is out of range")
     mask = state.allowed_masks[event_index]
@@ -290,3 +865,33 @@ def partition_domain(
     left = sum(1 << index for index in indices[:midpoint])
     right = mask ^ left
     return DomainProbe(event_index, left), DomainProbe(event_index, right)
+
+
+def branch_domain(
+    model: EventDomainModel,
+    state: PartialAssignment,
+    group_index: int | None = None,
+) -> tuple[DomainProbe, ...]:
+    """Return the complete categorical partition of one unresolved group."""
+    _validate_state(model, state)
+    if group_index is None:
+        unresolved = tuple(
+            (mask.bit_count(), index)
+            for index, mask in enumerate(state.allowed_masks)
+            if mask.bit_count() > 1
+        )
+        if not unresolved:
+            raise ValueError("partial assignment has no unresolved group")
+        unresolved_events = tuple(
+            item for item in unresolved if item[1] < model.event_group_count
+        )
+        _, group_index = max(unresolved_events or unresolved)
+    if not 0 <= group_index < len(state.allowed_masks):
+        raise ValueError("branch group index is out of range")
+    mask = state.allowed_masks[group_index]
+    if mask.bit_count() < 2:
+        raise ValueError("branch group must contain at least two options")
+    return tuple(
+        DomainProbe(group_index, 1 << option_index)
+        for option_index in _iter_indices(mask)
+    )

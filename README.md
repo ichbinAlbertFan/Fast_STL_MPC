@@ -150,6 +150,48 @@ claim. Fixed-page equal-stop execution is now implemented, but needs clean GPU
 evidence before that gate can be reevaluated; incremental schedule production
 and compilation remain the next architecture milestone.
 
+## Exact STL Theory Solver
+
+The `feature/stl-theory-probes` branch adds a separate exact discrete search
+layer in `primal_dual_ilqr/stl_theory_solver.py`. Its current problem class is
+sampled-time event-graph STL with bounded witness windows, alternatives, dwell,
+precedence DAGs, atomic strong-until, global convex predicates, and moving AABB
+outside-set disjunctions. It does not use the heuristic route pool as the search
+space.
+
+The solver combines exact domain propagation, outward-rounded affine interval
+reachability, symmetry-reduced obstacle cells, categorical branching, GPU MAPS
+probe pages, conservative dual lower bounds, numerically verified
+bounded-domain Farkas cuts, and global no-good learning. A route producer is
+used only to seed a feasible incumbent; it cannot delete a branch or prove
+infeasibility. Pure screening pages return metadata only, while full trajectory
+state is retained for leaf/primal validation and rare certificate replay. The
+current exact-theory API intentionally requires an FP64 `BaseQP`.
+
+Run a complex scene and write a JSON result plus a labeled trajectory plot:
+
+```bash
+conda run -n bnb python experiments/exact_stl_theory.py \
+  --scene warehouse_dag --T 20 --page-size 32 --max-nodes 4096
+```
+
+The figure includes the path, planning knots, obstacles and safety boundaries,
+selected STL target regions and target points, the agent start/final state, the
+planning goal, cold end-to-end time, objective/lower bound, gap, robustness,
+clearance, node count, and cut statistics. The JSON distinguishes the raw
+trajectory objective from its conservative upper bound and records solver,
+environment, and Git provenance. Configuration-qualified artifacts are written
+under `example_outputs/exact_stl_theory/` and are ignored by Git by default.
+The displayed time is explicitly a cold end-to-end measurement that includes
+first JAX compilation; warm steady-state timing remains a separate experiment.
+
+`OPTIMAL_TOLERANCE` is the only normal solved status at present: certificates
+and bounds are conservative FP64 numerical checks, not rational or
+directed-rounding proofs. `NODE_LIMIT` and `NUMERICAL_UNKNOWN` preserve the
+incumbent and a valid lower bound without claiming optimality. See
+[`new_idea/exact_gpu_stl_mip_solver.md`](new_idea/exact_gpu_stl_mip_solver.md)
+for the supported semantics, current evidence, and remaining publication gaps.
+
 ## Legacy BNB Path
 
 This repository contains a JAX-based branch-and-bound QP solver for STL-style

@@ -266,6 +266,13 @@ class EventAssignment:
 
 
 @dataclass(frozen=True)
+class ObstacleFaceAssignment:
+    obstacle_name: str
+    knot: int
+    face: int
+
+
+@dataclass(frozen=True)
 class RouteSeed:
     name: str
     lateral_bias: float = 0.0
@@ -314,11 +321,13 @@ class CompiledSchedule:
 
 @dataclass(frozen=True)
 class WitnessProbeBasis:
-    """Task-level fixed layout and every event literal, without full schedules."""
+    """Fixed layout and all event/obstacle literals, without full schedules."""
 
     event_order: tuple[str, ...]
     mandatory_rows: NodeRows
     event_groups: tuple[tuple[LogicRowChoice, ...], ...]
+    obstacle_group_keys: tuple[tuple[str, int], ...]
+    obstacle_groups: tuple[tuple[LogicRowChoice, ...], ...]
     row_keys: tuple[str, ...]
     m_cap: int
 
@@ -327,6 +336,7 @@ class WitnessProbeBasis:
 class CompiledWitnessProbe:
     probe_id: int
     assignments: tuple[EventAssignment, ...]
+    obstacle_assignments: tuple[ObstacleFaceAssignment, ...]
     rows: NodeRows
 
 
@@ -345,6 +355,8 @@ class TrajectoryValidation:
     bounds_valid: bool
     formula_valid: bool
     obstacle_valid: bool
+    sampled_obstacle_valid: bool
+    continuous_obstacle_valid: bool
     minimum_stl_robustness: float
     certified_obstacle_clearance_lower_bound: float
     reasons: tuple[str, ...]
@@ -751,7 +763,7 @@ def required_row_capacity(task: EventGraphTask) -> int:
         for event in task.events
     )
     count += sum(until.guard.row_count for until in task.strong_until)
-    count += 2 * len(task.obstacles)
+    count += 3 * len(task.obstacles)
     return _capacity_bucket(count)
 
 
@@ -901,7 +913,8 @@ def _build_fixed_row_layout(
     for obstacle in task.obstacles:
         row_keys.append(f"obstacle:{obstacle.name}:segment")
         row_keys.append(f"obstacle:{obstacle.name}:transition")
-    slot += 2 * len(task.obstacles)
+        row_keys.append(f"sampled-partition:{obstacle.name}")
+    slot += 3 * len(task.obstacles)
     if slot > capacity:
         raise ValueError("internal row layout exceeds m_cap")
     row_keys.extend(f"unused:{index}" for index in range(slot, capacity))
@@ -963,13 +976,78 @@ def _compile_event_choice(
     )
 
 
+def _compile_sampled_obstacle_choice(
+    base: BaseQP,
+    task: EventGraphTask,
+    layout: _FixedRowLayout,
+    assignment: ObstacleFaceAssignment,
+    schedule_id: int,
+) -> LogicRowChoice:
+    obstacle_index_by_name = {
+        obstacle.name: index for index, obstacle in enumerate(task.obstacles)
+    }
+    if assignment.obstacle_name not in obstacle_index_by_name:
+        raise ValueError("obstacle literal references an unknown obstacle")
+    if not 0 <= assignment.knot <= task.horizon:
+        raise ValueError("obstacle literal knot is outside the horizon")
+    try:
+        face = ObstacleFace(assignment.face)
+    except ValueError as error:
+        raise ValueError("obstacle literal has an invalid face") from error
+
+    obstacle_index = obstacle_index_by_name[assignment.obstacle_name]
+    obstacle = task.obstacles[obstacle_index]
+    center = np.asarray(obstacle.centers[assignment.knot], dtype=np.float64)
+    half = (
+        np.asarray(obstacle.half_extent, dtype=np.float64)
+        + obstacle.margin
+        + task.certification_margin
+    )
+    slot = layout.obstacle_slot + 3 * obstacle_index
+    part = _empty_rows(base, layout.capacity, schedule_id)
+    C = np.array(part.C, copy=True)
+    lb = np.array(part.lb, copy=True)
+    ub = np.array(part.ub, copy=True)
+    active = np.array(part.active, copy=True)
+    position_x, position_y = task.position_indices
+    if face == ObstacleFace.LEFT:
+        C[assignment.knot, slot, position_x] = 1.0
+        ub[assignment.knot, slot] = center[0] - half[0]
+    elif face == ObstacleFace.RIGHT:
+        C[assignment.knot, slot, position_x] = 1.0
+        lb[assignment.knot, slot] = center[0] + half[0]
+    elif face == ObstacleFace.BELOW:
+        C[assignment.knot, slot, position_y] = 1.0
+        ub[assignment.knot, slot] = center[1] - half[1]
+        C[assignment.knot, slot + 1, position_x] = 1.0
+        lb[assignment.knot, slot + 1] = center[0] - half[0]
+        C[assignment.knot, slot + 2, position_x] = 1.0
+        ub[assignment.knot, slot + 2] = center[0] + half[0]
+        active[assignment.knot, slot + 1:slot + 3] = True
+    else:
+        C[assignment.knot, slot, position_y] = 1.0
+        lb[assignment.knot, slot] = center[1] + half[1]
+        C[assignment.knot, slot + 1, position_x] = 1.0
+        lb[assignment.knot, slot + 1] = center[0] - half[0]
+        C[assignment.knot, slot + 2, position_x] = 1.0
+        ub[assignment.knot, slot + 2] = center[0] + half[0]
+        active[assignment.knot, slot + 1:slot + 3] = True
+    active[assignment.knot, slot] = True
+    part = NodeRows(C, part.D, lb, ub, active, part.schedule_id)
+    return LogicRowChoice(
+        group_name=f"obstacle:{obstacle.name}:{assignment.knot}",
+        choice_key=(int(face),),
+        rows=part,
+    )
+
+
 def compile_witness_probe_basis(
     base: BaseQP,
     task: EventGraphTask,
     *,
     m_cap: int | None = None,
 ) -> WitnessProbeBasis:
-    """Compile all event literals in O(sum of domain sizes), not leaf count."""
+    """Compile all exact sampled-time literals without enumerating leaves."""
     layout = _build_fixed_row_layout(base, task, m_cap)
     event_by_name = _event_map(task)
     event_order = _topological_event_order(task)
@@ -980,10 +1058,30 @@ def compile_witness_probe_basis(
         )
         for event_name in event_order
     )
+    obstacle_group_keys = tuple(
+        (obstacle.name, knot)
+        for obstacle in task.obstacles
+        for knot in range(task.horizon + 1)
+    )
+    obstacle_groups = tuple(
+        tuple(
+            _compile_sampled_obstacle_choice(
+                base,
+                task,
+                layout,
+                ObstacleFaceAssignment(obstacle_name, knot, int(face)),
+                -1,
+            )
+            for face in ObstacleFace
+        )
+        for obstacle_name, knot in obstacle_group_keys
+    )
     return WitnessProbeBasis(
         event_order=event_order,
         mandatory_rows=layout.mandatory_rows,
         event_groups=groups,
+        obstacle_group_keys=obstacle_group_keys,
+        obstacle_groups=obstacle_groups,
         row_keys=layout.row_keys,
         m_cap=layout.capacity,
     )
@@ -993,6 +1091,7 @@ def compile_witness_probe(
     task: EventGraphTask,
     basis: WitnessProbeBasis,
     assignments: Sequence[EventAssignment],
+    obstacle_assignments: Sequence[ObstacleFaceAssignment] = (),
     *,
     probe_id: int,
 ) -> CompiledWitnessProbe:
@@ -1005,6 +1104,16 @@ def compile_witness_probe(
         raise ValueError("witness probe references an unknown event")
     if not _prefix_can_complete(task, basis.event_order, assignments):
         raise ValueError("witness probe cannot be completed under precedence")
+
+    obstacle_assignments = tuple(obstacle_assignments)
+    obstacle_keys = tuple(
+        (assignment.obstacle_name, assignment.knot)
+        for assignment in obstacle_assignments
+    )
+    if len(set(obstacle_keys)) != len(obstacle_keys):
+        raise ValueError("an obstacle probe may assign a knot group at most once")
+    if any(key not in basis.obstacle_group_keys for key in obstacle_keys):
+        raise ValueError("obstacle probe references an unknown knot group")
 
     selected: list[NodeRows] = [basis.mandatory_rows]
     group_by_name = dict(zip(basis.event_order, basis.event_groups))
@@ -1020,8 +1129,29 @@ def compile_witness_probe(
                 f"invalid literal for event {assignment.event_name!r}: {key}"
             )
         selected.append(matches[0].rows)
+    obstacle_group_by_key = dict(
+        zip(basis.obstacle_group_keys, basis.obstacle_groups)
+    )
+    for assignment in obstacle_assignments:
+        key = (assignment.obstacle_name, assignment.knot)
+        matches = tuple(
+            choice
+            for choice in obstacle_group_by_key[key]
+            if choice.choice_key == (assignment.face,)
+        )
+        if len(matches) != 1:
+            raise ValueError(
+                f"invalid obstacle literal for {assignment.obstacle_name!r} "
+                f"at knot {assignment.knot}: {assignment.face}"
+            )
+        selected.append(matches[0].rows)
     rows = _combine_disjoint_rows(selected, probe_id)
-    return CompiledWitnessProbe(probe_id, assignments, rows)
+    return CompiledWitnessProbe(
+        probe_id,
+        assignments,
+        obstacle_assignments,
+        rows,
+    )
 
 
 def compile_witness_probes(
@@ -1141,7 +1271,7 @@ def compile_schedule(
                 + task.certification_margin
             )
             centers = np.asarray(obstacle.centers, dtype=np.float64)
-            segment_slot = layout.obstacle_slot + 2 * obstacle_index
+            segment_slot = layout.obstacle_slot + 3 * obstacle_index
             transition_slot = segment_slot + 1
             for stage, face_value in enumerate(schedule.obstacle_faces[obstacle_index]):
                 face = ObstacleFace(face_value)
@@ -1481,6 +1611,33 @@ def validate_continuous_obstacles(
     return valid, float(minimum)
 
 
+def validate_sampled_obstacles(
+    task: EventGraphTask,
+    state: np.ndarray,
+    *,
+    tolerance: float = 1e-6,
+) -> tuple[bool, float]:
+    """Validate the exact knot-wise AABB outside-set semantics."""
+    if not task.obstacles:
+        return True, np.inf
+    position = np.asarray(state, dtype=np.float64)[:, list(task.position_indices)]
+    minimum = np.inf
+    valid = True
+    for obstacle in task.obstacles:
+        centers = np.asarray(obstacle.centers, dtype=np.float64)
+        half = np.asarray(obstacle.half_extent, dtype=np.float64) + obstacle.margin
+        clearances = np.asarray(
+            [
+                _point_box_signed_clearance(point, half)
+                for point in position - centers
+            ],
+            dtype=np.float64,
+        )
+        minimum = min(minimum, float(np.min(clearances)))
+        valid = valid and bool(np.all(clearances >= -tolerance))
+    return valid, float(minimum)
+
+
 def _double_integrator_dynamics_supported(
     task: EventGraphTask,
     base: BaseQP,
@@ -1512,6 +1669,7 @@ def validate_trajectory(
     base: BaseQP,
     *,
     tolerance: float = 1e-6,
+    require_continuous_obstacles: bool = True,
 ) -> TrajectoryValidation:
     state = np.asarray(state, dtype=np.float64)
     control = np.asarray(control, dtype=np.float64)
@@ -1551,14 +1709,28 @@ def validate_trajectory(
                 )
             )
     formula = evaluate_formula(task, state, tolerance=tolerance)
+    if finite:
+        sampled_obstacle_valid, sampled_clearance = validate_sampled_obstacles(
+            task,
+            state,
+            tolerance=tolerance,
+        )
+    else:
+        sampled_obstacle_valid = not task.obstacles
+        sampled_clearance = np.inf if sampled_obstacle_valid else np.nan
     continuous_model_valid = _double_integrator_dynamics_supported(task, base, tolerance)
     if continuous_model_valid and finite:
-        obstacle_valid, clearance = validate_continuous_obstacles(
+        continuous_obstacle_valid, clearance = validate_continuous_obstacles(
             task, state, tolerance=tolerance
         )
     else:
-        obstacle_valid = not task.obstacles
-        clearance = np.inf if obstacle_valid else np.nan
+        continuous_obstacle_valid = not task.obstacles
+        clearance = np.inf if continuous_obstacle_valid else np.nan
+    obstacle_valid = (
+        continuous_obstacle_valid
+        if require_continuous_obstacles
+        else sampled_obstacle_valid
+    )
     reasons: list[str] = []
     if not dynamics_valid:
         reasons.append("discrete dynamics")
@@ -1566,17 +1738,25 @@ def validate_trajectory(
         reasons.append("state/control bounds")
     if not formula.valid:
         reasons.append(formula.reason)
-    if task.obstacles and not continuous_model_valid:
+    if task.obstacles and require_continuous_obstacles and not continuous_model_valid:
         reasons.append("unsupported continuous dynamics model")
     if not obstacle_valid:
-        reasons.append("continuous obstacle clearance")
+        reasons.append(
+            "continuous obstacle clearance"
+            if require_continuous_obstacles
+            else "sampled obstacle clearance"
+        )
     return TrajectoryValidation(
         valid=dynamics_valid and bounds_valid and formula.valid and obstacle_valid,
         dynamics_valid=dynamics_valid,
         bounds_valid=bounds_valid,
         formula_valid=formula.valid,
         obstacle_valid=obstacle_valid,
+        sampled_obstacle_valid=sampled_obstacle_valid,
+        continuous_obstacle_valid=continuous_obstacle_valid,
         minimum_stl_robustness=formula.robustness,
-        certified_obstacle_clearance_lower_bound=clearance,
+        certified_obstacle_clearance_lower_bound=(
+            clearance if require_continuous_obstacles else sampled_clearance
+        ),
         reasons=tuple(reasons),
     )

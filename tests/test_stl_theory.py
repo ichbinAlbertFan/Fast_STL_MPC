@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from dataclasses import replace
 from itertools import product
 
 import jax
@@ -11,6 +12,9 @@ from primal_dual_ilqr.stl_event_graph import (
     AtomicStrongUntil,
     EventGraphSchedule,
     EventGraphTask,
+    LinearPredicate,
+    ObstacleFace,
+    ObstacleFaceAssignment,
     Precedence,
     TemporalEvent,
     box_predicate,
@@ -18,15 +22,20 @@ from primal_dual_ilqr.stl_event_graph import (
     compile_witness_probe,
     compile_witness_probe_basis,
     iter_event_assignments,
+    static_box_obstacle,
 )
 from primal_dual_ilqr.stl_theory import (
     DomainProbe,
     PartialAssignment,
     build_event_domain_model,
+    branch_domain,
     partition_domain,
     propagate_domains,
     root_assignment,
+    restrict_initial_obstacle_domains,
+    restrict_reachable_domains,
     singleton_assignments,
+    singleton_obstacle_assignments,
 )
 
 
@@ -134,6 +143,26 @@ def test_domain_partition_is_disjoint_and_complete():
     assert left_completions | right_completions == parent_completions
 
 
+def test_categorical_domain_branch_is_disjoint_and_complete():
+    model = build_event_domain_model(make_domain_task())
+    root = propagate_domains(model, root_assignment(model)).state
+    children = tuple(
+        propagate_domains(model, root, probe).state
+        for probe in branch_domain(model, root, group_index=0)
+    )
+    completion_sets = tuple(
+        completion_set(model, child.allowed_masks) for child in children
+    )
+
+    assert set().union(*completion_sets) == completion_set(
+        model,
+        root.allowed_masks,
+    )
+    for left_index, left in enumerate(completion_sets):
+        for right in completion_sets[left_index + 1:]:
+            assert left.isdisjoint(right)
+
+
 def make_until_task() -> EventGraphTask:
     workspace = box_predicate("workspace", (0.0, 0.0), (5.0, 2.0))
     guard = box_predicate("approach", (-1.0, 0.0), (2.0, 1.0))
@@ -231,3 +260,264 @@ def test_propagated_singletons_compile_without_unresolved_rows():
         if mask.bit_count() == 1
     )
     assert np.any(np.asarray(probe.rows.active))
+
+
+def test_sampled_obstacle_domains_and_partial_rows_cover_every_completion():
+    horizon = 1
+    task = EventGraphTask(
+        name="sampled-obstacle-domain",
+        horizon=horizon,
+        state_dim=4,
+        control_dim=2,
+        dt=0.2,
+        events=(),
+        obstacles=(
+            static_box_obstacle(
+                "box",
+                (0.0, 0.0),
+                (0.5, 0.4),
+                horizon=horizon,
+                margin=0.1,
+            ),
+        ),
+    )
+    base = make_base(horizon)
+    model = build_event_domain_model(task)
+    basis = compile_witness_probe_basis(base, task)
+
+    assert model.event_group_count == 0
+    assert model.group_names == ("obstacle:box:0", "obstacle:box:1")
+    assert model.full_masks == (0b1111, 0b1111)
+    assert len(basis.obstacle_groups) == 2
+
+    restricted = restrict_initial_obstacle_domains(
+        model,
+        task,
+        root_assignment(model),
+        np.asarray([-2.0, 0.0, 0.0, 0.0]),
+    )
+    assert restricted.allowed_masks == (1 << int(ObstacleFace.LEFT), 0b1111)
+
+    partial_state = propagate_domains(
+        model,
+        root_assignment(model),
+        DomainProbe(0, 1 << int(ObstacleFace.LEFT)),
+    ).state
+    obstacle_literals = singleton_obstacle_assignments(model, partial_state)
+    assert obstacle_literals == (
+        ObstacleFaceAssignment("box", 0, int(ObstacleFace.LEFT)),
+    )
+    partial = compile_witness_probe(
+        task,
+        basis,
+        (),
+        obstacle_literals,
+        probe_id=1,
+    )
+
+    for terminal_face in ObstacleFace:
+        full = compile_witness_probe(
+            task,
+            basis,
+            (),
+            obstacle_literals
+            + (ObstacleFaceAssignment("box", 1, int(terminal_face)),),
+            probe_id=2 + int(terminal_face),
+        )
+        assert_rows_are_subset(partial.rows, full.rows)
+
+    row = basis.row_keys.index("obstacle:box:segment")
+    assert bool(np.asarray(partial.rows.active)[0, row])
+    assert np.asarray(partial.rows.ub)[0, row] == -0.6
+
+
+def test_obstacle_transition_support_removes_unreachable_opposite_face():
+    horizon = 1
+    task = EventGraphTask(
+        name="obstacle-transition-support",
+        horizon=horizon,
+        state_dim=4,
+        control_dim=2,
+        dt=0.2,
+        events=(),
+        obstacles=(
+            static_box_obstacle(
+                "box",
+                (0.0, 0.0),
+                (0.5, 0.5),
+                horizon=horizon,
+                margin=0.1,
+            ),
+        ),
+        control_limit=(0.1, 0.1),
+        velocity_limit=(0.1, 0.1),
+    )
+    base = make_base(horizon, dt=task.dt)
+    model = build_event_domain_model(task, base=base)
+    initial = restrict_initial_obstacle_domains(
+        model,
+        task,
+        root_assignment(model),
+        np.asarray([-2.0, 0.0, 0.0, 0.0]),
+    )
+    propagated = propagate_domains(model, initial)
+
+    assert not propagated.conflict
+    assert propagated.state.allowed_masks[0] == 1 << int(ObstacleFace.LEFT)
+    assert not (
+        propagated.state.allowed_masks[1] & (1 << int(ObstacleFace.RIGHT))
+    )
+
+
+def test_obstacle_transition_support_requires_exact_dynamics_match():
+    horizon = 1
+    dt = 1.0
+    perturbation = 5e-11
+    half_x = 0.5 * (1.0 + 1e-11)
+    task = EventGraphTask(
+        name="perturbed-obstacle-transition",
+        horizon=horizon,
+        state_dim=4,
+        control_dim=2,
+        dt=dt,
+        events=(),
+        obstacles=(
+            static_box_obstacle(
+                "box",
+                (0.0, 0.0),
+                (half_x, 0.5),
+                horizon=horizon,
+                margin=0.0,
+            ),
+        ),
+        control_limit=(1e-12, 1e-12),
+        velocity_limit=(1.0, 1.0),
+    )
+    base = make_base(horizon, dt=dt)
+    base = replace(
+        base,
+        A=base.A.at[:, 0, 2].set(dt + perturbation),
+    )
+    model = build_event_domain_model(task, base=base)
+    initial = restrict_initial_obstacle_domains(
+        model,
+        task,
+        root_assignment(model),
+        np.asarray([-half_x, 0.0, 1.0, 0.0]),
+    )
+    propagated = propagate_domains(model, initial)
+
+    assert not propagated.conflict
+    assert propagated.state.allowed_masks[0] == 1 << int(ObstacleFace.LEFT)
+    assert propagated.state.allowed_masks[1] == model.full_masks[1]
+
+
+def test_reachable_box_filter_removes_impossible_event_literal():
+    horizon = 2
+    task = EventGraphTask(
+        name="reachable-event-filter",
+        horizon=horizon,
+        state_dim=4,
+        control_dim=2,
+        dt=0.2,
+        events=(
+            TemporalEvent(
+                "target",
+                (1, 1),
+                1,
+                (
+                    box_predicate("unreachable", (10.0, 0.0), (0.1, 0.1)),
+                    box_predicate("reachable", (0.0, 0.0), (0.1, 0.1)),
+                ),
+            ),
+        ),
+        control_limit=(0.1, 0.1),
+        velocity_limit=(0.2, 0.2),
+    )
+    base = make_base(horizon, dt=task.dt)
+    model = build_event_domain_model(task, base=base)
+    restricted = restrict_reachable_domains(
+        model,
+        task,
+        root_assignment(model),
+        base,
+    )
+
+    remaining = tuple(
+        option
+        for option_index, option in enumerate(model.options[0])
+        if restricted.allowed_masks[0] & (1 << option_index)
+    )
+    assert len(remaining) == 1
+    assert remaining[0].alternative == 1
+
+
+def test_reachable_box_filter_uses_stored_perturbed_dynamics():
+    horizon = 1
+    dt = 1.0
+    perturbation = 5e-11
+    target_x = dt + perturbation
+    task = EventGraphTask(
+        name="perturbed-reachable-event-filter",
+        horizon=horizon,
+        state_dim=4,
+        control_dim=2,
+        dt=dt,
+        events=(
+            TemporalEvent(
+                "target",
+                (1, 1),
+                1,
+                (box_predicate("narrow", (target_x, 0.0), (1e-13, 0.1)),),
+            ),
+        ),
+        control_limit=(1e-12, 1e-12),
+    )
+    base = make_base(horizon, dt=dt)
+    base = replace(
+        base,
+        A=base.A.at[:, 0, 2].set(dt + perturbation),
+        c=base.c.at[0].set(jnp.asarray([0.0, 0.0, 1.0, 0.0])),
+    )
+    model = build_event_domain_model(task, base=base)
+    root = root_assignment(model)
+
+    assert restrict_reachable_domains(model, task, root, base) == root
+
+
+def test_reachable_box_filter_rounds_outward_at_reachable_boundary():
+    horizon = 3
+    dt = 0.7110030716917313
+    base = make_base(horizon, dt=dt)
+    analytic_upper = 0.5 * (horizon * dt) ** 2
+    threshold = float(np.nextafter(analytic_upper, np.inf))
+    predicate = LinearPredicate(
+        "reachable-boundary",
+        ((1.0, 0.0, 0.0, 0.0),),
+        (threshold,),
+        (np.inf,),
+    )
+    task = EventGraphTask(
+        name="outward-reachable-event-filter",
+        horizon=horizon,
+        state_dim=4,
+        control_dim=2,
+        dt=dt,
+        events=(TemporalEvent("target", (horizon, horizon), 1, (predicate,)),),
+        control_limit=(1.0, 1.0),
+    )
+    state = np.zeros((horizon + 1, task.state_dim), dtype=np.float64)
+    control = np.ones((horizon, task.control_dim), dtype=np.float64)
+    for knot in range(horizon):
+        state[knot + 1] = (
+            np.asarray(base.A[knot]) @ state[knot]
+            + np.asarray(base.B[knot]) @ control[knot]
+            + np.asarray(base.c[knot + 1])
+        )
+    assert state[-1, 0] >= threshold
+
+    model = build_event_domain_model(task, base=base)
+    root = root_assignment(model)
+    restricted = restrict_reachable_domains(model, task, root, base)
+
+    assert restricted == root
