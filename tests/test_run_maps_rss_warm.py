@@ -12,6 +12,10 @@ from experiments.maps_rss_warm_runtime import (
     WarmRunMetrics,
 )
 from experiments.run_maps_rss_warm import (
+    CANDIDATE_ORDER_POLICY,
+    FIRST_CERTIFIED_PROTOCOL,
+    FIRST_CERTIFIED_SCHEMA_VERSION,
+    FIRST_CERTIFIED_STOP_RULE,
     WARM_BENCHMARK_SCHEMA_VERSION,
     build_csv_rows,
     write_csv,
@@ -92,3 +96,86 @@ def test_warm_runner_writes_one_provenance_complete_row_per_repeat(tmp_path):
         for row in loaded
     )
     assert all(json.loads(row["runtime_config"])["repeats"] == 2 for row in loaded)
+
+
+def test_first_certified_rows_record_sparse_work_and_stop_contract():
+    scene = replace(
+        mvp.make_scene("simple", T=8, batch_size=8, seed=7),
+        objective_offset=20.0,
+        candidate_pool_hash="b" * 64,
+    )
+    cfg = MapsConfig(screen_iterations=2, polish_iterations=4)
+    runtime_config = {
+        "protocol": FIRST_CERTIFIED_PROTOCOL,
+        "stop_rule": FIRST_CERTIFIED_STOP_RULE,
+        "candidate_order": CANDIDATE_ORDER_POLICY,
+        "configured_page_size": 4,
+        "top_k_per_page": 4,
+        "stop_after_valid": 1,
+        "repeats": 1,
+        "warmup_runs": 1,
+        "timing_scope": "prebuilt-scene-to-first-certified-return",
+    }
+    family_record = WarmRunMetrics(
+        method="paged-family+polish",
+        wall_ms=10.0,
+        first_valid_ms=9.0,
+        success=True,
+        candidate_count=8,
+        validation_attempt_count=1,
+        validated_count=1,
+        incumbent_index=2,
+        incumbent_objective=-2.0,
+        pages_processed=1,
+        candidates_screened=4,
+        polish_attempt_count=1,
+        pool_exhausted=False,
+        first_certified_page=0,
+        first_certified_index=2,
+        first_certified_objective=-2.0,
+    )
+    serial_record = replace(
+        family_record,
+        method="serial-active-gram",
+        pages_processed=3,
+        candidates_screened=0,
+        polish_attempt_count=3,
+        validation_attempt_count=3,
+        first_certified_page=2,
+    )
+
+    family_row = build_csv_rows(
+        scene,
+        WarmBenchmark("paged-family+polish", 1, (family_record,), _result()),
+        seed=7,
+        cfg=cfg,
+        runtime_config=runtime_config,
+        source_revision="1" * 40,
+        source_tree_dirty=False,
+        backend="cpu",
+        device="test-cpu",
+    )[0]
+    serial_row = build_csv_rows(
+        scene,
+        WarmBenchmark("serial-active-gram", 1, (serial_record,), _result()),
+        seed=7,
+        cfg=cfg,
+        runtime_config=runtime_config,
+        source_revision="1" * 40,
+        source_tree_dirty=False,
+        backend="cpu",
+        device="test-cpu",
+    )[0]
+
+    assert family_row["benchmark_schema_version"] == FIRST_CERTIFIED_SCHEMA_VERSION
+    assert family_row["protocol"] == FIRST_CERTIFIED_PROTOCOL
+    assert family_row["timing_scope"] == runtime_config["timing_scope"]
+    assert family_row["effective_page_size"] == 4
+    assert family_row["candidates_considered"] == 4
+    assert family_row["candidates_screened"] == 4
+    assert family_row["exact_solve_attempt_count"] == 1
+    assert family_row["stop_reason"] == "first-certificate"
+    assert serial_row["effective_page_size"] == 1
+    assert serial_row["candidates_considered"] == 3
+    assert serial_row["candidates_screened"] == 0
+    assert serial_row["exact_solve_attempt_count"] == 3

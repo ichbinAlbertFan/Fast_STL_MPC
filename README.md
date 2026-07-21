@@ -111,6 +111,30 @@ conda run -n bnb python experiments/run_maps_rss_suite.py \
   --seeds 7 8 9 --order-seed 20260722
 ```
 
+Run the equal-stop first-certificate protocol separately from the full-pool
+throughput benchmark:
+
+```bash
+conda run -n bnb python experiments/run_maps_rss_suite.py \
+  --output-dir example_outputs/maps_rss_complex/reproduced_online \
+  --mode online --T 48 --batch-size 64 --page-size 8 \
+  --screen-iterations 16 --top-k 8 --polish-iterations 800 \
+  --warmups 1 --repeats 5 --seeds 7 8 9 --order-seed 20260723
+```
+
+The online protocol sends candidates through fixed-shape GPU pages in the
+producer's scene-index order. Padding lanes never enter ranking, validation, or
+returned sparse results. For the strict protocol, `top-k` equals `page-size`, so
+an unsuccessful run exact-checks every candidate rather than declaring a
+screen-only pool exhausted. Family candidates are score-ranked within each page,
+while serial follows scene-index order; the comparison shares the pool and stop
+event, not an identical exact-solve prefix. Both stop only after the first
+original-unit validator certificate, or after their candidate order is
+exhausted. Its statistics are paired at the distinct seeded-task cohort level;
+within-process repeats are not treated as independent samples. This timing
+starts from an already constructed candidate pool, so it is not yet full
+STL-spec-to-control streaming.
+
 The runner refuses a dirty source tree, writes raw per-process logs/manifests,
 and invokes strict analyzers that require complete method matrices and matching
 pool/configuration provenance. The current RTX 4060 results, timing definitions,
@@ -121,8 +145,10 @@ relative tracking-cost numerical difference from the same-pool OSQP reference
 was `1.75e-5`. This is a solver-consistency check, not an optimality bound. Its
 configured warm workflow finished `9.97x` to `12.95x` faster than the serial
 workflow, but first certification remained `3.07x` to `3.55x` slower. The
-prototype therefore remains `GATED HOLD` for an online-control claim; the next
-implementation milestone is fixed-page streaming with an equal-stop baseline.
+archived v4 prototype therefore remains `GATED HOLD` for an online-control
+claim. Fixed-page equal-stop execution is now implemented, but needs clean GPU
+evidence before that gate can be reevaluated; incremental schedule production
+and compilation remain the next architecture milestone.
 
 ## Legacy BNB Path
 
