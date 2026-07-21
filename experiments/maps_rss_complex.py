@@ -1338,9 +1338,9 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--quick", action="store_true")
     parser.add_argument("--screen-iterations", type=int)
     parser.add_argument("--polish-iterations", type=int)
-    parser.add_argument("--top-k", type=int, default=16)
+    parser.add_argument("--top-k", type=int, default=32)
     parser.add_argument("--max-families", type=int, default=1)
-    parser.add_argument("--min-valid-polish", type=int, default=8)
+    parser.add_argument("--min-valid-polish", type=int, default=16)
     parser.add_argument("--scout-count", type=int, default=2)
     parser.add_argument(
         "--method",
@@ -1403,7 +1403,7 @@ def main() -> None:
         screen_iterations=(
             args.screen_iterations
             if args.screen_iterations is not None
-            else 32
+            else 64
         ),
         family_iterations=64,
         polish_iterations=(

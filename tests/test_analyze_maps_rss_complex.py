@@ -1,11 +1,14 @@
 from __future__ import annotations
 
 import csv
+from dataclasses import asdict
 import json
 import math
 from pathlib import Path
 
 import pytest
+
+from primal_dual_ilqr.maps_rss import MapsConfig
 
 from experiments.analyze_maps_rss_complex import (
     AnalysisError,
@@ -43,7 +46,7 @@ def _row(
         "source_revision": "0123456789abcdef",
         "source_tree_dirty": False,
         "solver_config": json.dumps(
-            {"screen_iterations": 32, "polish_iterations": 800},
+            asdict(MapsConfig(screen_iterations=32, polish_iterations=800)),
             sort_keys=True,
         ),
         "top_k": 16,
@@ -298,8 +301,14 @@ def test_analysis_rejects_multiple_rows_and_pool_mismatch(tmp_path):
         },
         {"benchmark_schema_version": "maps-rss-complex-v3"},
         {"source_revision": "fedcba9876543210"},
-        {"solver_config": json.dumps({"screen_iterations": 16})},
-        {"top_k": 4},
+        {
+            "solver_config": json.dumps(
+                {
+                    **json.loads(str(candidate["solver_config"])),
+                    "polish_iterations": 400,
+                }
+            )
+        },
     )
     for updates in mismatches:
         mismatched = dict(candidate, **updates)

@@ -106,6 +106,29 @@ def _canonical_json(value: object, *, field: str) -> str:
     return json.dumps(parsed, sort_keys=True, separators=(",", ":"))
 
 
+def _common_solver_signature(row: Mapping[str, object]) -> tuple[object, ...]:
+    config = json.loads(_canonical_json(row["solver_config"], field="solver_config"))
+    fields = (
+        "rho_ladder",
+        "quantum",
+        "eps_abs",
+        "eps_rel",
+        "psd_tol",
+        "jitter_max",
+        "ruiz_iterations",
+        "polish_iterations",
+        "rho_balance",
+        "max_rho_migrations",
+        "original_tolerance",
+    )
+    try:
+        return tuple(json.dumps(config[field], sort_keys=True) for field in fields)
+    except KeyError as error:
+        raise AnalysisError(
+            f"solver_config is missing common field {error.args[0]!r}"
+        ) from error
+
+
 def _require_fields(row: Mapping[str, object], source: str) -> None:
     missing = [field for field in REQUIRED_FIELDS if not str(row.get(field, "")).strip()]
     if missing:
@@ -184,11 +207,7 @@ def _pool_signature(row: Mapping[str, object]) -> tuple[object, ...]:
         _parse_float(row["objective_offset"], field="objective_offset"),
         str(row["benchmark_schema_version"]).strip(),
         str(row["source_revision"]).strip(),
-        _canonical_json(row["solver_config"], field="solver_config"),
-        *(
-            _parse_int(row[field], field=field)
-            for field in RUN_CONFIG_INT_FIELDS
-        ),
+        *_common_solver_signature(row),
     )
     return dimensions + provenance
 
