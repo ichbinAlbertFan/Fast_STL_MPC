@@ -117,6 +117,7 @@ def solve_osqp_node(
     eps_abs: float = 1e-7,
     eps_rel: float = 1e-7,
     max_iterations: int = 100_000,
+    polishing: bool = True,
 ) -> tuple[MapsResult, OsqpNodeTiming]:
     """Solve one active-row MPC QP with independent sparse OSQP."""
     try:
@@ -136,7 +137,7 @@ def solve_osqp_node(
         eps_abs=eps_abs,
         eps_rel=eps_rel,
         max_iter=max_iterations,
-        polishing=True,
+        polishing=polishing,
         verbose=False,
     )
     setup_ms = 1e3 * (time.perf_counter() - setup_started)

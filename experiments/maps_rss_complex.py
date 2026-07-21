@@ -4,6 +4,7 @@ import argparse
 import csv
 from dataclasses import asdict, replace
 import hashlib
+from importlib import metadata
 import json
 from pathlib import Path
 import subprocess
@@ -433,7 +434,13 @@ SCENE_BUILDERS: dict[str, SceneBuilder] = {
 }
 
 ASSIGNMENT_COUNT_LIMIT = 1_000_000
-BENCHMARK_SCHEMA_VERSION = "maps-rss-complex-v2"
+BENCHMARK_SCHEMA_VERSION = "maps-rss-complex-v3"
+OSQP_REFERENCE_CONFIG = {
+    "eps_abs": 1e-7,
+    "eps_rel": 1e-7,
+    "max_iterations": 100_000,
+    "polishing": True,
+}
 
 
 def _hash_array(digest, name: str, value, dtype) -> None:
@@ -502,9 +509,6 @@ def _source_tree_dirty() -> bool:
                 "status",
                 "--porcelain",
                 "--untracked-files=normal",
-                "--",
-                "experiments",
-                "primal_dual_ilqr",
             ),
             cwd=ROOT,
             stderr=subprocess.DEVNULL,
@@ -514,6 +518,18 @@ def _source_tree_dirty() -> bool:
     except (OSError, subprocess.SubprocessError):
         return True
     return bool(output.strip())
+
+
+def _package_version(distribution: str) -> str:
+    try:
+        return metadata.version(distribution)
+    except metadata.PackageNotFoundError:
+        return "unavailable"
+
+
+def _jax_device_label() -> str:
+    device = jax.devices()[0]
+    return str(getattr(device, "device_kind", device))
 
 
 def _display_schedule(
@@ -630,7 +646,14 @@ def run_osqp_reference(
     osqp_status_values: list[int] = []
     osqp_status_text: list[str] = []
     for node in scene.nodes:
-        result, timing = solve_osqp_node(scene.base, node)
+        result, timing = solve_osqp_node(
+            scene.base,
+            node,
+            eps_abs=float(OSQP_REFERENCE_CONFIG["eps_abs"]),
+            eps_rel=float(OSQP_REFERENCE_CONFIG["eps_rel"]),
+            max_iterations=int(OSQP_REFERENCE_CONFIG["max_iterations"]),
+            polishing=bool(OSQP_REFERENCE_CONFIG["polishing"]),
+        )
         setup_ms += timing.setup_ms
         solve_ms += timing.solve_ms
         osqp_status_values.append(timing.status_val)
@@ -1000,8 +1023,8 @@ def run_complex_scene(
     run_exact_baseline: bool,
     run_osqp_baseline: bool = True,
     run_family_pipeline: bool = True,
-    max_families: int = 4,
-    min_valid_polish: int = 2,
+    max_families: int = 1,
+    min_valid_polish: int = 4,
 ) -> tuple[list[dict[str, object]], dict[str, MapsResult]]:
     raw: list[tuple[dict[str, object], MapsResult]] = []
     pool_reference_objective: float | None = None
@@ -1312,7 +1335,7 @@ def save_csv(path: Path, rows: Sequence[dict[str, object]]) -> None:
         dict.fromkeys(key for row in rows for key in row)
     )
     with path.open("w", newline="", encoding="ascii") as handle:
-        writer = csv.DictWriter(handle, fieldnames=fieldnames)
+        writer = csv.DictWriter(handle, fieldnames=fieldnames, lineterminator="\n")
         writer.writeheader()
         writer.writerows(rows)
 
@@ -1338,9 +1361,9 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--quick", action="store_true")
     parser.add_argument("--screen-iterations", type=int)
     parser.add_argument("--polish-iterations", type=int)
-    parser.add_argument("--top-k", type=int, default=32)
+    parser.add_argument("--top-k", type=int, default=4)
     parser.add_argument("--max-families", type=int, default=1)
-    parser.add_argument("--min-valid-polish", type=int, default=16)
+    parser.add_argument("--min-valid-polish", type=int, default=4)
     parser.add_argument("--scout-count", type=int, default=2)
     parser.add_argument(
         "--method",
@@ -1403,7 +1426,7 @@ def main() -> None:
         screen_iterations=(
             args.screen_iterations
             if args.screen_iterations is not None
-            else 64
+            else 16
         ),
         family_iterations=64,
         polish_iterations=(
@@ -1420,6 +1443,8 @@ def main() -> None:
     print(f"backend={jax.default_backend()} devices={jax.devices()}")
     for scene_name in scene_names:
         for seed in args.seeds:
+            revision_before = _source_revision()
+            dirty_before = _source_tree_dirty()
             scene = make_complex_scene(scene_name, T, batch_size, seed)
             run_all = args.method == "all"
             run_hybrid = args.method == "scout+family+polish"
@@ -1448,18 +1473,48 @@ def main() -> None:
                 max_families=args.max_families,
                 min_valid_polish=args.min_valid_polish,
             )
+            revision_after = _source_revision()
+            dirty_after = _source_tree_dirty()
             if args.method != "all":
                 rows = [row for row in rows if row["method"] == args.method]
                 results = {args.method: results[args.method]}
             for row in rows:
                 row["seed"] = seed
+                row["source_revision"] = revision_before
+                row["source_tree_dirty"] = (
+                    dirty_before
+                    or dirty_after
+                    or revision_before != revision_after
+                )
                 row["solver_config"] = json.dumps(
                     asdict(cfg), sort_keys=True, separators=(",", ":")
+                )
+                row["osqp_config"] = json.dumps(
+                    OSQP_REFERENCE_CONFIG,
+                    sort_keys=True,
+                    separators=(",", ":"),
                 )
                 row["top_k"] = args.top_k
                 row["max_families"] = args.max_families
                 row["min_valid_polish"] = args.min_valid_polish
                 row["scout_count_config"] = args.scout_count
+                row["backend"] = (
+                    "osqp-cpu"
+                    if row["method"] == "osqp-pool-reference"
+                    else jax.default_backend()
+                )
+                row["device_kind"] = (
+                    "CPU via OSQP"
+                    if row["method"] == "osqp-pool-reference"
+                    else _jax_device_label()
+                )
+                row["jax_backend"] = jax.default_backend()
+                row["jax_device_kind"] = _jax_device_label()
+                row["jax_version"] = jax.__version__
+                row["numpy_version"] = np.__version__
+                row["scipy_version"] = _package_version("scipy")
+                row["osqp_version"] = _package_version("osqp")
+                row["python_version"] = sys.version.split()[0]
                 row["timing_isolated"] = _timing_is_isolated(
                     args.method,
                     str(row["method"]),

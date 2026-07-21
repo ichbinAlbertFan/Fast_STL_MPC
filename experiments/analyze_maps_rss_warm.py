@@ -20,7 +20,7 @@ import matplotlib.pyplot as plt
 import numpy as np
 
 
-SCHEMA_VERSION = "maps-rss-warm-v1"
+SCHEMA_VERSION = "maps-rss-warm-v2"
 FAMILY_METHOD = "family+polish"
 SERIAL_METHOD = "serial-active-gram"
 METHODS = (FAMILY_METHOD, SERIAL_METHOD)
@@ -54,6 +54,10 @@ REQUIRED_FIELDS = (
     "backend",
     "device",
     "jax_version",
+    "numpy_version",
+    "scipy_version",
+    "osqp_version",
+    "python_version",
 )
 
 
@@ -135,6 +139,10 @@ def _provenance_signature(row: Mapping[str, object]) -> tuple[str, ...]:
         str(row["backend"]).strip(),
         str(row["device"]).strip(),
         str(row["jax_version"]).strip(),
+        str(row["numpy_version"]).strip(),
+        str(row["scipy_version"]).strip(),
+        str(row["osqp_version"]).strip(),
+        str(row["python_version"]).strip(),
     )
 
 
@@ -460,7 +468,7 @@ def write_csv(path: Path, rows: Sequence[Mapping[str, object]]) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     fieldnames = list(dict.fromkeys(field for row in rows for field in row))
     with path.open("w", newline="", encoding="utf-8") as handle:
-        writer = csv.DictWriter(handle, fieldnames=fieldnames)
+        writer = csv.DictWriter(handle, fieldnames=fieldnames, lineterminator="\n")
         writer.writeheader()
         writer.writerows(rows)
 

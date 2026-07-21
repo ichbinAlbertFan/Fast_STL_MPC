@@ -12,6 +12,7 @@ from experiments.maps_rss_complex import (
     SCENE_BUILDERS,
     _enrich_summary,
     _print_aggregate,
+    _source_tree_dirty,
     _timing_is_isolated,
     _validated_indices,
     make_complex_scene,
@@ -114,6 +115,33 @@ def test_complex_scout_selection_preserves_route_or_target_diversity():
 
     assert len(selected) == 4
     assert len(keys) == 4
+
+
+def test_polish_ranking_preserves_raw_score_order():
+    scores = np.asarray([0.3, np.inf, 0.1, 0.2, 0.4])
+
+    assert mvp._ranked_top_k_indices(scores, 3) == [2, 3, 0]
+
+
+def test_source_tree_provenance_checks_the_whole_repository(monkeypatch):
+    captured: dict[str, object] = {}
+
+    def fake_check_output(command, **kwargs):
+        captured["command"] = command
+        captured["kwargs"] = kwargs
+        return ""
+
+    monkeypatch.setattr(
+        complex_benchmark.subprocess, "check_output", fake_check_output
+    )
+
+    assert not _source_tree_dirty()
+    assert captured["command"] == (
+        "git",
+        "status",
+        "--porcelain",
+        "--untracked-files=normal",
+    )
 
 
 def test_failed_seed_aggregate_uses_only_finite_first_valid_times(capsys):
@@ -245,7 +273,13 @@ def test_osqp_pool_solves_all_then_obeys_validation_budget(monkeypatch):
     objectives = (3.0, 1.0, 4.0, 2.0)
     events: list[tuple[str, int]] = []
 
-    def fake_solve(_base, _node):
+    def fake_solve(_base, _node, **config):
+        assert config == {
+            "eps_abs": 1e-7,
+            "eps_rel": 1e-7,
+            "max_iterations": 100_000,
+            "polishing": True,
+        }
         index = sum(kind == "solve" for kind, _ in events)
         events.append(("solve", index))
         return (

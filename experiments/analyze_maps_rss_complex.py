@@ -21,6 +21,9 @@ import numpy as np
 
 REFERENCE_METHOD = "osqp-pool-reference"
 SERIAL_METHOD = "serial-active-gram"
+FAMILY_METHOD = "family+polish"
+METHODS = (REFERENCE_METHOD, SERIAL_METHOD, FAMILY_METHOD)
+SCHEMA_VERSION = "maps-rss-complex-v3"
 TIME_FIELDS = (
     "precompiled_first_valid_ms",
     "precompiled_pipeline_ms",
@@ -47,6 +50,13 @@ POOL_PROVENANCE_FIELDS = (
     "source_revision",
 )
 RUN_CONFIG_INT_FIELDS = ("top_k", "max_families", "min_valid_polish")
+ENVIRONMENT_FIELDS = (
+    "jax_version",
+    "numpy_version",
+    "scipy_version",
+    "osqp_version",
+    "python_version",
+)
 REQUIRED_FIELDS = (
     "scene",
     "seed",
@@ -57,8 +67,17 @@ REQUIRED_FIELDS = (
     "tracking_objective",
     *POOL_PROVENANCE_FIELDS,
     "solver_config",
+    "osqp_config",
     *RUN_CONFIG_INT_FIELDS,
+    "scout_count_config",
+    "backend",
+    "device_kind",
+    "jax_backend",
+    "jax_device_kind",
+    *ENVIRONMENT_FIELDS,
     "source_tree_dirty",
+    "validated_count",
+    "validation_audit_failures",
     "stl_robustness",
     "certified_clearance_lb",
     *TIME_FIELDS,
@@ -107,26 +126,7 @@ def _canonical_json(value: object, *, field: str) -> str:
 
 
 def _common_solver_signature(row: Mapping[str, object]) -> tuple[object, ...]:
-    config = json.loads(_canonical_json(row["solver_config"], field="solver_config"))
-    fields = (
-        "rho_ladder",
-        "quantum",
-        "eps_abs",
-        "eps_rel",
-        "psd_tol",
-        "jitter_max",
-        "ruiz_iterations",
-        "polish_iterations",
-        "rho_balance",
-        "max_rho_migrations",
-        "original_tolerance",
-    )
-    try:
-        return tuple(json.dumps(config[field], sort_keys=True) for field in fields)
-    except KeyError as error:
-        raise AnalysisError(
-            f"solver_config is missing common field {error.args[0]!r}"
-        ) from error
+    return (_canonical_json(row["solver_config"], field="solver_config"),)
 
 
 def _require_fields(row: Mapping[str, object], source: str) -> None:
@@ -136,6 +136,11 @@ def _require_fields(row: Mapping[str, object], source: str) -> None:
 
 
 def _validate_objective_metadata(row: Mapping[str, object], source: str) -> None:
+    if str(row["benchmark_schema_version"]).strip() != SCHEMA_VERSION:
+        raise AnalysisError(
+            f"{source} uses unsupported benchmark schema "
+            f"{row['benchmark_schema_version']!r}; expected {SCHEMA_VERSION!r}"
+        )
     objective = _parse_float(row["objective"], field="objective")
     offset = _parse_float(row["objective_offset"], field="objective_offset")
     tracking = _parse_float(row["tracking_objective"], field="tracking_objective")
@@ -159,6 +164,39 @@ def _validate_objective_metadata(row: Mapping[str, object], source: str) -> None
         character not in "0123456789abcdef" for character in revision
     ):
         raise AnalysisError(f"{source} has an invalid source_revision")
+
+    method = str(row["method"]).strip()
+    backend = str(row["backend"]).strip()
+    device = str(row["device_kind"]).strip()
+    jax_backend = str(row["jax_backend"]).strip()
+    jax_device = str(row["jax_device_kind"]).strip()
+    if method == REFERENCE_METHOD:
+        if backend != "osqp-cpu" or device != "CPU via OSQP":
+            raise AnalysisError(f"{source} has invalid OSQP execution metadata")
+    elif backend != jax_backend or device != jax_device:
+        raise AnalysisError(f"{source} has inconsistent JAX execution metadata")
+
+
+def _validate_success_metadata(row: Mapping[str, object], source: str) -> None:
+    success = _parse_bool(row["run_success"], field="run_success")
+    validated = _parse_int(row["validated_count"], field="validated_count")
+    audit_failures = _parse_int(
+        row["validation_audit_failures"], field="validation_audit_failures"
+    )
+    if audit_failures != 0:
+        raise AnalysisError(f"{source} has validation_audit_failures={audit_failures}")
+    if success != (validated > 0):
+        raise AnalysisError(
+            f"{source} has inconsistent run_success and validated_count"
+        )
+    if not success:
+        return
+    for field in TIME_FIELDS:
+        if _finite_positive(row[field], field=field) is None:
+            raise AnalysisError(f"{source} requires a finite positive {field}")
+    for field in ("stl_robustness", "certified_clearance_lb"):
+        if not np.isfinite(_parse_float(row[field], field=field)):
+            raise AnalysisError(f"{source} requires a finite {field}")
 
 
 def load_isolated_rows(
@@ -208,8 +246,34 @@ def _pool_signature(row: Mapping[str, object]) -> tuple[object, ...]:
         str(row["benchmark_schema_version"]).strip(),
         str(row["source_revision"]).strip(),
         *_common_solver_signature(row),
+        _canonical_json(row["osqp_config"], field="osqp_config"),
+        *(
+            _parse_int(row[field], field=field)
+            for field in (*RUN_CONFIG_INT_FIELDS, "scout_count_config")
+        ),
+        *(str(row[field]).strip() for field in ENVIRONMENT_FIELDS),
+        str(row["jax_backend"]).strip(),
+        str(row["jax_device_kind"]).strip(),
     )
     return dimensions + provenance
+
+
+def _cohort_signature(row: Mapping[str, object]) -> tuple[object, ...]:
+    return (
+        _parse_int(row["T"], field="T"),
+        _parse_int(row["B"], field="B"),
+        str(row["benchmark_schema_version"]).strip(),
+        str(row["source_revision"]).strip(),
+        *_common_solver_signature(row),
+        _canonical_json(row["osqp_config"], field="osqp_config"),
+        *(
+            _parse_int(row[field], field=field)
+            for field in (*RUN_CONFIG_INT_FIELDS, "scout_count_config")
+        ),
+        *(str(row[field]).strip() for field in ENVIRONMENT_FIELDS),
+        str(row["jax_backend"]).strip(),
+        str(row["jax_device_kind"]).strip(),
+    )
 
 
 def _run_key(row: Mapping[str, object]) -> tuple[str, int, str]:
@@ -253,7 +317,11 @@ def _validate_reference(row: Mapping[str, object]) -> None:
             raise AnalysisError(f"{label} requires a finite positive {field}")
 
 
-def analyze_rows(rows: Sequence[Mapping[str, object]]) -> list[dict[str, object]]:
+def analyze_rows(
+    rows: Sequence[Mapping[str, object]],
+    *,
+    required_methods: Sequence[str] = METHODS,
+) -> list[dict[str, object]]:
     """Validate isolated runs and attach reference-relative metrics."""
     if not rows:
         raise AnalysisError("at least one isolated row is required")
@@ -263,6 +331,7 @@ def analyze_rows(rows: Sequence[Mapping[str, object]]) -> list[dict[str, object]
         source_label = str(row.get("source_csv", "input row"))
         _require_fields(row, source_label)
         _validate_objective_metadata(row, source_label)
+        _validate_success_metadata(row, source_label)
         if not _parse_bool(row["timing_isolated"], field="timing_isolated"):
             raise AnalysisError(
                 f"{row.get('source_csv', 'input row')} is not an isolated timing run"
@@ -275,6 +344,32 @@ def analyze_rows(rows: Sequence[Mapping[str, object]]) -> list[dict[str, object]
             )
         indexed[key] = row
 
+    expected_methods = set(required_methods)
+    if expected_methods != set(METHODS):
+        raise AnalysisError(
+            "required_methods must contain exactly the formal benchmark methods"
+        )
+    scene_seeds = {(scene, seed) for scene, seed, _ in indexed}
+    for scene, seed in sorted(scene_seeds):
+        observed = {
+            method
+            for row_scene, row_seed, method in indexed
+            if row_scene == scene and row_seed == seed
+        }
+        if observed != expected_methods:
+            missing = sorted(expected_methods - observed)
+            extra = sorted(observed - expected_methods)
+            raise AnalysisError(
+                "incomplete method matrix for "
+                f"(scene={scene}, seed={seed}); missing={missing}, extra={extra}"
+            )
+
+    cohort_signatures = {_cohort_signature(row) for row in indexed.values()}
+    if len(cohort_signatures) != 1:
+        raise AnalysisError(
+            "provenance/configuration mismatch across benchmark cohort"
+        )
+
     references: dict[tuple[str, int], Mapping[str, object]] = {}
     serial_references: dict[tuple[str, int], Mapping[str, object]] = {}
     for (scene, seed, method), row in indexed.items():
@@ -284,7 +379,6 @@ def analyze_rows(rows: Sequence[Mapping[str, object]]) -> list[dict[str, object]
         elif method == SERIAL_METHOD:
             serial_references[(scene, seed)] = row
 
-    scene_seeds = {(scene, seed) for scene, seed, _ in indexed}
     missing = sorted(scene_seed for scene_seed in scene_seeds if scene_seed not in references)
     if missing:
         labels = ", ".join(f"({scene}, seed={seed})" for scene, seed in missing)
@@ -472,7 +566,7 @@ def write_csv(path: Path, rows: Sequence[Mapping[str, object]]) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     fieldnames = list(dict.fromkeys(field for row in rows for field in row))
     with path.open("w", newline="", encoding="utf-8") as handle:
-        writer = csv.DictWriter(handle, fieldnames=fieldnames)
+        writer = csv.DictWriter(handle, fieldnames=fieldnames, lineterminator="\n")
         writer.writeheader()
         writer.writerows(rows)
 

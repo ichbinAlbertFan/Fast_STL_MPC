@@ -26,7 +26,7 @@ from experiments.maps_rss_warm_runtime import (
 from primal_dual_ilqr.maps_rss import MapsConfig
 
 
-WARM_BENCHMARK_SCHEMA_VERSION = "maps-rss-warm-v1"
+WARM_BENCHMARK_SCHEMA_VERSION = "maps-rss-warm-v2"
 WARM_CSV_FIELDS = (
     "benchmark_schema_version",
     "scene",
@@ -57,6 +57,10 @@ WARM_CSV_FIELDS = (
     "backend",
     "device",
     "jax_version",
+    "numpy_version",
+    "scipy_version",
+    "osqp_version",
+    "python_version",
 )
 
 
@@ -130,6 +134,10 @@ def build_csv_rows(
                 "backend": backend,
                 "device": device,
                 "jax_version": jax.__version__,
+                "numpy_version": np.__version__,
+                "scipy_version": complex_benchmark._package_version("scipy"),
+                "osqp_version": complex_benchmark._package_version("osqp"),
+                "python_version": sys.version.split()[0],
             }
         )
     return rows
@@ -140,7 +148,9 @@ def write_csv(path: Path, rows: Sequence[Mapping[str, object]]) -> None:
         raise ValueError("cannot write an empty warm benchmark CSV")
     path.parent.mkdir(parents=True, exist_ok=True)
     with path.open("w", newline="", encoding="utf-8") as handle:
-        writer = csv.DictWriter(handle, fieldnames=WARM_CSV_FIELDS)
+        writer = csv.DictWriter(
+            handle, fieldnames=WARM_CSV_FIELDS, lineterminator="\n"
+        )
         writer.writeheader()
         writer.writerows(rows)
 
@@ -164,10 +174,10 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
     parser.add_argument("--seed", type=int, default=7)
     parser.add_argument("--repeats", type=int, default=10)
     parser.add_argument("--warmups", type=int, default=1)
-    parser.add_argument("--top-k", type=int, default=32)
+    parser.add_argument("--top-k", type=int, default=4)
     parser.add_argument("--max-families", type=int, default=1)
-    parser.add_argument("--min-valid", type=int, default=16)
-    parser.add_argument("--screen-iterations", type=int, default=64)
+    parser.add_argument("--min-valid", type=int, default=4)
+    parser.add_argument("--screen-iterations", type=int, default=16)
     parser.add_argument("--polish-iterations", type=int, default=800)
     parser.add_argument("--output-csv", type=Path, required=True)
     return parser.parse_args(argv)

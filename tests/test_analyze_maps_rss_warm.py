@@ -72,6 +72,10 @@ def _row(
         "backend": "gpu",
         "device": "NVIDIA GeForce RTX 4060 Laptop GPU",
         "jax_version": "0.5.3",
+        "numpy_version": "2.1.0",
+        "scipy_version": "1.14.0",
+        "osqp_version": "1.0.4",
+        "python_version": "3.12.0",
     }
     if source_csv is not None:
         row["source_csv"] = source_csv

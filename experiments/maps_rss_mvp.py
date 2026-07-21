@@ -1145,6 +1145,17 @@ def _diverse_top_k_indices(
     return selected
 
 
+def _ranked_top_k_indices(score: np.ndarray, top_k: int) -> list[int]:
+    """Return the best finite scores without changing objective rank order."""
+    if top_k <= 0:
+        raise ValueError("top_k must be positive")
+    return [
+        int(index)
+        for index in np.argsort(score, kind="stable")
+        if np.isfinite(score[index])
+    ][:top_k]
+
+
 def run_family_polish(
     scene: Scene,
     cfg: MapsConfig,
@@ -1173,8 +1184,8 @@ def run_family_polish(
         residual_weight=cfg.screen_residual_weight,
     )
     finite = np.isfinite(score)
-    selected = _diverse_top_k_indices(
-        scene, np.where(finite, score, np.inf), min(top_k, len(scene.nodes))
+    selected = _ranked_top_k_indices(
+        np.where(finite, score, np.inf), min(top_k, len(scene.nodes))
     )
 
     polish_envelope_ms = 1e3 * (time.perf_counter() - selection_started)
@@ -1471,7 +1482,9 @@ def print_table(rows: Sequence[dict[str, object]]) -> None:
 def save_csv(path: Path, rows: Sequence[dict[str, object]]) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     with path.open("w", newline="", encoding="ascii") as handle:
-        writer = csv.DictWriter(handle, fieldnames=RESULT_COLUMNS)
+        writer = csv.DictWriter(
+            handle, fieldnames=RESULT_COLUMNS, lineterminator="\n"
+        )
         writer.writeheader()
         writer.writerows(rows)
 

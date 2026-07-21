@@ -3,7 +3,6 @@ from __future__ import annotations
 import csv
 from dataclasses import asdict
 import json
-import math
 from pathlib import Path
 
 import pytest
@@ -42,16 +41,41 @@ def _row(
         "objective_offset": objective_offset,
         "tracking_objective": objective + objective_offset,
         "candidate_pool_hash": "a" * 64,
-        "benchmark_schema_version": "maps-rss-complex-v2",
+        "benchmark_schema_version": "maps-rss-complex-v3",
         "source_revision": "0123456789abcdef",
         "source_tree_dirty": False,
+        "validated_count": 1,
+        "validation_audit_failures": 0,
         "solver_config": json.dumps(
             asdict(MapsConfig(screen_iterations=32, polish_iterations=800)),
+            sort_keys=True,
+        ),
+        "osqp_config": json.dumps(
+            {
+                "eps_abs": 1e-7,
+                "eps_rel": 1e-7,
+                "max_iterations": 100_000,
+                "polishing": True,
+            },
             sort_keys=True,
         ),
         "top_k": 16,
         "max_families": 1,
         "min_valid_polish": 8,
+        "scout_count_config": 0,
+        "backend": "osqp-cpu" if method == "osqp-pool-reference" else "gpu",
+        "device_kind": (
+            "CPU via OSQP"
+            if method == "osqp-pool-reference"
+            else "Test GPU"
+        ),
+        "jax_backend": "gpu",
+        "jax_device_kind": "Test GPU",
+        "jax_version": "0.7.2",
+        "numpy_version": "2.4.1",
+        "scipy_version": "1.16.3",
+        "osqp_version": "1.0.4",
+        "python_version": "3.12.0",
         "stl_robustness": robustness,
         "certified_clearance_lb": clearance,
         "precompiled_first_valid_ms": first_valid_ms,
@@ -102,9 +126,11 @@ def test_analysis_recomputes_reference_metrics_and_aggregate(tmp_path):
             robustness=0.3 if seed == 1 else 0.25,
             clearance=0.12 if seed == 1 else 0.08,
         )
+        serial = dict(candidate, method="serial-active-gram")
         _write_single(tmp_path / f"reference_{seed}.csv", reference)
+        _write_single(tmp_path / f"serial_{seed}.csv", serial)
         _write_single(tmp_path / f"candidate_{seed}.csv", candidate)
-        rows.extend((reference, candidate))
+        rows.extend((reference, serial, candidate))
 
     loaded = load_isolated_rows(tmp_path)
     analyzed = analyze_rows(loaded)
@@ -136,7 +162,7 @@ def test_analysis_recomputes_reference_metrics_and_aggregate(tmp_path):
         2.0,
     ]
     assert all(
-        math.isnan(float(row["speedup_precompiled_first_valid_vs_serial"]))
+        row["speedup_precompiled_first_valid_vs_serial"] == 1.0
         for row in candidates
     )
 
@@ -173,12 +199,9 @@ def test_analysis_recomputes_reference_metrics_and_aggregate(tmp_path):
     assert candidate_aggregate["median_speedup_cold_start"] == 2.0
     assert candidate_aggregate["median_observed_pipeline_wall_ms"] == 30.0
     assert candidate_aggregate["median_speedup_observed_pipeline_wall"] == 2.0
-    assert math.isnan(
-        float(
-            candidate_aggregate[
-                "median_speedup_precompiled_first_valid_vs_serial"
-            ]
-        )
+    assert (
+        candidate_aggregate["median_speedup_precompiled_first_valid_vs_serial"]
+        == 1.0
     )
 
 
@@ -236,6 +259,66 @@ def test_analysis_adds_serial_relative_speedups():
     )
 
 
+def test_analysis_requires_complete_method_matrix_and_one_cohort_protocol():
+    reference = _row(
+        "osqp-pool-reference",
+        7,
+        objective=100.0,
+        first_valid_ms=12.0,
+        pipeline_ms=30.0,
+        cold_ms=50.0,
+    )
+    family = _row(
+        "family+polish",
+        7,
+        objective=101.0,
+        first_valid_ms=6.0,
+        pipeline_ms=20.0,
+        cold_ms=40.0,
+    )
+    with pytest.raises(AnalysisError, match="incomplete method matrix"):
+        analyze_rows((reference, family))
+
+    rows: list[dict[str, object]] = []
+    for seed in (7, 8):
+        seed_reference = dict(reference, seed=seed)
+        seed_family = dict(family, seed=seed)
+        seed_serial = dict(seed_family, method="serial-active-gram")
+        if seed == 8:
+            seed_reference["top_k"] = 8
+            seed_family["top_k"] = 8
+            seed_serial["top_k"] = 8
+        rows.extend((seed_reference, seed_serial, seed_family))
+    with pytest.raises(AnalysisError, match="benchmark cohort"):
+        analyze_rows(rows)
+
+
+def test_analysis_rejects_invalid_execution_or_certificate_metadata():
+    reference = _row(
+        "osqp-pool-reference",
+        7,
+        objective=100.0,
+        first_valid_ms=12.0,
+        pipeline_ms=30.0,
+        cold_ms=50.0,
+    )
+    family = _row(
+        "family+polish",
+        7,
+        objective=101.0,
+        first_valid_ms=6.0,
+        pipeline_ms=20.0,
+        cold_ms=40.0,
+    )
+
+    with pytest.raises(AnalysisError, match="inconsistent JAX execution"):
+        analyze_rows((reference, dict(family, backend="cpu")))
+    with pytest.raises(AnalysisError, match="validation_audit_failures"):
+        analyze_rows((reference, dict(family, validation_audit_failures=1)))
+    with pytest.raises(AnalysisError, match="run_success and validated_count"):
+        analyze_rows((reference, dict(family, validated_count=0)))
+
+
 def test_analysis_rejects_nonisolated_duplicates_and_incomplete_reference():
     reference = _row(
         "osqp-pool-reference",
@@ -253,6 +336,7 @@ def test_analysis_rejects_nonisolated_duplicates_and_incomplete_reference():
         pipeline_ms=10.0,
         cold_ms=20.0,
     )
+    serial = dict(candidate, method="serial-active-gram")
 
     with pytest.raises(AnalysisError, match="duplicate isolated result"):
         analyze_rows((reference, candidate, dict(candidate)))
@@ -263,7 +347,7 @@ def test_analysis_rejects_nonisolated_duplicates_and_incomplete_reference():
 
     incomplete = dict(reference, pool_reference_complete=False)
     with pytest.raises(AnalysisError, match="did not completely classify"):
-        analyze_rows((incomplete, candidate))
+        analyze_rows((incomplete, serial, candidate))
 
 
 def test_analysis_rejects_multiple_rows_and_pool_mismatch(tmp_path):
@@ -283,6 +367,7 @@ def test_analysis_rejects_multiple_rows_and_pool_mismatch(tmp_path):
         pipeline_ms=10.0,
         cold_ms=20.0,
     )
+    serial = dict(candidate, method="serial-active-gram")
     _write_single(tmp_path / "reference.csv", reference)
     path = tmp_path / "candidate.csv"
     with path.open("w", newline="", encoding="utf-8") as handle:
@@ -299,7 +384,7 @@ def test_analysis_rejects_multiple_rows_and_pool_mismatch(tmp_path):
             "objective_offset": 301.0,
             "tracking_objective": float(candidate["objective"]) + 301.0,
         },
-        {"benchmark_schema_version": "maps-rss-complex-v3"},
+        {"benchmark_schema_version": "maps-rss-complex-v4"},
         {"source_revision": "fedcba9876543210"},
         {
             "solver_config": json.dumps(
@@ -309,11 +394,28 @@ def test_analysis_rejects_multiple_rows_and_pool_mismatch(tmp_path):
                 }
             )
         },
+        {"top_k": 8},
+        {"scout_count_config": 2},
+        {"jax_version": "0.8.0"},
+        {
+            "osqp_config": json.dumps(
+                {
+                    **json.loads(str(candidate["osqp_config"])),
+                    "eps_abs": 1e-6,
+                }
+            )
+        },
     )
     for updates in mismatches:
         mismatched = dict(candidate, **updates)
-        with pytest.raises(AnalysisError, match="candidate pool mismatch"):
-            analyze_rows((reference, mismatched))
+        with pytest.raises(
+            AnalysisError,
+            match=(
+                "candidate pool mismatch|benchmark cohort|"
+                "unsupported benchmark schema"
+            ),
+        ):
+            analyze_rows((reference, serial, mismatched))
 
 
 def test_analysis_rejects_inconsistent_objective_or_provenance_metadata():
@@ -370,7 +472,9 @@ def test_cli_writes_combined_aggregate_and_png(tmp_path):
         pipeline_ms=10.0,
         cold_ms=20.0,
     )
+    serial = dict(candidate, method="serial-active-gram")
     _write_single(input_dir / "reference.csv", reference)
+    _write_single(input_dir / "serial.csv", serial)
     _write_single(input_dir / "candidate.csv", candidate)
     combined = tmp_path / "combined.csv"
     aggregate = tmp_path / "aggregate.csv"
@@ -387,7 +491,7 @@ def test_cli_writes_combined_aggregate_and_png(tmp_path):
             str(plot),
         )
     ) == 0
-    assert len(list(csv.DictReader(combined.open(encoding="utf-8")))) == 2
-    assert len(list(csv.DictReader(aggregate.open(encoding="utf-8")))) == 2
+    assert len(list(csv.DictReader(combined.open(encoding="utf-8")))) == 3
+    assert len(list(csv.DictReader(aggregate.open(encoding="utf-8")))) == 3
     assert plot.read_bytes().startswith(b"\x89PNG\r\n\x1a\n")
     assert plot.stat().st_size > 10_000

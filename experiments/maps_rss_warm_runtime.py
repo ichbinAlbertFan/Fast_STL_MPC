@@ -235,8 +235,8 @@ class WarmFamilyPolishRuntime(_WarmRuntime):
         cfg: MapsConfig,
         *,
         top_k: int = 4,
-        max_families: int = 4,
-        min_valid: int = 2,
+        max_families: int = 1,
+        min_valid: int = 4,
     ):
         if top_k <= 0 or max_families <= 0 or min_valid <= 0:
             raise ValueError("top_k, max_families, and min_valid must be positive")
@@ -335,8 +335,7 @@ class WarmFamilyPolishRuntime(_WarmRuntime):
             host_family_result,
             residual_weight=self.cfg.screen_residual_weight,
         )
-        selected = mvp._diverse_top_k_indices(
-            scene,
+        selected = mvp._ranked_top_k_indices(
             np.where(np.isfinite(score), score, np.inf),
             min(self.top_k, len(scene.nodes)),
         )
