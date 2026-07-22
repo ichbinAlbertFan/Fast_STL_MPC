@@ -442,44 +442,73 @@ claims require five repeats and multiple seeds. Pair-level hashes and the
 explicit search-structure flags are in
 `exact_gpu_stl_complex_results_2026-07-22.csv`.
 
-## Publication Gaps
+### Core end-to-end GPU speedup checkpoint
 
-The implementation is now a credible exact-solver prototype, but it is not yet
-a complete paper result. Remaining work is:
+A clean current-revision cohort at `1bf6e75` reran the difficult cases with five
+warm repetitions per backend. The comparison is search-matched rather than
+merely configuration-matched: every CPU/CUDA repetition has the same status,
+event assignment, task complexity, certificate fingerprints, all 73 integer or
+boolean search counters, and the complete discrete structure of the anytime
+trace. Floating-point bound values and timings are excluded from the search
+signature. Both backends use mixed FP32 probe candidates followed by the same
+FP64 bound and certificate verification; exact primal acceptance and pruning
+remain FP64 validated.
 
-1. Validate the redesigned execution before making a speedup claim. Adaptive
-   frontier waves, deferred child admission, aggregated probe transfers,
-   verified mixed precision, and heterogeneous exact-refinement batches are now
-   implemented. The first clean paired study predates these changes and is
-   slower on CUDA. Page/wave/admission, precision, and horizon scaling must be
-   rerun across scenes, seeds, horizons, and node budgets on the available
-   consumer GPU and on hardware with stronger FP64. The current single-scene
-   five-repeat result is close to parity but remains 7.8% slower on CUDA.
-   Keeping more frontier selection state on device remains a later option if
-   Host search is still dominant after the scaling study.
-2. Run the implemented exhaustive OSQP, MAPS heuristic, eager/lazy,
-   strong-branch, violation-branch, and route-screen comparisons at publication
-   scale. A commercial MIQP solver and deeper propagation/certificate/no-good/
-   shared-factor ablations remain outstanding.
-3. Scale the solved cases beyond `T=20`. The five-event `weaving_patrol` is
-   dynamically infeasible at `T=20`; at `T=48` the route screen now supplies a
-   continuously validated incumbent within 64 nodes, but the remaining optimality
-   gap is large. Lower-bound/search scaling, rather than incumbent discovery, is
-   now the limiting issue on that stress case.
-4. Measure heterogeneous exact-refinement batching and verified mixed
-   refinement by cohort size. FP32 candidate generation, FP64 primal/bound
-   validation, rejection-reason accounting, and lane-local FP64 recovery are
-   implemented. The first clean CUDA ablation shows that four accepted lanes do
-   not amortize five recoveries at a 900-iteration FP32 budget, and a 448-step
-   cap also failed to improve CUDA time. Device-batched FP64 exact-Gram/factor
-   setup, compact prepared rows, and specialized certificate batches are now the
-   successful default path. The next Host-side target is certificate-core replay,
-   but it should be changed only after profiling across scenes; deeper
-   mixed-precision portfolios are not currently justified.
-5. Decide whether the paper claims sampled-time exactness only or adds a separate
-   exact segment-corridor formulation. Continuous validation alone is a safety
-   gate, not completeness for all continuous-time collision-free trajectories.
-6. Add an environment lockfile. Repeated-run aggregation and provenance-checked
-   statistical tables are implemented. Their configuration keys now separate
-   frontier wave, device batch, child admission, prepared rows, and precision
-   modes, but the final multi-scene clean evidence is not yet complete.
+| scene | horizon | logical groups / options | CPU wall median (s) | CUDA wall median (s) | wall speedup | probe speedup |
+|---|---:|---:|---:|---:|---:|---:|
+| `multi_task_merge` | 48 | 151 / 696 | 12.685 | 8.312 | **1.53x** | **3.96x** |
+| `weaving_patrol` | 48 | 152 / 632 | 12.101 | 6.628 | **1.83x** | **4.23x** |
+| `weaving_patrol` | 64 | 200 / 831 | 18.960 | 8.446 | **2.24x** | **5.92x** |
+
+All 15 CPU/CUDA repetition pairs stopped at the same 64-node limit and retained
+a continuously validated incumbent. For `T=64`, the paired wall-speedup range
+was `2.13x--2.31x`. Its CPU and CUDA upper bounds differ by `1.88e-12` and the
+lower bounds by `3.21e-6`; these small FP64 ordering differences changed no
+discrete search decision. The larger horizon therefore demonstrates an actual
+accelerator crossover: more stage-local exact-QP work is amortized by the same
+bounded Host search, without increasing the node budget or admitting extra
+branches.
+
+This is the current core project claim: an exact categorical STL branch-and-bound
+solver achieves reproducible end-to-end GPU acceleration on nontrivial temporal
+logic scenes, reaching `2.24x` on an RTX 4060 Laptop GPU at `T=64`. It is not a
+claim of solving the full tree to global optimality within 64 nodes, and it is
+not a comparison against a commercial MIP solver. The exact medians, ranges,
+search-signature hashes, configuration hashes, and raw JSON hashes are recorded
+in `exact_gpu_stl_core_speedup_results_2026-07-23.csv`.
+
+## Core Project Gaps
+
+The implementation is now a credible exact GPU-solver prototype with a positive
+end-to-end result. Remaining core engineering work is:
+
+1. Reduce repeated-solve setup cost. At `T=64`, CUDA probe work is almost `6x`
+   faster but CUDA setup still takes `3.91s` versus `1.66s` on CPU. A prepared
+   problem/session should retain the immutable STL row basis, normalized masks,
+   envelope metric, factor templates, and compiled kernels across MPC calls,
+   while rebuilding root reachability, route seeds, search state, and every
+   object that depends on the new initial condition or linear objective.
+2. Improve proof progress, not only node throughput. The difficult `T=48` and
+   `T=64` runs find continuously valid incumbents immediately but stop at 64
+   nodes with large gaps. Stronger exact domain propagation, conflict reuse
+   inside one solve, and better lower bounds are needed before these stress
+   scenes can routinely close to a small optimality gap.
+3. Exercise numerical backpressure on genuinely difficult cohorts. The current
+   speedup runs have no parked nodes or FP64 recovery, so adaptive admission is
+   exact but not yet performance-validated. Wider or tighter scenes should show
+   whether lane compaction and conservative admission prevent unconverged nodes
+   from flooding the frontier.
+4. Keep reducing Host orchestration only when it affects wall time. Fixed-shape
+   polish batching, prepared rows, specialized certificate batches, and
+   macro-wave probe dispatch are successful defaults. Full-result and recovery
+   lanes can still be compacted across pages, but prior selected-lane
+   materialization batching was neutral and should not be retained without a
+   measurable paired improvement.
+5. Extend the exact fragment only where it strengthens useful STL control
+   problems. General nested until/negation, trigger-response templates, and
+   general polytope obstacle unions remain unsupported; each addition must keep
+   a complete categorical partition and independently verifiable FP64 bounds.
+6. The solver is exact for the sampled-time fragment. Continuous obstacle
+   validation is currently an incumbent safety gate, not a complete
+   continuous-time feasible-set formulation. An exact segment-corridor model is
+   a separate core extension if continuous-time completeness becomes a goal.
