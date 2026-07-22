@@ -144,6 +144,7 @@ def test_worker_parses_independent_wave_and_batch_controls(tmp_path: Path):
             "32",
             "--child-admission-budget",
             "3",
+            "--no-prepared-node-rows",
             "--mixed-precision-probes",
             "--mixed-precision-polish",
             "--mixed-precision-polish-iterations",
@@ -154,6 +155,7 @@ def test_worker_parses_independent_wave_and_batch_controls(tmp_path: Path):
     assert args.frontier_wave_size == 8
     assert args.device_batch_size == 32
     assert args.child_admission_budget == 3
+    assert args.prepared_node_rows is False
     assert args.mixed_precision_probes is True
     assert args.mixed_precision_polish is True
     assert args.mixed_precision_polish_iterations == 240
@@ -177,6 +179,7 @@ def test_worker_parses_independent_wave_and_batch_controls(tmp_path: Path):
     )
     assert disabled.mixed_precision_polish is False
     assert disabled.mixed_precision_polish_iterations is None
+    assert disabled.prepared_node_rows is True
 
 
 def test_benchmark_clis_reject_polish_cap_above_full_budget(tmp_path: Path):
