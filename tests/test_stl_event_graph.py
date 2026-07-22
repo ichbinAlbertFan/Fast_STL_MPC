@@ -15,20 +15,33 @@ from primal_dual_ilqr.stl_event_graph import (
     EventGraphTask,
     MovingBoxObstacle,
     ObstacleFace,
+    ObstacleFaceAssignment,
     LinearPredicate,
     Precedence,
     RouteSeed,
     TemporalEvent,
+    WitnessNodeSelection,
+    assemble_witness_rows_batch,
     box_predicate,
     build_logic_group_envelope,
     compile_schedule,
     compile_schedules,
+    compile_witness_probe,
+    compile_witness_probe_basis,
     count_event_assignments,
     evaluate_formula,
     produce_schedules,
+    prepare_witness_rows,
+    normalize_witness_selection,
+    normalize_witness_state_selection,
     required_row_capacity,
     schedule_pages,
+    stack_witness_node_selections,
     validate_trajectory,
+)
+from primal_dual_ilqr.stl_theory import (
+    PartialAssignment,
+    build_event_domain_model,
 )
 
 
@@ -544,3 +557,281 @@ def test_invalid_event_graph_is_rejected_before_compilation():
             ),
             precedence=(Precedence("a", "b"), Precedence("b", "a")),
         )
+
+
+def make_prepared_witness_task() -> EventGraphTask:
+    workspace = box_predicate("workspace", (0.0, 0.0), (4.0, 3.0))
+    first = (
+        box_predicate("first-low", (-1.0, -0.5), (0.2, 0.2)),
+        box_predicate("first-high", (-1.0, 0.5), (0.2, 0.2)),
+    )
+    second = box_predicate("second", (1.0, 0.0), (0.2, 0.2))
+    guard = box_predicate("guard", (0.0, 0.0), (3.0, 2.0))
+    return EventGraphTask(
+        name="prepared-witness",
+        horizon=4,
+        state_dim=4,
+        control_dim=2,
+        dt=0.2,
+        events=(
+            TemporalEvent("first", (1, 2), 1, first),
+            TemporalEvent("second", (2, 4), 1, (second,)),
+        ),
+        precedence=(Precedence("first", "second"),),
+        always=(workspace,),
+        strong_until=(AtomicStrongUntil(guard, "second", start=1),),
+        obstacles=(
+            MovingBoxObstacle(
+                "box",
+                centers=((0.0, 0.0),) * 5,
+                half_extent=(0.25, 0.3),
+                margin=0.05,
+            ),
+        ),
+        control_limit=(3.0, 3.0),
+        velocity_limit=(2.0, 2.0),
+    )
+
+
+def _assert_node_rows_lane_bytes_equal(actual, lane, expected):
+    for field in ("C", "D", "lb", "ub", "active"):
+        actual_value = np.ascontiguousarray(np.asarray(getattr(actual, field)[lane]))
+        expected_value = np.ascontiguousarray(np.asarray(getattr(expected, field)))
+        assert actual_value.dtype == expected_value.dtype
+        assert actual_value.shape == expected_value.shape
+        assert actual_value.tobytes() == expected_value.tobytes()
+    assert int(np.asarray(actual.schedule_id[lane])) == int(
+        np.asarray(expected.schedule_id)
+    )
+
+
+def test_prepared_witness_batch_is_byte_identical_to_legacy_compilation():
+    task = make_prepared_witness_task()
+    base = make_base(task.horizon, task.dt)
+    model = build_event_domain_model(task, base=base)
+    basis = compile_witness_probe_basis(base, task)
+    prepared = prepare_witness_rows(basis, model)
+    specifications = (
+        (
+            (EventAssignment("first", 2, 1),),
+            (ObstacleFaceAssignment("box", 2, int(ObstacleFace.ABOVE)),),
+        ),
+        (
+            (
+                EventAssignment("first", 1, 0),
+                EventAssignment("second", 2, 0),
+            ),
+            (
+                ObstacleFaceAssignment("box", 0, int(ObstacleFace.LEFT)),
+                ObstacleFaceAssignment("box", 1, int(ObstacleFace.BELOW)),
+                ObstacleFaceAssignment("box", 4, int(ObstacleFace.RIGHT)),
+            ),
+        ),
+        (
+            (EventAssignment("second", 3, 0),),
+            (),
+        ),
+    )
+    selections = tuple(
+        normalize_witness_selection(
+            task,
+            prepared,
+            assignments,
+            obstacles,
+            probe_id=100 + index,
+        )
+        for index, (assignments, obstacles) in enumerate(specifications)
+    )
+    expected = tuple(
+        compile_witness_probe(
+            task,
+            basis,
+            assignments,
+            obstacles,
+            probe_id=100 + index,
+        ).rows
+        for index, (assignments, obstacles) in enumerate(specifications)
+    )
+
+    batched = stack_witness_node_selections(prepared, selections)
+    actual = assemble_witness_rows_batch(prepared, batched)
+
+    for lane, rows in enumerate(expected):
+        _assert_node_rows_lane_bytes_equal(actual, lane, rows)
+    np.testing.assert_array_equal(actual.schedule_id, np.asarray((100, 101, 102)))
+
+    first_group_active = np.stack(
+        tuple(np.asarray(choice.rows.active) for choice in basis.event_groups[0])
+    )
+    selected_index = int(np.asarray(selections[0].option_indices)[0])
+    inactive_union = np.any(first_group_active, axis=0) & ~first_group_active[
+        selected_index
+    ]
+    stage, row = (
+        int(value) for value in np.argwhere(inactive_union)[0]
+    )
+    assert int(np.asarray(prepared.owner_group)[stage, row]) == 0
+    assert not bool(np.asarray(actual.active)[0, stage, row])
+
+    mandatory_active = np.asarray(prepared.mandatory_rows.active)
+    literal_owned = np.asarray(prepared.owner_group) >= 0
+    assert np.any(np.asarray(actual.active)[0] & mandatory_active)
+    assert np.any(np.asarray(actual.active)[0] & literal_owned)
+    dense_choice_entries = sum(
+        np.asarray(choice.rows.active).size
+        for group in basis.event_groups + basis.obstacle_groups
+        for choice in group
+    )
+    assert prepared.literal_active.shape[0] < dense_choice_entries
+    assert len(jax.tree_util.tree_leaves(prepared)) == 10
+
+
+def test_prepared_state_normalization_matches_explicit_singletons():
+    task = make_prepared_witness_task()
+    base = make_base(task.horizon, task.dt)
+    model = build_event_domain_model(task, base=base)
+    basis = compile_witness_probe_basis(base, task)
+    prepared = prepare_witness_rows(basis, model)
+    assignments = (
+        EventAssignment("first", 1, 0),
+        EventAssignment("second", 3, 0),
+    )
+    obstacles = (
+        ObstacleFaceAssignment("box", 2, int(ObstacleFace.ABOVE)),
+    )
+    masks = list(model.full_masks)
+    for group_index, options in enumerate(model.options):
+        selected = next(
+            (
+                option_index
+                for option_index, option in enumerate(options)
+                if option in assignments or option in obstacles
+            ),
+            None,
+        )
+        if selected is not None:
+            masks[group_index] = 1 << selected
+    state = PartialAssignment(tuple(masks))
+
+    from_state = normalize_witness_state_selection(
+        task,
+        prepared,
+        model,
+        state,
+        probe_id=17,
+    )
+    explicit = normalize_witness_selection(
+        task,
+        prepared,
+        assignments,
+        obstacles,
+        probe_id=17,
+    )
+
+    np.testing.assert_array_equal(from_state.option_indices, explicit.option_indices)
+    assert int(from_state.probe_id) == 17
+    assert isinstance(from_state.option_indices, np.ndarray)
+    assert not from_state.option_indices.flags.writeable
+
+
+def test_prepared_witness_validation_fails_closed_on_inconsistent_inputs():
+    task = make_prepared_witness_task()
+    base = make_base(task.horizon, task.dt)
+    model = build_event_domain_model(task, base=base)
+    basis = compile_witness_probe_basis(base, task)
+    prepared = prepare_witness_rows(basis, model)
+
+    with pytest.raises(ValueError, match="cannot be completed under precedence"):
+        normalize_witness_selection(
+            task,
+            prepared,
+            (
+                EventAssignment("first", 2, 0),
+                EventAssignment("second", 2, 0),
+            ),
+            probe_id=0,
+        )
+    with pytest.raises(ValueError, match="invalid option mask"):
+        normalize_witness_state_selection(
+            task,
+            prepared,
+            model,
+            PartialAssignment((0,) + model.full_masks[1:]),
+            probe_id=0,
+        )
+
+    reordered_options = list(model.options)
+    reordered_options[0] = tuple(reversed(reordered_options[0]))
+    mismatched_model = replace(model, options=tuple(reordered_options))
+    with pytest.raises(ValueError, match="option order"):
+        prepare_witness_rows(basis, mismatched_model)
+
+    mandatory_position = tuple(
+        int(value) for value in np.argwhere(np.asarray(basis.mandatory_rows.active))[0]
+    )
+    first_choice = basis.event_groups[0][0]
+    overlapping_active = np.asarray(first_choice.rows.active).copy()
+    overlapping_active[mandatory_position] = True
+    overlapping_choice = replace(
+        first_choice,
+        rows=replace(first_choice.rows, active=overlapping_active),
+    )
+    overlapping_groups = (
+        (overlapping_choice,) + basis.event_groups[0][1:],
+    ) + basis.event_groups[1:]
+    overlapping_basis = replace(basis, event_groups=overlapping_groups)
+    with pytest.raises(ValueError, match="mandatory and literal rows overlap"):
+        prepare_witness_rows(overlapping_basis, model)
+
+    valid = normalize_witness_selection(
+        task,
+        prepared,
+        (EventAssignment("first", 1, 0),),
+        probe_id=3,
+    )
+    invalid_indices = np.array(valid.option_indices, copy=True)
+    invalid_indices[0] = prepared.group_sizes[0]
+    invalid = replace(valid, option_indices=invalid_indices)
+    with pytest.raises(ValueError, match="invalid option index"):
+        stack_witness_node_selections(prepared, (invalid,))
+
+    manually_batched = WitnessNodeSelection(
+        option_indices=invalid_indices[None, :],
+        probe_id=np.asarray((3,), dtype=np.int32),
+    )
+    with pytest.raises(ValueError, match="invalid option index"):
+        assemble_witness_rows_batch(prepared, manually_batched)
+
+
+def test_prepared_witness_batch_handles_mandatory_only_tasks():
+    task = EventGraphTask(
+        name="prepared-mandatory-only",
+        horizon=2,
+        state_dim=4,
+        control_dim=2,
+        dt=0.2,
+        events=(),
+        control_limit=(2.0, 2.0),
+    )
+    base = make_base(task.horizon, task.dt)
+    model = build_event_domain_model(task, base=base)
+    basis = compile_witness_probe_basis(base, task)
+    prepared = prepare_witness_rows(basis, model)
+    selections = stack_witness_node_selections(
+        prepared,
+        tuple(
+            normalize_witness_selection(task, prepared, (), probe_id=probe_id)
+            for probe_id in (4, 9)
+        )
+    )
+
+    actual = assemble_witness_rows_batch(prepared, selections)
+
+    for lane, probe_id in enumerate((4, 9)):
+        expected = compile_witness_probe(
+            task,
+            basis,
+            (),
+            probe_id=probe_id,
+        ).rows
+        _assert_node_rows_lane_bytes_equal(actual, lane, expected)

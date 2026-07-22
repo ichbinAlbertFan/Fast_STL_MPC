@@ -4,9 +4,13 @@ from dataclasses import dataclass
 from enum import IntEnum
 from heapq import heappop, heappush
 from math import prod
-from typing import Iterable, Iterator, Sequence
+from typing import TYPE_CHECKING, Iterable, Iterator, Sequence
 
+import jax
+import jax.numpy as jnp
 import numpy as np
+from jax.tree_util import register_pytree_node_class
+from jax.typing import ArrayLike
 
 from .maps_rss import (
     BaseQP,
@@ -14,6 +18,9 @@ from .maps_rss import (
     MetricBlocks,
     NodeRows,
 )
+
+if TYPE_CHECKING:
+    from .stl_theory import EventDomainModel, PartialAssignment
 
 
 class ObstacleFace(IntEnum):
@@ -330,6 +337,65 @@ class WitnessProbeBasis:
     obstacle_groups: tuple[tuple[LogicRowChoice, ...], ...]
     row_keys: tuple[str, ...]
     m_cap: int
+
+
+@register_pytree_node_class
+@dataclass(frozen=True)
+class PreparedWitnessRows:
+    """Compact device representation of a fixed witness-probe row layout."""
+
+    mandatory_rows: NodeRows
+    owner_group: jnp.ndarray
+    option_offset: jnp.ndarray
+    literal_values: jnp.ndarray
+    literal_active: jnp.ndarray
+    event_order: tuple[str, ...]
+    event_group_count: int
+    obstacle_group_keys: tuple[tuple[str, int], ...]
+    group_names: tuple[str, ...]
+    choice_keys: tuple[tuple[tuple[object, ...], ...], ...]
+    group_sizes: tuple[int, ...]
+    row_keys: tuple[str, ...]
+
+    def tree_flatten(self):
+        children = (
+            self.mandatory_rows,
+            self.owner_group,
+            self.option_offset,
+            self.literal_values,
+            self.literal_active,
+        )
+        auxiliary = (
+            self.event_order,
+            self.event_group_count,
+            self.obstacle_group_keys,
+            self.group_names,
+            self.choice_keys,
+            self.group_sizes,
+            self.row_keys,
+        )
+        return children, auxiliary
+
+    @classmethod
+    def tree_unflatten(cls, auxiliary, children):
+        return cls(*children, *auxiliary)
+
+
+@register_pytree_node_class
+@dataclass(frozen=True)
+class WitnessNodeSelection:
+    """Per-node singleton choices; ``-1`` means the group stays relaxed."""
+
+    option_indices: ArrayLike
+    probe_id: ArrayLike
+
+    def tree_flatten(self):
+        return (self.option_indices, self.probe_id), None
+
+    @classmethod
+    def tree_unflatten(cls, auxiliary, children):
+        del auxiliary
+        return cls(*children)
 
 
 @dataclass(frozen=True)
@@ -1085,6 +1151,488 @@ def compile_witness_probe_basis(
         row_keys=layout.row_keys,
         m_cap=layout.capacity,
     )
+
+
+def _literal_choice_key(literal: object) -> tuple[object, ...]:
+    if isinstance(literal, EventAssignment):
+        return (literal.witness, literal.alternative)
+    if isinstance(literal, ObstacleFaceAssignment):
+        return (literal.face,)
+    raise ValueError("domain model contains an unsupported literal type")
+
+
+def _basis_model_metadata(
+    basis: WitnessProbeBasis,
+    model: EventDomainModel,
+) -> tuple[
+    tuple[tuple[LogicRowChoice, ...], ...],
+    tuple[str, ...],
+    tuple[tuple[tuple[object, ...], ...], ...],
+]:
+    groups = basis.event_groups + basis.obstacle_groups
+    if tuple(model.event_order) != basis.event_order:
+        raise ValueError("witness basis and domain model event order do not match")
+    if int(model.event_group_count) != len(basis.event_groups):
+        raise ValueError("witness basis and domain model event group counts do not match")
+    if len(groups) != len(model.options):
+        raise ValueError("witness basis and domain model group counts do not match")
+    if len(model.full_masks) != len(model.options):
+        raise ValueError("domain model mask and option counts do not match")
+
+    obstacle_keys: list[tuple[str, int]] = []
+    group_names: list[str] = []
+    choice_keys: list[tuple[tuple[object, ...], ...]] = []
+    for group_index, (group, options) in enumerate(zip(groups, model.options)):
+        if not group or not options or len(group) != len(options):
+            raise ValueError("witness basis and domain model option counts do not match")
+        expected_keys = tuple(_literal_choice_key(option) for option in options)
+        actual_keys = tuple(choice.choice_key for choice in group)
+        if actual_keys != expected_keys:
+            raise ValueError("witness basis and domain model option order does not match")
+        expected_mask = (1 << len(options)) - 1
+        if int(model.full_masks[group_index]) != expected_mask:
+            raise ValueError("domain model full masks do not match its options")
+
+        if group_index < model.event_group_count:
+            event_name = model.event_order[group_index]
+            if any(
+                not isinstance(option, EventAssignment)
+                or option.event_name != event_name
+                for option in options
+            ):
+                raise ValueError("domain model event options are not group-aligned")
+            expected_group_name = f"event:{event_name}"
+        else:
+            first = options[0]
+            if not isinstance(first, ObstacleFaceAssignment):
+                raise ValueError("domain model obstacle group has a non-obstacle option")
+            obstacle_key = (first.obstacle_name, first.knot)
+            if any(
+                not isinstance(option, ObstacleFaceAssignment)
+                or (option.obstacle_name, option.knot) != obstacle_key
+                for option in options
+            ):
+                raise ValueError("domain model obstacle options are not group-aligned")
+            obstacle_keys.append(obstacle_key)
+            expected_group_name = f"obstacle:{obstacle_key[0]}:{obstacle_key[1]}"
+        if any(choice.group_name != expected_group_name for choice in group):
+            raise ValueError("witness basis choice group names are inconsistent")
+        group_names.append(expected_group_name)
+        choice_keys.append(actual_keys)
+
+    if tuple(obstacle_keys) != basis.obstacle_group_keys:
+        raise ValueError("witness basis and domain model obstacle groups do not match")
+    return groups, tuple(group_names), tuple(choice_keys)
+
+
+def _validate_prepared_model(
+    prepared: PreparedWitnessRows,
+    model: EventDomainModel,
+) -> None:
+    if (
+        tuple(model.event_order) != prepared.event_order
+        or int(model.event_group_count) != prepared.event_group_count
+        or len(model.options) != len(prepared.group_sizes)
+        or len(model.full_masks) != len(model.options)
+    ):
+        raise ValueError("prepared witness rows do not match the domain model")
+    for group_index, (options, size, keys) in enumerate(
+        zip(model.options, prepared.group_sizes, prepared.choice_keys)
+    ):
+        if (
+            len(options) != size
+            or tuple(_literal_choice_key(option) for option in options) != keys
+            or int(model.full_masks[group_index]) != (1 << size) - 1
+        ):
+            raise ValueError("prepared witness option metadata does not match the model")
+
+
+def prepare_witness_rows(
+    basis: WitnessProbeBasis,
+    model: EventDomainModel,
+) -> PreparedWitnessRows:
+    """Pack basis choices into a compact row-owner table for device assembly."""
+    groups, group_names, choice_keys = _basis_model_metadata(basis, model)
+    mandatory = basis.mandatory_rows
+    mandatory_C = np.asarray(mandatory.C)
+    mandatory_D = np.asarray(mandatory.D)
+    mandatory_lb = np.asarray(mandatory.lb)
+    mandatory_ub = np.asarray(mandatory.ub)
+    mandatory_active = np.asarray(mandatory.active, dtype=bool)
+    if (
+        mandatory_C.ndim != 3
+        or mandatory_D.ndim != 3
+        or mandatory_lb.shape != mandatory_C.shape[:2]
+        or mandatory_ub.shape != mandatory_C.shape[:2]
+        or mandatory_active.shape != mandatory_C.shape[:2]
+        or mandatory_D.shape[:2] != mandatory_C.shape[:2]
+        or mandatory_C.shape[1] != basis.m_cap
+        or len(basis.row_keys) != basis.m_cap
+    ):
+        raise ValueError("witness basis mandatory rows have an invalid fixed layout")
+    if not (
+        mandatory_C.dtype
+        == mandatory_D.dtype
+        == mandatory_lb.dtype
+        == mandatory_ub.dtype
+    ):
+        raise ValueError("witness basis row arrays must use one floating dtype")
+
+    row_shape = mandatory_C.shape[:2]
+    normalized_groups: list[tuple[tuple[np.ndarray, ...], ...]] = []
+    owner_group = np.full(row_shape, -1, dtype=np.int32)
+    for group_index, group in enumerate(groups):
+        normalized_choices: list[tuple[np.ndarray, ...]] = []
+        group_active = np.zeros(row_shape, dtype=bool)
+        for choice in group:
+            rows = choice.rows
+            values = (
+                np.asarray(rows.C),
+                np.asarray(rows.D),
+                np.asarray(rows.lb),
+                np.asarray(rows.ub),
+                np.asarray(rows.active, dtype=bool),
+            )
+            if (
+                values[0].shape != mandatory_C.shape
+                or values[1].shape != mandatory_D.shape
+                or values[2].shape != row_shape
+                or values[3].shape != row_shape
+                or values[4].shape != row_shape
+            ):
+                raise ValueError("witness basis choice rows do not match the fixed layout")
+            if any(value.dtype != mandatory_C.dtype for value in values[:4]):
+                raise ValueError("witness basis choice rows use an inconsistent dtype")
+            group_active |= values[4]
+            normalized_choices.append(values)
+        if np.any(group_active & mandatory_active):
+            raise ValueError("mandatory and literal rows overlap in the fixed layout")
+        if np.any(group_active & (owner_group >= 0)):
+            raise ValueError("different literal groups overlap in the fixed layout")
+        owner_group[group_active] = group_index
+        normalized_groups.append(tuple(normalized_choices))
+
+    nx = mandatory_C.shape[-1]
+    nu = mandatory_D.shape[-1]
+    value_width = nx + nu + 2
+    literal_values: list[np.ndarray] = [
+        np.zeros((value_width,), dtype=mandatory_C.dtype)
+    ]
+    literal_active = [False]
+    option_offset = np.zeros(row_shape, dtype=np.int32)
+    for stage, row in np.ndindex(row_shape):
+        group_index = int(owner_group[stage, row])
+        if group_index < 0:
+            continue
+        if len(literal_values) > np.iinfo(np.int32).max:
+            raise ValueError("prepared witness row table exceeds int32 indexing")
+        option_offset[stage, row] = len(literal_values)
+        for C, D, lb, ub, active in normalized_groups[group_index]:
+            literal_values.append(
+                np.concatenate(
+                    (
+                        C[stage, row],
+                        D[stage, row],
+                        np.asarray(
+                            (lb[stage, row], ub[stage, row]),
+                            dtype=mandatory_C.dtype,
+                        ),
+                    )
+                )
+            )
+            literal_active.append(bool(active[stage, row]))
+
+    mandatory_device = NodeRows(
+        C=jnp.asarray(mandatory_C),
+        D=jnp.asarray(mandatory_D),
+        lb=jnp.asarray(mandatory_lb),
+        ub=jnp.asarray(mandatory_ub),
+        active=jnp.asarray(mandatory_active),
+        schedule_id=jnp.asarray(mandatory.schedule_id, dtype=jnp.int32),
+    )
+    return PreparedWitnessRows(
+        mandatory_rows=mandatory_device,
+        owner_group=jnp.asarray(owner_group, dtype=jnp.int32),
+        option_offset=jnp.asarray(option_offset, dtype=jnp.int32),
+        literal_values=jnp.asarray(np.stack(literal_values)),
+        literal_active=jnp.asarray(literal_active, dtype=jnp.bool_),
+        event_order=basis.event_order,
+        event_group_count=len(basis.event_groups),
+        obstacle_group_keys=basis.obstacle_group_keys,
+        group_names=group_names,
+        choice_keys=choice_keys,
+        group_sizes=tuple(len(group) for group in groups),
+        row_keys=basis.row_keys,
+    )
+
+
+def normalize_witness_selection(
+    task: EventGraphTask,
+    prepared: PreparedWitnessRows,
+    assignments: Sequence[EventAssignment],
+    obstacle_assignments: Sequence[ObstacleFaceAssignment] = (),
+    *,
+    probe_id: int,
+) -> WitnessNodeSelection:
+    """Validate explicit literals and encode their group-local option indices."""
+    assignments = tuple(assignments)
+    names = tuple(assignment.event_name for assignment in assignments)
+    if len(set(names)) != len(names):
+        raise ValueError("a witness probe may assign an event at most once")
+    if any(name not in prepared.event_order for name in names):
+        raise ValueError("witness probe references an unknown event")
+    if not _prefix_can_complete(task, prepared.event_order, assignments):
+        raise ValueError("witness probe cannot be completed under precedence")
+
+    obstacle_assignments = tuple(obstacle_assignments)
+    obstacle_keys = tuple(
+        (assignment.obstacle_name, assignment.knot)
+        for assignment in obstacle_assignments
+    )
+    if len(set(obstacle_keys)) != len(obstacle_keys):
+        raise ValueError("an obstacle probe may assign a knot group at most once")
+    if any(key not in prepared.obstacle_group_keys for key in obstacle_keys):
+        raise ValueError("obstacle probe references an unknown knot group")
+
+    indices = [-1] * len(prepared.group_sizes)
+    event_index_by_name = {
+        name: index for index, name in enumerate(prepared.event_order)
+    }
+    for assignment in assignments:
+        group_index = event_index_by_name[assignment.event_name]
+        key = (assignment.witness, assignment.alternative)
+        try:
+            indices[group_index] = prepared.choice_keys[group_index].index(key)
+        except ValueError as error:
+            raise ValueError(
+                f"invalid literal for event {assignment.event_name!r}: {key}"
+            ) from error
+    obstacle_index_by_key = {
+        key: prepared.event_group_count + index
+        for index, key in enumerate(prepared.obstacle_group_keys)
+    }
+    for assignment in obstacle_assignments:
+        obstacle_key = (assignment.obstacle_name, assignment.knot)
+        group_index = obstacle_index_by_key[obstacle_key]
+        key = (assignment.face,)
+        try:
+            indices[group_index] = prepared.choice_keys[group_index].index(key)
+        except ValueError as error:
+            raise ValueError(
+                f"invalid obstacle literal for {assignment.obstacle_name!r} "
+                f"at knot {assignment.knot}: {assignment.face}"
+            ) from error
+    return WitnessNodeSelection(
+        option_indices=_readonly_int32(indices),
+        probe_id=_readonly_int32(probe_id),
+    )
+
+
+def normalize_witness_state_selection(
+    task: EventGraphTask,
+    prepared: PreparedWitnessRows,
+    model: EventDomainModel,
+    state: PartialAssignment,
+    *,
+    probe_id: int,
+) -> WitnessNodeSelection:
+    """Encode every singleton of a validated partial domain state."""
+    _validate_prepared_model(prepared, model)
+    if len(state.allowed_masks) != len(prepared.group_sizes):
+        raise ValueError("partial assignment does not match the prepared witness rows")
+    indices: list[int] = []
+    fixed_events: list[EventAssignment] = []
+    for group_index, (mask, size) in enumerate(
+        zip(state.allowed_masks, prepared.group_sizes)
+    ):
+        mask = int(mask)
+        full_mask = (1 << size) - 1
+        if mask <= 0 or mask & ~full_mask:
+            raise ValueError("partial assignment contains an invalid option mask")
+        if mask & (mask - 1):
+            indices.append(-1)
+            continue
+        option_index = mask.bit_length() - 1
+        indices.append(option_index)
+        if group_index < prepared.event_group_count:
+            option = model.options[group_index][option_index]
+            if not isinstance(option, EventAssignment):
+                raise ValueError("domain model event option has an invalid type")
+            fixed_events.append(option)
+    if not _prefix_can_complete(task, prepared.event_order, fixed_events):
+        raise ValueError("partial assignment cannot be completed under precedence")
+    return WitnessNodeSelection(
+        option_indices=_readonly_int32(indices),
+        probe_id=_readonly_int32(probe_id),
+    )
+
+
+def _host_integer_array(value: ArrayLike, *, name: str) -> np.ndarray:
+    array = np.asarray(jax.device_get(value))
+    if array.size and not np.issubdtype(array.dtype, np.integer):
+        raise ValueError(f"{name} must use an integer dtype")
+    return array
+
+
+def _readonly_int32(value: ArrayLike) -> np.ndarray:
+    array = _host_integer_array(value, name="witness selection")
+    limits = np.iinfo(np.int32)
+    if array.size and (np.any(array < limits.min) or np.any(array > limits.max)):
+        raise ValueError("witness selection exceeds int32 range")
+    result = np.array(array, dtype=np.int32, copy=True)
+    result.setflags(write=False)
+    return result
+
+
+def _validate_option_indices(
+    prepared: PreparedWitnessRows,
+    option_indices: ArrayLike,
+    *,
+    ndim: int,
+) -> np.ndarray:
+    indices = _host_integer_array(
+        option_indices,
+        name="witness option indices",
+    )
+    if indices.ndim != ndim:
+        kind = "batched" if ndim == 2 else "unbatched"
+        raise ValueError(f"{kind} witness option indices have an invalid rank")
+    if indices.shape[-1] != len(prepared.group_sizes):
+        raise ValueError("witness selections do not match the prepared group count")
+    if indices.size:
+        group_sizes = np.asarray(prepared.group_sizes, dtype=np.int64)
+        invalid = (indices < -1) | (
+            (indices >= 0) & (indices >= group_sizes)
+        )
+        if np.any(invalid):
+            raise ValueError("witness selection contains an invalid option index")
+    return indices
+
+
+def _validate_probe_ids(probe_ids: ArrayLike, *, ndim: int) -> np.ndarray:
+    ids = _host_integer_array(probe_ids, name="witness probe IDs")
+    if ids.ndim != ndim:
+        kind = "batched" if ndim == 1 else "unbatched"
+        raise ValueError(f"{kind} witness node probe IDs have an invalid rank")
+    return ids
+
+
+def stack_witness_node_selections(
+    prepared: PreparedWitnessRows,
+    selections: Sequence[WitnessNodeSelection],
+) -> WitnessNodeSelection:
+    selections = tuple(selections)
+    if not selections:
+        raise ValueError("at least one witness node selection is required")
+    option_indices = tuple(
+        _validate_option_indices(prepared, selection.option_indices, ndim=1)
+        for selection in selections
+    )
+    probe_ids = tuple(
+        _validate_probe_ids(selection.probe_id, ndim=0)
+        for selection in selections
+    )
+    return WitnessNodeSelection(
+        option_indices=_readonly_int32(np.stack(option_indices)),
+        probe_id=_readonly_int32(np.stack(probe_ids)),
+    )
+
+
+@jax.jit
+def _assemble_witness_rows_batch(
+    prepared: PreparedWitnessRows,
+    selections: WitnessNodeSelection,
+) -> NodeRows:
+    option_indices = jnp.asarray(selections.option_indices, dtype=jnp.int32)
+    probe_ids = jnp.asarray(selections.probe_id, dtype=jnp.int32)
+
+    mandatory = prepared.mandatory_rows
+    row_shape = mandatory.active.shape
+    batch_size = option_indices.shape[0]
+    flat_owner = jnp.reshape(prepared.owner_group, (-1,))
+    flat_offset = jnp.reshape(prepared.option_offset, (-1,))
+    if option_indices.shape[1] == 0:
+        local_option = -jnp.ones(
+            (batch_size, flat_owner.shape[0]), dtype=jnp.int32
+        )
+        valid = jnp.zeros_like(local_option, dtype=jnp.bool_)
+    else:
+        safe_owner = jnp.maximum(flat_owner, 0)
+        local_option = option_indices[:, safe_owner]
+        owner_size = jnp.asarray(
+            prepared.group_sizes,
+            dtype=jnp.int32,
+        )[safe_owner]
+        valid = (
+            (flat_owner[None, :] >= 0)
+            & (local_option >= 0)
+            & (local_option < owner_size[None, :])
+        )
+    payload_index = jnp.where(
+        valid,
+        flat_offset[None, :] + local_option,
+        0,
+    )
+    literal_active = valid & prepared.literal_active[payload_index]
+    literal_values = prepared.literal_values[payload_index]
+
+    nx = mandatory.C.shape[-1]
+    nu = mandatory.D.shape[-1]
+    flat_rows = flat_owner.shape[0]
+    mandatory_C = jnp.reshape(mandatory.C, (flat_rows, nx))
+    mandatory_D = jnp.reshape(mandatory.D, (flat_rows, nu))
+    mandatory_lb = jnp.reshape(mandatory.lb, (flat_rows,))
+    mandatory_ub = jnp.reshape(mandatory.ub, (flat_rows,))
+    mandatory_active = jnp.reshape(mandatory.active, (flat_rows,))
+    C = jnp.where(
+        literal_active[..., None],
+        literal_values[..., :nx],
+        mandatory_C[None, ...],
+    )
+    D = jnp.where(
+        literal_active[..., None],
+        literal_values[..., nx:nx + nu],
+        mandatory_D[None, ...],
+    )
+    lb = jnp.where(
+        literal_active,
+        literal_values[..., nx + nu],
+        mandatory_lb[None, ...],
+    )
+    ub = jnp.where(
+        literal_active,
+        literal_values[..., nx + nu + 1],
+        mandatory_ub[None, ...],
+    )
+    active = mandatory_active[None, ...] | literal_active
+    return NodeRows(
+        C=jnp.reshape(C, (batch_size, *row_shape, nx)),
+        D=jnp.reshape(D, (batch_size, *row_shape, nu)),
+        lb=jnp.reshape(lb, (batch_size, *row_shape)),
+        ub=jnp.reshape(ub, (batch_size, *row_shape)),
+        active=jnp.reshape(active, (batch_size, *row_shape)),
+        schedule_id=jnp.asarray(probe_ids, dtype=jnp.int32),
+    )
+
+
+def assemble_witness_rows_batch(
+    prepared: PreparedWitnessRows,
+    selections: WitnessNodeSelection,
+) -> NodeRows:
+    """Validate and JIT-assemble a fixed-shape NodeRows page."""
+    option_indices = _validate_option_indices(
+        prepared,
+        selections.option_indices,
+        ndim=2,
+    )
+    probe_ids = _validate_probe_ids(selections.probe_id, ndim=1)
+    if option_indices.shape[0] != probe_ids.shape[0]:
+        raise ValueError("witness selection and probe ID batch sizes do not match")
+    normalized = WitnessNodeSelection(
+        option_indices=_readonly_int32(option_indices),
+        probe_id=_readonly_int32(probe_ids),
+    )
+    return _assemble_witness_rows_batch(prepared, normalized)
 
 
 def compile_witness_probe(
