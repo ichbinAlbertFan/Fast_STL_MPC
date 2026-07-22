@@ -45,6 +45,7 @@ from primal_dual_ilqr.stl_theory_solver import (
     _FrontierNode,
     _ProbeEvaluation,
     _ProbeRuntime,
+    _next_child_admission_budget,
     _cached_route_screen_kernel,
     _complete_satisfied_state,
     _farkas_core_nogood,
@@ -183,6 +184,7 @@ def test_solver_config_rejects_noninteger_capacity_controls(field):
 @pytest.mark.parametrize(
     "field",
     (
+        "adaptive_child_admission",
         "prepared_node_rows",
         "mixed_precision_probes",
         "mixed_precision_polish",
@@ -266,6 +268,15 @@ def test_wave_device_and_child_budgets_are_independent():
     assert config.effective_device_batch_size == 64
     assert config.effective_node_batch_size == 12
     assert config.effective_child_admission_budget == 3
+
+
+def test_adaptive_child_admission_uses_conservative_aimd():
+    assert _next_child_admission_budget(8, 8, 16, 8, 12, 1) == 4
+    assert _next_child_admission_budget(1, 8, 16, 8, 12, 1) == 1
+    assert _next_child_admission_budget(3, 8, 16, 3, 12, 0) == 4
+    assert _next_child_admission_budget(8, 8, 16, 16, 12, 0) == 8
+    assert _next_child_admission_budget(3, 8, 16, 3, 0, 0) == 3
+    assert _next_child_admission_budget(8, 8, 4, 2, 12, 0) == 8
 
 
 @pytest.mark.parametrize(
@@ -1137,6 +1148,7 @@ def test_exact_event_solver_matches_exhaustive_qp_reference():
             frontier_wave_size=2,
             device_batch_size=1,
             child_admission_budget=1,
+            adaptive_child_admission=True,
             primal_heuristic_attempts=0,
             primal_heuristic_candidates=0,
         ),
@@ -1155,6 +1167,8 @@ def test_exact_event_solver_matches_exhaustive_qp_reference():
     assert narrow_device.stats.branch_bundles_created >= 1
     assert narrow_device.stats.max_deferred_children >= 2
     assert narrow_device.stats.deferred_child_admissions >= 1
+    assert narrow_device.stats.min_child_admission_budget == 1
+    assert narrow_device.stats.max_child_admission_budget == 1
 
     mixed_precision = solve_event_stl_miqp(
         base,

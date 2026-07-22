@@ -82,6 +82,8 @@ def test_wave_and_batch_controls_reach_worker_commands(tmp_path: Path):
         "64",
         "--child-admission-budget",
         "5",
+        "--adaptive-child-admission",
+        "--no-prepared-node-rows",
         "--mixed-precision-probes",
         "--mixed-precision-polish",
         "--mixed-precision-polish-iterations",
@@ -92,6 +94,8 @@ def test_wave_and_batch_controls_reach_worker_commands(tmp_path: Path):
         assert job.command[job.command.index("--frontier-wave-size") + 1] == "12"
         assert job.command[job.command.index("--device-batch-size") + 1] == "64"
         assert job.command[job.command.index("--child-admission-budget") + 1] == "5"
+        assert "--adaptive-child-admission" in job.command
+        assert "--no-prepared-node-rows" in job.command
         assert "--mixed-precision-probes" in job.command
         assert "--mixed-precision-polish" in job.command
         assert (
@@ -100,6 +104,8 @@ def test_wave_and_batch_controls_reach_worker_commands(tmp_path: Path):
         )
 
     assert suite._argument_record(args)["mixed_precision_polish"] is True
+    assert suite._argument_record(args)["adaptive_child_admission"] is True
+    assert suite._argument_record(args)["prepared_node_rows"] is False
     assert (
         suite._argument_record(args)["mixed_precision_polish_iterations"]
         == 240
@@ -116,6 +122,8 @@ def test_wave_and_batch_controls_default_to_legacy_page_size(tmp_path: Path):
     assert "--frontier-wave-size" not in command
     assert "--device-batch-size" not in command
     assert "--child-admission-budget" not in command
+    assert "--no-adaptive-child-admission" in command
+    assert "--prepared-node-rows" in command
     assert "--no-mixed-precision-probes" in command
     assert args.mixed_precision_polish is False
     assert "--no-mixed-precision-polish" in command
@@ -144,6 +152,7 @@ def test_worker_parses_independent_wave_and_batch_controls(tmp_path: Path):
             "32",
             "--child-admission-budget",
             "3",
+            "--adaptive-child-admission",
             "--no-prepared-node-rows",
             "--mixed-precision-probes",
             "--mixed-precision-polish",
@@ -155,6 +164,7 @@ def test_worker_parses_independent_wave_and_batch_controls(tmp_path: Path):
     assert args.frontier_wave_size == 8
     assert args.device_batch_size == 32
     assert args.child_admission_budget == 3
+    assert args.adaptive_child_admission is True
     assert args.prepared_node_rows is False
     assert args.mixed_precision_probes is True
     assert args.mixed_precision_polish is True
@@ -179,6 +189,7 @@ def test_worker_parses_independent_wave_and_batch_controls(tmp_path: Path):
     )
     assert disabled.mixed_precision_polish is False
     assert disabled.mixed_precision_polish_iterations is None
+    assert disabled.adaptive_child_admission is False
     assert disabled.prepared_node_rows is True
 
 

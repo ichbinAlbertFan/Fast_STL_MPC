@@ -100,6 +100,7 @@ class TheorySolverConfig:
     frontier_wave_size: int | None = None
     device_batch_size: int | None = None
     child_admission_budget: int | None = None
+    adaptive_child_admission: bool = False
     prepared_node_rows: bool = True
     mixed_precision_probes: bool = False
     mixed_precision_polish: bool = False
@@ -205,6 +206,8 @@ class TheorySolverConfig:
             raise TypeError("mixed_precision_polish must be boolean")
         if not isinstance(self.prepared_node_rows, (bool, np.bool_)):
             raise TypeError("prepared_node_rows must be boolean")
+        if not isinstance(self.adaptive_child_admission, (bool, np.bool_)):
+            raise TypeError("adaptive_child_admission must be boolean")
         if (
             self.mixed_precision_polish_iterations is not None
             and self.mixed_precision_polish_iterations
@@ -340,6 +343,10 @@ class TheorySolveStats:
     branch_bundles_created: int
     deferred_child_admissions: int
     max_deferred_children: int
+    admission_budget_increases: int
+    admission_budget_decreases: int
+    min_child_admission_budget: int
+    max_child_admission_budget: int
     numerical_nodes_parked: int
     numerical_nodes_with_valid_bounds: int
     setup_ms: float
@@ -410,6 +417,23 @@ class _BranchBundle:
             else None
         )
         return branch, continuation
+
+
+def _next_child_admission_budget(
+    current: int,
+    hard_cap: int,
+    wave_capacity: int,
+    active_nodes: int,
+    deferred_children: int,
+    numerical_nodes_parked: int,
+) -> int:
+    """Apply conservative AIMD without dropping any deferred branch."""
+    current = min(current, hard_cap)
+    if numerical_nodes_parked > 0:
+        return max(1, current // 2)
+    if active_nodes < wave_capacity and deferred_children > 0:
+        return min(hard_cap, current + 1)
+    return current
 
 
 @dataclass(frozen=True)
@@ -3304,6 +3328,16 @@ def solve_event_stl_miqp(
         "branch_bundles_created": 0,
         "deferred_child_admissions": 0,
         "max_deferred_children": 0,
+        "admission_budget_increases": 0,
+        "admission_budget_decreases": 0,
+        "min_child_admission_budget": min(
+            config.effective_child_admission_budget,
+            config.effective_frontier_wave_size,
+        ),
+        "max_child_admission_budget": min(
+            config.effective_child_admission_budget,
+            config.effective_frontier_wave_size,
+        ),
         "numerical_nodes_parked": 0,
         "numerical_nodes_with_valid_bounds": 0,
     }
@@ -3367,6 +3401,10 @@ def solve_event_stl_miqp(
     heappush(frontier, (-np.inf, serial, root_node))
     next_node_id = 1
     deferred_children_open = 0
+    child_admission_budget = min(
+        config.effective_child_admission_budget,
+        config.effective_frontier_wave_size,
+    )
     incumbent_objective = np.inf
     incumbent_assignments: tuple[EventAssignment, ...] = ()
     incumbent_obstacle_assignments: tuple[ObstacleFaceAssignment, ...] = ()
@@ -3500,6 +3538,7 @@ def solve_event_stl_miqp(
     route_primal_seeds = ()
 
     while frontier and counters["nodes_processed"] < config.max_nodes:
+        parked_before_wave = counters["numerical_nodes_parked"]
         counters["frontier_waves"] += 1
         counters["max_frontier_size"] = max(
             counters["max_frontier_size"],
@@ -3511,6 +3550,7 @@ def solve_event_stl_miqp(
             config.effective_frontier_wave_size,
             remaining_capacity,
         )
+        wave_admission_budget = min(child_admission_budget, wave_capacity)
         deferred_admission_attempts = 0
         held_bundles: list[
             tuple[float, int, _BranchBundle]
@@ -3545,7 +3585,7 @@ def solve_event_stl_miqp(
                 continue
             if (
                 deferred_admission_attempts
-                >= config.effective_child_admission_budget
+                >= wave_admission_budget
             ):
                 held_bundles.append((priority, entry_serial, entry))
                 continue
@@ -4263,6 +4303,35 @@ def solve_event_stl_miqp(
                     frontier,
                     (bundle.inherited_lower_bound, serial, bundle),
                 )
+
+        if (
+            config.adaptive_child_admission
+            and frontier
+            and counters["nodes_processed"] < config.max_nodes
+        ):
+            next_budget = _next_child_admission_budget(
+                child_admission_budget,
+                config.effective_child_admission_budget,
+                wave_capacity,
+                len(active_nodes),
+                deferred_children_open,
+                counters["numerical_nodes_parked"] - parked_before_wave,
+            )
+            counters["admission_budget_increases"] += int(
+                next_budget > child_admission_budget
+            )
+            counters["admission_budget_decreases"] += int(
+                next_budget < child_admission_budget
+            )
+            child_admission_budget = next_budget
+            counters["min_child_admission_budget"] = min(
+                counters["min_child_admission_budget"],
+                child_admission_budget,
+            )
+            counters["max_child_admission_budget"] = max(
+                counters["max_child_admission_budget"],
+                child_admission_budget,
+            )
 
     allowance = (
         _objective_allowance(

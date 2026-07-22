@@ -22,6 +22,8 @@ def _help_text() -> str:
             "--frontier-wave-size",
             "--device-batch-size",
             "--child-admission-budget",
+            "--adaptive-child-admission",
+            "--prepared-node-rows",
             "--mixed-precision-probes",
             "--no-mixed-precision-probes",
             "--mixed-precision-polish",
@@ -199,6 +201,8 @@ def test_wave_and_batch_controls_reach_suite_command_and_cell_record(
         "64",
         "--child-admission-budget",
         "5",
+        "--adaptive-child-admission",
+        "--no-prepared-node-rows",
         "--mixed-precision-probes",
         "--mixed-precision-polish",
         "--mixed-precision-polish-iterations",
@@ -210,12 +214,16 @@ def test_wave_and_batch_controls_reach_suite_command_and_cell_record(
     assert cell.configuration["frontier_wave_size"] == 12
     assert cell.configuration["device_batch_size"] == 64
     assert cell.configuration["child_admission_budget"] == 5
+    assert cell.configuration["adaptive_child_admission"] is True
+    assert cell.configuration["prepared_node_rows"] is False
     assert cell.configuration["mixed_precision_probes"] is True
     assert cell.configuration["mixed_precision_polish"] is True
     assert cell.configuration["mixed_precision_polish_iterations"] == 240
     assert cell.command[cell.command.index("--frontier-wave-size") + 1] == "12"
     assert cell.command[cell.command.index("--device-batch-size") + 1] == "64"
     assert cell.command[cell.command.index("--child-admission-budget") + 1] == "5"
+    assert "--adaptive-child-admission" in cell.command
+    assert "--no-prepared-node-rows" in cell.command
     assert "--mixed-precision-probes" in cell.command
     assert "--mixed-precision-polish" in cell.command
     assert (
@@ -227,6 +235,10 @@ def test_wave_and_batch_controls_reach_suite_command_and_cell_record(
 
     disabled = study.build_cells(_args(tmp_path / "disabled"))[0]
     assert disabled.configuration["mixed_precision_polish"] is False
+    assert disabled.configuration["adaptive_child_admission"] is False
+    assert disabled.configuration["prepared_node_rows"] is True
+    assert "--no-adaptive-child-admission" in disabled.command
+    assert "--prepared-node-rows" in disabled.command
     assert disabled.configuration["mixed_precision_polish_iterations"] is None
     assert "--no-mixed-precision-polish" in disabled.command
     assert "--mixed-precision-polish-iterations" not in disabled.command

@@ -232,6 +232,8 @@ def _cell_configuration(
         "frontier_wave_size": args.frontier_wave_size,
         "device_batch_size": args.device_batch_size,
         "child_admission_budget": args.child_admission_budget,
+        "adaptive_child_admission": args.adaptive_child_admission,
+        "prepared_node_rows": args.prepared_node_rows,
         "mixed_precision_probes": args.mixed_precision_probes,
         "mixed_precision_polish": args.mixed_precision_polish,
         "mixed_precision_polish_iterations": (
@@ -305,6 +307,16 @@ def _suite_command(
             "--violation-branching"
             if configuration["violation_branching"]
             else "--no-violation-branching"
+        ),
+        (
+            "--adaptive-child-admission"
+            if configuration["adaptive_child_admission"]
+            else "--no-adaptive-child-admission"
+        ),
+        (
+            "--prepared-node-rows"
+            if configuration["prepared_node_rows"]
+            else "--no-prepared-node-rows"
         ),
         (
             "--mixed-precision-probes"
@@ -426,6 +438,8 @@ def _validate_suite_capabilities(
         "--frontier-wave-size",
         "--device-batch-size",
         "--child-admission-budget",
+        "--adaptive-child-admission",
+        "--prepared-node-rows",
         "--mixed-precision-probes",
         "--mixed-precision-polish",
         "--no-mixed-precision-polish",
@@ -650,6 +664,16 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
     parser.add_argument("--frontier-wave-size", type=int)
     parser.add_argument("--device-batch-size", type=int)
     parser.add_argument("--child-admission-budget", type=int)
+    parser.add_argument(
+        "--adaptive-child-admission",
+        action=argparse.BooleanOptionalAction,
+        default=False,
+    )
+    parser.add_argument(
+        "--prepared-node-rows",
+        action=argparse.BooleanOptionalAction,
+        default=True,
+    )
     parser.add_argument(
         "--mixed-precision-probes",
         action=argparse.BooleanOptionalAction,

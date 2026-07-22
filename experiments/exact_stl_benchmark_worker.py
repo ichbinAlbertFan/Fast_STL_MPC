@@ -293,6 +293,7 @@ def _build_problem(args: argparse.Namespace, runtime: RuntimeModules):
         frontier_wave_size=args.frontier_wave_size,
         device_batch_size=args.device_batch_size,
         child_admission_budget=args.child_admission_budget,
+        adaptive_child_admission=args.adaptive_child_admission,
         prepared_node_rows=args.prepared_node_rows,
         mixed_precision_probes=args.mixed_precision_probes,
         mixed_precision_polish=args.mixed_precision_polish,
@@ -509,6 +510,11 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
     parser.add_argument("--frontier-wave-size", type=int)
     parser.add_argument("--device-batch-size", type=int)
     parser.add_argument("--child-admission-budget", type=int)
+    parser.add_argument(
+        "--adaptive-child-admission",
+        action=argparse.BooleanOptionalAction,
+        default=False,
+    )
     parser.add_argument(
         "--prepared-node-rows",
         action=argparse.BooleanOptionalAction,
