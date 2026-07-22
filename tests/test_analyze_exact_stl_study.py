@@ -74,6 +74,13 @@ def _record(*, backend: str, variant: str, repetition: int = 0) -> dict:
             "numerical_nodes_parked": 1,
             "numerical_nodes_with_valid_bounds": 4,
             "probe_metadata_transfers": 6,
+            "fp32_candidate_batches": 2,
+            "fp32_candidate_lanes": 24,
+            "fp64_bound_verifications": 7,
+            "fp64_certificate_verifications": 3,
+            "fp64_probe_recoveries": 1,
+            "exact_polish_batches": 2,
+            "exact_polish_lanes": 5,
             "probe_batches": 4,
             "probe_lanes": 32,
             "padded_lanes": 0,
@@ -180,6 +187,26 @@ def test_analyze_writes_strict_paired_tables(tmp_path: Path):
     assert {int(row["frontier_waves"]) for row in run_rows} == {3}
     assert {int(row["deferred_child_admissions"]) for row in run_rows} == {5}
     assert {int(row["probe_metadata_transfers"]) for row in run_rows} == {6}
+    assert {
+        field: {int(row[field]) for row in run_rows}
+        for field in (
+            "fp32_candidate_batches",
+            "fp32_candidate_lanes",
+            "fp64_bound_verifications",
+            "fp64_certificate_verifications",
+            "fp64_probe_recoveries",
+            "exact_polish_batches",
+            "exact_polish_lanes",
+        )
+    } == {
+        "fp32_candidate_batches": {2},
+        "fp32_candidate_lanes": {24},
+        "fp64_bound_verifications": {7},
+        "fp64_certificate_verifications": {3},
+        "fp64_probe_recoveries": {1},
+        "exact_polish_batches": {2},
+        "exact_polish_lanes": {5},
+    }
     with (output / "ablations.csv").open(newline="", encoding="utf-8") as handle:
         ablation_rows = list(csv.DictReader(handle))
     assert {row["ablation"] for row in ablation_rows} == set(
@@ -206,6 +233,26 @@ def test_analyze_writes_strict_paired_tables(tmp_path: Path):
     } == {4.0}
     assert {float(row["probe_metadata_transfers_median"]) for row in scaling_rows} == {
         6.0
+    }
+    assert {
+        field: {float(row[f"{field}_median"]) for row in scaling_rows}
+        for field in (
+            "fp32_candidate_batches",
+            "fp32_candidate_lanes",
+            "fp64_bound_verifications",
+            "fp64_certificate_verifications",
+            "fp64_probe_recoveries",
+            "exact_polish_batches",
+            "exact_polish_lanes",
+        )
+    } == {
+        "fp32_candidate_batches": {2.0},
+        "fp32_candidate_lanes": {24.0},
+        "fp64_bound_verifications": {7.0},
+        "fp64_certificate_verifications": {3.0},
+        "fp64_probe_recoveries": {1.0},
+        "exact_polish_batches": {2.0},
+        "exact_polish_lanes": {5.0},
     }
     with (output / "stability.csv").open(newline="", encoding="utf-8") as handle:
         stability_rows = list(csv.DictReader(handle))

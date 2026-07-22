@@ -860,14 +860,14 @@ def generate_leaf(tilde_Q, tilde_R, tilde_M, A, B, reg=1e-8):
             jnp.concatenate(
                 [
                     A - vmap(lambda t: BRinv[t] @ tilde_M[t].T)(jnp.arange(T)),
-                    jnp.zeros([1, n, n]),
+                    jnp.zeros((1, n, n), dtype=A.dtype),
                 ]
             ),
             # The C matrices.
             jnp.concatenate(
                 [
                     vmap(lambda t: BRinv[t] @ B[t].T)(jnp.arange(T)),
-                    jnp.zeros([1, n, n]),
+                    jnp.zeros((1, n, n), dtype=A.dtype),
                 ]
             ),
             # The P matrices (J, in the notation of https://ieeexplore.ieee.org/document/9697418).
@@ -875,7 +875,7 @@ def generate_leaf(tilde_Q, tilde_R, tilde_M, A, B, reg=1e-8):
             - jnp.concatenate(
                 [
                     vmap(lambda t: MRinv[t] @ tilde_M[t].T)(jnp.arange(T)),
-                    jnp.zeros([1, n, n]),
+                    jnp.zeros((1, n, n), dtype=A.dtype),
                 ]
             ),
         ],

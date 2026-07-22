@@ -232,6 +232,7 @@ def _cell_configuration(
         "frontier_wave_size": args.frontier_wave_size,
         "device_batch_size": args.device_batch_size,
         "child_admission_budget": args.child_admission_budget,
+        "mixed_precision_probes": args.mixed_precision_probes,
         "max_nodes": max_nodes,
         "probe_iterations": probe_iterations,
         "backends": list(_ordered(args.backends, BACKENDS)),
@@ -300,6 +301,11 @@ def _suite_command(
             "--violation-branching"
             if configuration["violation_branching"]
             else "--no-violation-branching"
+        ),
+        (
+            "--mixed-precision-probes"
+            if configuration["mixed_precision_probes"]
+            else "--no-mixed-precision-probes"
         ),
     )
     optional_capacities = (
@@ -407,6 +413,7 @@ def _validate_suite_capabilities(
         "--frontier-wave-size",
         "--device-batch-size",
         "--child-admission-budget",
+        "--mixed-precision-probes",
         "--max-nodes",
         "--probe-iterations",
     )
@@ -503,6 +510,7 @@ def _validate_suite_manifest(
         "frontier_wave_size": configuration["frontier_wave_size"],
         "device_batch_size": configuration["device_batch_size"],
         "child_admission_budget": configuration["child_admission_budget"],
+        "mixed_precision_probes": configuration["mixed_precision_probes"],
         "max_nodes": configuration["max_nodes"],
         "probe_iterations": configuration["probe_iterations"],
         "lookahead_groups": configuration["lookahead_groups"],
@@ -622,6 +630,11 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
     parser.add_argument("--frontier-wave-size", type=int)
     parser.add_argument("--device-batch-size", type=int)
     parser.add_argument("--child-admission-budget", type=int)
+    parser.add_argument(
+        "--mixed-precision-probes",
+        action=argparse.BooleanOptionalAction,
+        default=False,
+    )
     parser.add_argument("--node-limits", nargs="+", type=int, default=(4096,))
     parser.add_argument(
         "--probe-iterations", nargs="+", type=int, default=(120,)

@@ -34,6 +34,13 @@ SOLVER_AUDIT_STAT_FIELDS = (
     "numerical_nodes_parked",
     "numerical_nodes_with_valid_bounds",
     "probe_metadata_transfers",
+    "fp32_candidate_batches",
+    "fp32_candidate_lanes",
+    "fp64_bound_verifications",
+    "fp64_certificate_verifications",
+    "fp64_probe_recoveries",
+    "exact_polish_batches",
+    "exact_polish_lanes",
 )
 
 

@@ -16,13 +16,19 @@ from .admm_tvlqr import verify_box_farkas_ray
 from .maps_rss import (
     BaseQP,
     MapsConfig,
+    MapsProbeCandidate,
     MapsProbeResult,
     MapsResult,
+    MapsState,
     MapsStatus,
     NodeRows,
+    NumericalFactorError,
     build_dual_bound_batch_kernel,
+    build_exact_polish_metric_factor,
     build_group_gershgorin_envelope,
     build_maps_batch_kernel,
+    build_maps_heterogeneous_batch_kernel,
+    build_maps_probe_candidate_batch_kernel,
     build_maps_probe_batch_kernel,
     build_metric_factor,
     conservative_stage_strong_convexity,
@@ -30,6 +36,7 @@ from .maps_rss import (
     exact_polish,
     initialize_maps_state,
     original_candidate_scores,
+    quadratic_objective,
     quadratic_objective_roundoff_bound,
     stack_nodes,
     validate_base_qp,
@@ -87,6 +94,7 @@ class TheorySolverConfig:
     frontier_wave_size: int | None = None
     device_batch_size: int | None = None
     child_admission_budget: int | None = None
+    mixed_precision_probes: bool = False
     max_nodes: int = 10_000
     probe_iterations: int = 160
     certificate_warmup: int = 8
@@ -181,6 +189,8 @@ class TheorySolverConfig:
             raise ValueError("objective_tolerance must be finite and positive")
         if not np.isfinite(self.objective_offset):
             raise ValueError("objective_offset must be finite")
+        if not isinstance(self.mixed_precision_probes, (bool, np.bool_)):
+            raise TypeError("mixed_precision_probes must be boolean")
 
     @property
     def effective_frontier_wave_size(self) -> int:
@@ -272,6 +282,13 @@ class TheorySolveStats:
     padded_lanes: int
     materialization_replays: int
     probe_metadata_transfers: int
+    fp32_candidate_batches: int
+    fp32_candidate_lanes: int
+    fp64_bound_verifications: int
+    fp64_certificate_verifications: int
+    fp64_probe_recoveries: int
+    exact_polish_batches: int
+    exact_polish_lanes: int
     frontier_waves: int
     max_frontier_size: int
     max_wave_nodes: int
@@ -478,6 +495,17 @@ def _sparse_ray_array(ray) -> tuple[tuple[int, int, float], ...]:
     )
 
 
+def _cast_floating_tree(value, dtype):
+    def cast(array):
+        return (
+            array.astype(dtype)
+            if jnp.issubdtype(array.dtype, jnp.floating)
+            else array
+        )
+
+    return jax.tree.map(cast, value)
+
+
 @lru_cache(maxsize=32)
 def _cached_probe_kernel(
     maps_config: MapsConfig,
@@ -504,6 +532,68 @@ def _cached_probe_kernel(
         eps_infeas=eps_infeas,
         control_lower=control_lower,
         control_upper=control_upper,
+    )
+
+
+@lru_cache(maxsize=32)
+def _cached_probe_candidate_kernel(
+    maps_config: MapsConfig,
+    iteration_limit: int,
+    candidate_warmup: int,
+    candidate_frequency: int,
+):
+    return build_maps_probe_candidate_batch_kernel(
+        maps_config,
+        iteration_limit=iteration_limit,
+        candidate_warmup=candidate_warmup,
+        candidate_frequency=candidate_frequency,
+    )
+
+
+@lru_cache(maxsize=32)
+def _cached_candidate_verifier_kernel(
+    eps_infeas: float,
+    control_limit: tuple[float, ...],
+    horizon: int,
+    dtype_name: str,
+):
+    if control_limit:
+        limit = jnp.asarray(control_limit, dtype=np.dtype(dtype_name))
+        control_lower = -jnp.tile(limit[None], (horizon, 1))
+        control_upper = jnp.tile(limit[None], (horizon, 1))
+    else:
+        control_lower = None
+        control_upper = None
+
+    def verify_one(base, rows, multiplier, ray, dual_factor, strong_convexity):
+        bound = evaluate_dual_lower_bound(
+            base,
+            rows,
+            multiplier.astype(base.Q.dtype),
+            dual_factor,
+            strong_convexity,
+        )
+        certificate = verify_box_farkas_ray(
+            base.A,
+            base.B,
+            rows.C,
+            rows.D,
+            base.c,
+            rows.lb,
+            rows.ub,
+            ray.astype(base.Q.dtype),
+            atol=eps_infeas,
+            rtol=eps_infeas,
+            control_lower=control_lower,
+            control_upper=control_upper,
+        )
+        return bound, certificate
+
+    return jax.jit(
+        jax.vmap(
+            verify_one,
+            in_axes=(None, 0, 0, 0, None, None),
+        )
     )
 
 
@@ -540,6 +630,14 @@ def _cached_route_screen_kernel(maps_config: MapsConfig):
         maps_config,
         iteration_limit=maps_config.screen_iterations,
         screened=True,
+    )
+
+
+@lru_cache(maxsize=32)
+def _cached_heterogeneous_polish_kernel(maps_config: MapsConfig):
+    return build_maps_heterogeneous_batch_kernel(
+        maps_config,
+        iteration_limit=maps_config.polish_iterations,
     )
 
 
@@ -599,6 +697,62 @@ class _ProbeRuntime:
             self.probe_kernel,
             self.bound_kernel,
         )
+        self.polish_batch_kernel = _cached_heterogeneous_polish_kernel(
+            self.polish_config
+        )
+        self.fp64_verifier_kernel = _cached_candidate_verifier_kernel(
+            config.eps_infeas,
+            tuple(float(value) for value in task.control_limit),
+            task.horizon,
+            np.dtype(base.Q.dtype).name,
+        )
+        self.candidate_base = None
+        self.candidate_metric = None
+        self.candidate_factor = None
+        self.candidate_kernel = None
+        self.candidate_verifier_kernel = None
+        self.mixed_precision_available = False
+        if config.mixed_precision_probes:
+            try:
+                candidate_dtype = jnp.float32
+                self.candidate_base = _cast_floating_tree(base, candidate_dtype)
+                candidate_mandatory = _cast_floating_tree(
+                    basis.mandatory_rows,
+                    candidate_dtype,
+                )
+                candidate_groups = tuple(
+                    tuple(
+                        _cast_floating_tree(choice.rows, candidate_dtype)
+                        for choice in group
+                    )
+                    for group in basis.event_groups + basis.obstacle_groups
+                )
+                self.candidate_metric = build_group_gershgorin_envelope(
+                    candidate_mandatory,
+                    candidate_groups,
+                    base=self.candidate_base,
+                )
+                self.candidate_factor = _cast_floating_tree(
+                    build_metric_factor(
+                        self.candidate_base,
+                        self.candidate_metric,
+                        rho=config.rho,
+                    ),
+                    candidate_dtype,
+                )
+            except (NumericalFactorError, FloatingPointError, OverflowError):
+                self.candidate_base = None
+                self.candidate_metric = None
+                self.candidate_factor = None
+            else:
+                self.mixed_precision_available = True
+                self.candidate_kernel = _cached_probe_candidate_kernel(
+                    config.maps,
+                    config.probe_iterations,
+                    config.certificate_warmup,
+                    config.certificate_frequency,
+                )
+                self.candidate_verifier_kernel = self.fp64_verifier_kernel
 
     def synchronize_setup(self) -> None:
         _block_until_ready_tree(
@@ -607,6 +761,8 @@ class _ProbeRuntime:
                 self.factor,
                 self.dual_factor,
                 self.strong_convexity,
+                self.candidate_metric,
+                self.candidate_factor,
             )
         )
 
@@ -628,6 +784,26 @@ class _ProbeRuntime:
         return result
 
     def solve(
+        self,
+        rows: tuple[NodeRows, ...],
+        need_full: tuple[bool, ...] | None = None,
+    ) -> tuple[_ProbeEvaluation, ...]:
+        if (
+            self.config.mixed_precision_probes
+            and self.mixed_precision_available
+        ):
+            if need_full is None:
+                need_full = (True,) * len(rows)
+            return self._solve_mixed(
+                rows,
+                need_full,
+                page_size=self.config.effective_node_batch_size,
+            )
+        if self.config.mixed_precision_probes:
+            self.counters["fp64_probe_recoveries"] += len(rows)
+        return self._solve_fp64(rows, need_full)
+
+    def _solve_fp64(
         self,
         rows: tuple[NodeRows, ...],
         need_full: tuple[bool, ...] | None = None,
@@ -754,6 +930,161 @@ class _ProbeRuntime:
                 )
         return tuple(output)
 
+    def _solve_mixed(
+        self,
+        rows: tuple[NodeRows, ...],
+        need_full: tuple[bool, ...],
+        *,
+        page_size: int,
+    ) -> tuple[_ProbeEvaluation, ...]:
+        """Generate FP32 candidates and make every exact decision in FP64."""
+        if not rows:
+            return ()
+        if len(need_full) != len(rows):
+            raise ValueError("need_full must match the probe row count")
+        if (
+            self.candidate_base is None
+            or self.candidate_metric is None
+            or self.candidate_factor is None
+            or self.candidate_kernel is None
+            or self.candidate_verifier_kernel is None
+        ):
+            raise RuntimeError("mixed-precision runtime was not initialized")
+
+        pending = []
+        device_started = time.perf_counter()
+        for start in range(0, len(rows), page_size):
+            page = list(rows[start:start + page_size])
+            actual = len(page)
+            page.extend([page[-1]] * (page_size - actual))
+            batched_rows = stack_nodes(page)
+            candidate_rows = _cast_floating_tree(batched_rows, jnp.float32)
+            candidates: MapsProbeCandidate = self.candidate_kernel(
+                self.candidate_base,
+                candidate_rows,
+                self.candidate_metric,
+                self.candidate_factor,
+            )
+            multiplier_candidates = (
+                self.candidate_factor.rho * candidates.result.y
+            )
+            bounds, certificates = self.candidate_verifier_kernel(
+                self.base,
+                batched_rows,
+                multiplier_candidates,
+                candidates.farkas_ray,
+                self.dual_factor,
+                self.strong_convexity,
+            )
+            pending.append(
+                (start, actual, candidates, bounds, certificates)
+            )
+            self.counters["probe_batches"] += 1
+            self.counters["probe_lanes"] += actual
+            self.counters["padded_lanes"] += page_size - actual
+            self.counters["fp32_candidate_batches"] += 1
+            self.counters["fp32_candidate_lanes"] += actual
+            self.counters["fp64_bound_verifications"] += actual
+            self.counters["fp64_certificate_verifications"] += actual
+
+        _block_until_ready_tree(
+            tuple(
+                (candidates, bounds, certificates)
+                for _, _, candidates, bounds, certificates in pending
+            )
+        )
+        self._record_seconds(
+            "probe_device_seconds",
+            time.perf_counter() - device_started,
+        )
+        metadata_pages = self._device_get_probe(
+            tuple(
+                (
+                    certificates.certified,
+                    bounds.valid,
+                    bounds.value,
+                )
+                for _, _, _, bounds, certificates in pending
+            )
+        )
+
+        output: list[_ProbeEvaluation | None] = [None] * len(rows)
+        recovery_indices: list[int] = []
+        for (
+            start,
+            actual,
+            candidates,
+            _,
+            certificates,
+        ), metadata in zip(pending, metadata_pages):
+            certified, bound_valid, bound_value = (
+                np.asarray(value) for value in metadata
+            )
+            for lane_index in range(actual):
+                global_index = start + lane_index
+                lane_certified = bool(certified[lane_index])
+                lower_bound = (
+                    float(bound_value[lane_index])
+                    if bool(bound_valid[lane_index])
+                    and np.isfinite(bound_value[lane_index])
+                    else None
+                )
+                if not lane_certified and lower_bound is None:
+                    recovery_indices.append(global_index)
+                    continue
+                status = (
+                    MapsStatus.QP_INFEASIBLE
+                    if lane_certified
+                    else MapsStatus.MAX_ITER
+                )
+                materialize = lane_certified or need_full[global_index]
+                probe = None
+                if materialize:
+                    result = jax.tree.map(
+                        lambda value: value[lane_index],
+                        candidates.result,
+                    )
+                    result = _cast_floating_tree(result, self.base.Q.dtype)
+                    objective = quadratic_objective(
+                        self.base,
+                        result.x,
+                        result.u,
+                    )
+                    result = result._replace(
+                        status=jnp.asarray(status, dtype=jnp.int32),
+                        objective=objective,
+                    )
+                    certificate = jax.tree.map(
+                        lambda value: value[lane_index],
+                        certificates,
+                    )
+                    probe = MapsProbeResult(
+                        result,
+                        certificate,
+                        jnp.asarray(False),
+                    )
+                output[global_index] = _ProbeEvaluation(
+                    probe=probe,
+                    status=status,
+                    certified=lane_certified,
+                    numerical_conflict=False,
+                    lower_bound=lower_bound,
+                )
+
+        if recovery_indices:
+            recovered = self._solve_fp64(
+                tuple(rows[index] for index in recovery_indices),
+                tuple(need_full[index] for index in recovery_indices),
+            )
+            self.counters["fp64_probe_recoveries"] += len(recovery_indices)
+            for index, evaluation in zip(recovery_indices, recovered):
+                output[index] = evaluation
+        if any(evaluation is None for evaluation in output):
+            raise RuntimeError("mixed-precision probe did not fill every lane")
+        return tuple(
+            evaluation for evaluation in output if evaluation is not None
+        )
+
     def screen_route_candidates(
         self,
         candidates: tuple[CompiledSchedule, ...],
@@ -785,16 +1116,50 @@ class _ProbeRuntime:
                 psd_tol=self.config.maps.psd_tol,
             )
             device_started = time.perf_counter()
-            factor = build_metric_factor(
-                self.base,
-                metric,
-                rho=self.config.rho,
-                jitter_max=self.config.maps.jitter_max,
-            )
             page = list(family)
             page.extend([page[-1]] * (page_size - actual))
             batched_rows = stack_nodes(tuple(item.rows for item in page))
-            solved = kernel(self.base, batched_rows, metric, factor)
+            use_mixed = (
+                self.config.mixed_precision_probes
+                and self.mixed_precision_available
+            )
+            if use_mixed:
+                assert self.candidate_base is not None
+                candidate_metric = _cast_floating_tree(metric, jnp.float32)
+                try:
+                    candidate_factor = _cast_floating_tree(
+                        build_metric_factor(
+                            self.candidate_base,
+                            candidate_metric,
+                            rho=self.config.rho,
+                            jitter_max=self.config.maps.jitter_max,
+                        ),
+                        jnp.float32,
+                    )
+                except (NumericalFactorError, FloatingPointError, OverflowError):
+                    use_mixed = False
+            if use_mixed:
+                solved = kernel(
+                    self.candidate_base,
+                    _cast_floating_tree(batched_rows, jnp.float32),
+                    candidate_metric,
+                    candidate_factor,
+                )
+                solved = _cast_floating_tree(solved, self.base.Q.dtype)
+                objectives = jax.vmap(
+                    lambda x, u: quadratic_objective(self.base, x, u)
+                )(solved.x, solved.u)
+                solved = solved._replace(objective=objectives)
+            else:
+                if self.config.mixed_precision_probes:
+                    self.counters["fp64_probe_recoveries"] += actual
+                factor = build_metric_factor(
+                    self.base,
+                    metric,
+                    rho=self.config.rho,
+                    jitter_max=self.config.maps.jitter_max,
+                )
+                solved = kernel(self.base, batched_rows, metric, factor)
             _block_until_ready_tree(solved)
             self._record_seconds(
                 "probe_device_seconds",
@@ -829,6 +1194,18 @@ class _ProbeRuntime:
         """Run literal-probe pages and retain certificates plus dual bounds."""
         if not rows:
             return ()
+        if (
+            self.config.mixed_precision_probes
+            and self.mixed_precision_available
+        ):
+            evaluations = self._solve_mixed(
+                rows,
+                (False,) * len(rows),
+                page_size=self.config.effective_device_batch_size,
+            )
+            return self._certificate_summaries(rows, evaluations)
+        if self.config.mixed_precision_probes:
+            self.counters["fp64_probe_recoveries"] += len(rows)
         output: list[_CertificateSummary] = []
         page_size = self.config.effective_device_batch_size
         pending = []
@@ -957,6 +1334,76 @@ class _ProbeRuntime:
             )
         return tuple(output)
 
+    def _certificate_summaries(
+        self,
+        rows: tuple[NodeRows, ...],
+        evaluations: tuple[_ProbeEvaluation, ...],
+    ) -> tuple[_CertificateSummary, ...]:
+        if len(rows) != len(evaluations):
+            raise ValueError("certificate rows and evaluations must match")
+        certified_indices = tuple(
+            index
+            for index, evaluation in enumerate(evaluations)
+            if evaluation.certified
+        )
+        certificate_devices = []
+        for index in certified_indices:
+            probe = evaluations[index].probe
+            if probe is None:
+                raise RuntimeError("certified mixed probe was not materialized")
+            certificate_devices.append(probe.certificate)
+        certificate_values = (
+            self._device_get_probe(tuple(certificate_devices))
+            if certificate_devices
+            else ()
+        )
+        certified = dict(zip(certified_indices, certificate_values))
+
+        summaries = []
+        for index, (row, evaluation) in enumerate(zip(rows, evaluations)):
+            certificate = certified.get(index)
+            if certificate is None:
+                summaries.append(
+                    _CertificateSummary(
+                        status=evaluation.status,
+                        certified=False,
+                        numerical_conflict=evaluation.numerical_conflict,
+                        lower_bound=_valid_lower_bound(evaluation),
+                        shifted_support=0.0,
+                        corrected_support=0.0,
+                        control_minimum=0.0,
+                        support_tolerance=0.0,
+                        roundoff_bound=0.0,
+                        adjoint_residual=0.0,
+                        bound_domain_violation=0.0,
+                        ray_shape=tuple(int(value) for value in row.lb.shape),
+                        ray_entries=(),
+                    )
+                )
+                continue
+            summaries.append(
+                _CertificateSummary(
+                    status=evaluation.status,
+                    certified=bool(np.asarray(certificate.certified)),
+                    numerical_conflict=evaluation.numerical_conflict,
+                    lower_bound=_valid_lower_bound(evaluation),
+                    shifted_support=float(certificate.shifted_support),
+                    corrected_support=float(certificate.corrected_support),
+                    control_minimum=float(certificate.control_minimum),
+                    support_tolerance=float(certificate.support_tolerance),
+                    roundoff_bound=float(certificate.roundoff_bound),
+                    adjoint_residual=float(certificate.adjoint_residual_inf),
+                    bound_domain_violation=float(
+                        certificate.bound_domain_violation
+                    ),
+                    ray_shape=tuple(
+                        int(value) for value in certificate.ray.shape
+                    ),
+                    ray_entries=_sparse_ray_array(certificate.ray),
+                )
+            )
+        return tuple(summaries)
+
     def polish(
         self,
         rows: NodeRows,
@@ -965,6 +1412,8 @@ class _ProbeRuntime:
         primal_only: bool = False,
     ) -> _ProbeEvaluation:
         refinement_started = time.perf_counter()
+        self.counters["exact_polish_batches"] += 1
+        self.counters["exact_polish_lanes"] += 1
         transported = (
             initialize_maps_state(
                 self.base,
@@ -1028,6 +1477,132 @@ class _ProbeRuntime:
                 else None
             ),
         )
+
+    def polish_batch(
+        self,
+        rows: tuple[NodeRows, ...],
+        warm_starts: tuple[MapsResult, ...],
+        *,
+        primal_only: tuple[bool, ...] | None = None,
+    ) -> tuple[_ProbeEvaluation, ...]:
+        """Run node-specific exact-Gram refinements in heterogeneous batches."""
+        if not rows:
+            return ()
+        if len(rows) != len(warm_starts):
+            raise ValueError("polish rows and warm starts must match")
+        if primal_only is None:
+            primal_only = (False,) * len(rows)
+        if len(primal_only) != len(rows):
+            raise ValueError("primal_only must match polish rows")
+        if len(rows) == 1:
+            return (
+                self.polish(
+                    rows[0],
+                    warm_starts[0],
+                    primal_only=primal_only[0],
+                ),
+            )
+
+        refinement_started = time.perf_counter()
+        metrics = []
+        factors = []
+        states = []
+        for row, warm_start, reset_dual in zip(
+            rows,
+            warm_starts,
+            primal_only,
+        ):
+            metric, factor = build_exact_polish_metric_factor(
+                self.polish_config,
+                self.base,
+                row,
+                rho=self.config.rho,
+            )
+            metrics.append(metric)
+            factors.append(factor)
+            states.append(
+                initialize_maps_state(
+                    self.base,
+                    row,
+                    x=warm_start.x,
+                    u=warm_start.u,
+                )
+                if reset_dual
+                else MapsState(
+                    warm_start.x,
+                    warm_start.u,
+                    warm_start.w,
+                    warm_start.y,
+                )
+            )
+
+        batched_rows = stack_nodes(rows)
+        batched_metrics = jax.tree.map(
+            lambda *values: jnp.stack(values),
+            *metrics,
+        )
+        batched_factors = jax.tree.map(
+            lambda *values: jnp.stack(values),
+            *factors,
+        )
+        batched_states = jax.tree.map(
+            lambda *values: jnp.stack(values),
+            *states,
+        )
+        polished = self.polish_batch_kernel(
+            self.base,
+            batched_rows,
+            batched_metrics,
+            batched_factors,
+            batched_states,
+        )
+        bounds, certificates = self.fp64_verifier_kernel(
+            self.base,
+            batched_rows,
+            self.config.rho * polished.y,
+            jnp.zeros_like(batched_rows.lb),
+            self.dual_factor,
+            self.strong_convexity,
+        )
+        _block_until_ready_tree((polished, bounds, certificates))
+        status_values, bound_valid, bound_values = jax.device_get(
+            (polished.status, bounds.valid, bounds.value)
+        )
+        self.counters["exact_polish_batches"] += 1
+        self.counters["exact_polish_lanes"] += len(rows)
+        self._record_seconds(
+            "polish_refinement_seconds",
+            time.perf_counter() - refinement_started,
+        )
+
+        evaluations = []
+        for index in range(len(rows)):
+            result = jax.tree.map(lambda value: value[index], polished)
+            certificate = jax.tree.map(
+                lambda value: value[index],
+                certificates,
+            )
+            lower_bound = (
+                float(bound_values[index])
+                if bool(bound_valid[index])
+                and np.isfinite(bound_values[index])
+                else None
+            )
+            status = MapsStatus(int(status_values[index]))
+            evaluations.append(
+                _ProbeEvaluation(
+                    probe=MapsProbeResult(
+                        result,
+                        certificate,
+                        jnp.asarray(False),
+                    ),
+                    status=status,
+                    certified=False,
+                    numerical_conflict=False,
+                    lower_bound=lower_bound,
+                )
+            )
+        return tuple(evaluations)
 
 
 def _is_certified_infeasible(evaluation: _ProbeEvaluation) -> bool:
@@ -2047,6 +2622,13 @@ def solve_event_stl_miqp(
         "padded_lanes": 0,
         "materialization_replays": 0,
         "probe_metadata_transfers": 0,
+        "fp32_candidate_batches": 0,
+        "fp32_candidate_lanes": 0,
+        "fp64_bound_verifications": 0,
+        "fp64_certificate_verifications": 0,
+        "fp64_probe_recoveries": 0,
+        "exact_polish_batches": 0,
+        "exact_polish_lanes": 0,
         "frontier_waves": 0,
         "max_frontier_size": 1,
         "max_wave_nodes": 0,
@@ -2398,6 +2980,94 @@ def solve_event_stl_miqp(
             need_full,
         )
 
+        completion_inspections: dict[
+            int,
+            tuple[
+                tuple[tuple[tuple[int, int], ...], ...],
+                _RelaxationCandidate | None,
+                int | None,
+            ],
+        ] = {}
+        prepolished_completions: dict[int, _ProbeEvaluation] = {}
+        remaining_completion_polishes = (
+            config.relaxation_completion_polish_attempts
+            - counters["relaxation_completion_polishes"]
+        )
+        if remaining_completion_polishes > 1:
+            polish_specs: list[
+                tuple[_FrontierNode, CompiledWitnessProbe, _ProbeEvaluation]
+            ] = []
+            for node, item, evaluation in zip(
+                active_nodes,
+                compiled,
+                evaluations,
+            ):
+                if (
+                    node.node_id not in completion_node_ids
+                    or evaluation.probe is None
+                    or _is_certified_infeasible(evaluation)
+                ):
+                    continue
+                preliminary_bound = node.inherited_lower_bound
+                valid_bound = _valid_lower_bound(evaluation)
+                if valid_bound is not None:
+                    preliminary_bound = max(preliminary_bound, valid_bound)
+                if (
+                    np.isfinite(incumbent_objective)
+                    and preliminary_bound
+                    >= incumbent_objective
+                    - _objective_allowance(
+                        incumbent_objective,
+                        config.objective_tolerance,
+                        config.objective_offset,
+                    )
+                ):
+                    continue
+                with timings.validation():
+                    candidate, violation_group = _inspect_relaxation_candidate(
+                        task,
+                        base,
+                        model,
+                        basis,
+                        node.state,
+                        nogoods,
+                        evaluation.probe.result,
+                        config.maps.original_tolerance,
+                        config.require_continuous_obstacle_validation,
+                        node.node_id,
+                    )
+                completion_inspections[node.node_id] = (
+                    tuple(nogoods),
+                    candidate,
+                    violation_group,
+                )
+                if candidate is not None or violation_group is not None:
+                    continue
+                with timings.validation():
+                    needs_polish = not validate_qp_result(
+                        base,
+                        item.rows,
+                        evaluation.probe.result,
+                        tolerance=config.maps.original_tolerance,
+                    ).valid
+                if needs_polish:
+                    polish_specs.append((node, item, evaluation))
+                if len(polish_specs) >= remaining_completion_polishes:
+                    break
+            if len(polish_specs) > 1:
+                polished = runtime.polish_batch(
+                    tuple(item.rows for _, item, _ in polish_specs),
+                    tuple(
+                        evaluation.probe.result
+                        for _, _, evaluation in polish_specs
+                    ),
+                )
+                counters["relaxation_completion_polishes"] += len(polish_specs)
+                prepolished_completions = {
+                    node.node_id: evaluation
+                    for (node, _, _), evaluation in zip(polish_specs, polished)
+                }
+
         for node, item, evaluation in zip(active_nodes, compiled, evaluations):
             counters["nodes_processed"] += 1
             assumptions = singleton_literals(model, node.state)
@@ -2472,28 +3142,41 @@ def solve_event_stl_miqp(
                 and evaluation.probe is not None
             ):
                 counters["relaxation_completion_attempts"] += 1
-                with timings.validation():
-                    relaxation_candidate, violation_group = (
-                        _inspect_relaxation_candidate(
-                            task,
-                            base,
-                            model,
-                            basis,
-                            node.state,
-                            nogoods,
-                            evaluation.probe.result,
-                            config.maps.original_tolerance,
-                            config.require_continuous_obstacle_validation,
-                            node.node_id,
+                cached_inspection = completion_inspections.get(node.node_id)
+                if (
+                    cached_inspection is not None
+                    and cached_inspection[0] == tuple(nogoods)
+                ):
+                    _, relaxation_candidate, violation_group = cached_inspection
+                else:
+                    with timings.validation():
+                        relaxation_candidate, violation_group = (
+                            _inspect_relaxation_candidate(
+                                task,
+                                base,
+                                model,
+                                basis,
+                                node.state,
+                                nogoods,
+                                evaluation.probe.result,
+                                config.maps.original_tolerance,
+                                config.require_continuous_obstacle_validation,
+                                node.node_id,
+                            )
                         )
-                    )
                 candidate_result = evaluation.probe.result
+                prepolished_evaluation = prepolished_completions.get(
+                    node.node_id
+                )
                 should_polish_completion = False
                 if (
                     relaxation_candidate is None
                     and violation_group is None
-                    and counters["relaxation_completion_polishes"]
-                    < config.relaxation_completion_polish_attempts
+                    and (
+                        prepolished_evaluation is not None
+                        or counters["relaxation_completion_polishes"]
+                        < config.relaxation_completion_polish_attempts
+                    )
                 ):
                     with timings.validation():
                         should_polish_completion = not validate_qp_result(
@@ -2503,11 +3186,13 @@ def solve_event_stl_miqp(
                             tolerance=config.maps.original_tolerance,
                         ).valid
                 if should_polish_completion:
-                    counters["relaxation_completion_polishes"] += 1
-                    polished_evaluation = runtime.polish(
-                        item.rows,
-                        candidate_result,
-                    )
+                    polished_evaluation = prepolished_evaluation
+                    if polished_evaluation is None:
+                        counters["relaxation_completion_polishes"] += 1
+                        polished_evaluation = runtime.polish(
+                            item.rows,
+                            candidate_result,
+                        )
                     candidate_result = polished_evaluation.probe.result
                     if _is_unverified_numerical(expansion_evaluation):
                         expansion_evaluation = polished_evaluation

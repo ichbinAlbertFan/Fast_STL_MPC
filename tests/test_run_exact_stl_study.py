@@ -22,6 +22,8 @@ def _help_text() -> str:
             "--frontier-wave-size",
             "--device-batch-size",
             "--child-admission-budget",
+            "--mixed-precision-probes",
+            "--no-mixed-precision-probes",
             "--max-nodes",
             "--probe-iterations",
             "--relaxation-completions",
@@ -194,6 +196,7 @@ def test_wave_and_batch_controls_reach_suite_command_and_cell_record(
         "64",
         "--child-admission-budget",
         "5",
+        "--mixed-precision-probes",
     )
 
     cell = study.build_cells(args)[0]
@@ -201,9 +204,11 @@ def test_wave_and_batch_controls_reach_suite_command_and_cell_record(
     assert cell.configuration["frontier_wave_size"] == 12
     assert cell.configuration["device_batch_size"] == 64
     assert cell.configuration["child_admission_budget"] == 5
+    assert cell.configuration["mixed_precision_probes"] is True
     assert cell.command[cell.command.index("--frontier-wave-size") + 1] == "12"
     assert cell.command[cell.command.index("--device-batch-size") + 1] == "64"
     assert cell.command[cell.command.index("--child-admission-budget") + 1] == "5"
+    assert "--mixed-precision-probes" in cell.command
 
 
 @pytest.mark.parametrize(
@@ -308,6 +313,7 @@ def test_completed_cell_validates_child_manifest_and_records_status(
             "order_seed": 20260722,
             "T": 20,
             "page_size": 16,
+            "mixed_precision_probes": False,
             "max_nodes": 64,
             "probe_iterations": 80,
             "lookahead_groups": 1,

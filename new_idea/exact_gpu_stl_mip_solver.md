@@ -27,23 +27,31 @@ the exact fragment.
    only for an exact matrix match.
 3. Compile a partial node using mandatory rows plus singleton literals only.
    Every unresolved group is omitted, so the QP is a relaxation of every child.
-4. Solve fixed-shape pages with the shared-metric MAPS/RSS kernel. Screening
-   pages use a metadata-only JIT result; full trajectories are retained only
-   for leaves, bounded primal attempts, or certified-conflict replay.
+4. Solve fixed-shape pages with the shared-metric MAPS/RSS kernel. Frontier
+   wave, device page, and child-admission sizes are independent. All pages in
+   one logical probe round are launched before one synchronization and one
+   aggregated metadata transfer; full trajectories are retained only for
+   leaves, bounded primal attempts, or accepted-certificate replay.
 5. Use conservative quadratic dual bounds for objective pruning.
 6. Reuse categorical literal probes as strong-branch lookahead: the minimum
    valid child bound strengthens the parent union, and child-specific bounds
    drive branch ordering and pruning without changing exactness.
-7. Promote infeasibility only after an independent FP64 bounded-domain Farkas
-   verifier accepts the ray. A metadata-only detection replay is accepted only
-   with the replay's own status, bound, certificate flag, and ray.
+7. Optionally generate ADMM multiplier and Farkas candidates in FP32, then
+   evaluate every lower bound and certificate against the original FP64
+   `BaseQP`, rows, and bounded control domain. FP32 status, objective, or ray is
+   never itself a BnB decision. Failed FP32 setup, or a lane with neither an
+   accepted FP64 certificate nor a valid FP64 bound, falls back to the original
+   FP64 probe.
 8. Turn accepted conflicts into no-good clauses and apply global unit
    propagation. Literals whose fixed-layout rows have exactly zero ray
    multipliers are removed only after model/basis ordering, unique row
    ownership, and actual compiled-row equality checks; any mismatch retains the
    original conjunction.
 9. Branch categorically on one STL group so its alternatives form a complete
-   schedule partition and map naturally to a GPU page.
+   schedule partition. Child probes and their verified bounds are retained in
+   a deferred branch bundle; only a bounded number of best children enter the
+   next frontier wave. The bundle's minimum remaining bound stays in the global
+   lower-bound calculation, so deferral cannot create false optimality.
 10. Once all event groups in a node are singleton, treat the remaining obstacle
     groups lazily. Inspect the event-fixed relaxation trajectory against the
     actual fixed-layout rows of every still-allowed obstacle cell, complete the
@@ -53,11 +61,14 @@ the exact fragment.
     subtree is closed without enumerating its leaves. This is an exact
     relaxation-completion test, not rounding-based pruning.
 11. A bounded exact-Gram refinement is used when the shared-envelope iterate has
-    not converged enough to satisfy the fixed event rows. `MAX_ITER` is never
-    promoted: only a converged, original-unit validated refinement can become an
-    incumbent or close a partition. If a trajectory violates an unresolved
-    group, that group may be chosen for the next complete categorical partition,
-    but no option is deleted from the violation alone.
+    not converged enough to satisfy the fixed event rows. Node-specific exact
+    Grams, TVLQR/PAS factors, and warm states remain distinct, but same-shape
+    refinements in one wave are stacked into a heterogeneous batch. Results are
+    still consumed in the original node order. `MAX_ITER` is never promoted:
+    only a converged, original-unit validated refinement can become an incumbent
+    or close a partition. If a trajectory violates an unresolved group, that
+    group may be chosen for the next complete categorical partition, but no
+    option is deleted from the violation alone.
 12. Build a bounded route-guided candidate pool without changing the search
     partition. Route-specific logic-family envelopes batch the guide solves on
     the accelerator, an original-unit residual score selects a small top set,
@@ -69,9 +80,26 @@ the exact fragment.
     incumbent. A guide may be stricter than the exact leaf; that is valid for an
     upper bound but never for pruning.
 
-The dynamics remain stage-local: all continuous kernels preserve the
+The dynamics remain stage-local: all shared and node-specific kernels preserve the
 `(x_t, u_t, x_{t+1})` structure required by TVLQR/PAS. Logic is handled outside
 the QP kernel; it does not introduce dense cross-time rows.
+
+## Adaptive Wavefront and Numerical Backpressure
+
+The solver no longer equates a larger GPU page with a larger active search
+frontier. `frontier_wave_size` limits nodes selected by best bound,
+`device_batch_size` controls fixed-shape accelerator pages, and
+`child_admission_budget` limits how many deferred categorical children may enter
+one wave. Increasing device width can therefore reduce launches without
+unconditionally admitting more low-quality branches.
+
+Numerical outcomes also carry explicit backpressure. A converged FP64 probe may
+continue normally. A `MAX_ITER` lane may contribute only an independently
+verified FP64 lower bound and remains eligible for a complete categorical
+partition. A lane with no valid bound and no verified certificate is parked as
+unresolved; it is not silently requeued as evidence and cannot be reported as
+optimal or infeasible. Non-finite and other unverified numerical states never
+delete a branch.
 
 ## Certificate Semantics
 
@@ -101,8 +129,9 @@ trajectory, and it also enforces domain support and learned no-goods.
 This exploits a common STL-MPC case that ordinary eager BnB misses: many
 obstacle disjunctions are nonbinding after a temporal schedule is chosen. The
 worst-case combinatorics remain exponential when they are binding. An invalid
-or unconverged trajectory merely falls back to ordinary branching; it cannot
-produce a cut.
+or unconverged trajectory cannot produce a cut. A `MAX_ITER` probe with a
+separately valid FP64 bound may still support ordinary complete branching;
+without such a bound the node remains unresolved.
 
 ## Current Complex Results
 
@@ -198,16 +227,39 @@ experimental claims without changing solver semantics:
 These tools establish the experimental protocol. The first clean CPU/CUDA table
 is recorded above; broader scaling and ablation tables are still required.
 
+## Post-redesign CPU Smoke Evidence
+
+A local warm CPU comparison on 2026-07-22 used `T=20`, page/wave size 16,
+child-admission budget 4, 80 probe iterations, and the same 64-node limit on
+`multi_task_merge`. Both precision modes returned `NODE_LIMIT`, the same
+validated upper bound to `8e-13`, and lower bounds differing by `3.1e-7`.
+
+| probe mode | wall (s) | probe device (s) | exact polish (s) | polish batches / lanes | gap |
+|---|---:|---:|---:|---:|---:|
+| FP64 | 10.840 | 4.028 | 2.876 | 5 / 10 | 0.171025% |
+| FP32 candidate + FP64 verify | 12.290 | 4.978 | 2.964 | 5 / 10 | 0.171022% |
+
+The heterogeneous refinement path halved the number of refinement launches in
+this run. Relative to the earlier serial-refinement CPU evidence for the same
+scene (`15.840s` wall and about `8.14s` refinement), the current FP64 smoke run
+is materially faster, although the revisions contain other scheduler changes
+and this is not a controlled single-feature speedup claim. Mixed precision is
+slower on CPU, as expected; it remains disabled by default and requires a new
+paired CUDA study before any acceleration claim.
+
 ## Publication Gaps
 
 The implementation is now a credible exact-solver prototype, but it is not yet
 a complete paper result. Remaining work is:
 
-1. Redesign GPU execution before making a speedup claim. The first clean paired
-   study is slower on CUDA. The next implementation must batch work across
-   frontier nodes, retain more queue/metadata state on device, and reduce the
-   per-node synchronization path. Page-size and horizon scaling should then be
-   rerun on both the available consumer GPU and hardware with stronger FP64.
+1. Validate the redesigned execution before making a speedup claim. Adaptive
+   frontier waves, deferred child admission, aggregated probe transfers,
+   verified mixed precision, and heterogeneous exact-refinement batches are now
+   implemented. The first clean paired study predates these changes and is
+   slower on CUDA. Page/wave/admission, precision, and horizon scaling must be
+   rerun on the available consumer GPU and on hardware with stronger FP64.
+   Keeping more frontier selection state on device remains a later option if
+   metadata synchronization is still dominant.
 2. Run the implemented exhaustive OSQP, MAPS heuristic, eager/lazy,
    strong-branch, violation-branch, and route-screen comparisons at publication
    scale. A commercial MIQP solver and deeper propagation/certificate/no-good/
@@ -217,9 +269,11 @@ a complete paper result. Remaining work is:
    continuously validated incumbent within 64 nodes, but the remaining optimality
    gap is large. Lower-bound/search scaling, rather than incumbent discovery, is
    now the limiting issue on that stress case.
-4. Batch event-fixed exact refinements on GPU if their frequency grows. The
-   current bounded refinement path uses a node-specific exact Gram factor and
-   is intentionally sparse, but it is not yet a panelized throughput path.
+4. Measure heterogeneous exact-refinement batching by cohort size. The current
+   path stacks lane-specific exact factors and removes launches, but factor
+   construction is still host-orchestrated and repeated common factor leaves
+   are stacked. Further panelization is justified only if the CUDA ablation
+   shows this remains material.
 5. Decide whether the paper claims sampled-time exactness only or adds a separate
    exact segment-corridor formulation. Continuous validation alone is a safety
    gate, not completeness for all continuous-time collision-free trajectories.

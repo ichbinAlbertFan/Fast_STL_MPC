@@ -82,12 +82,14 @@ def test_wave_and_batch_controls_reach_worker_commands(tmp_path: Path):
         "64",
         "--child-admission-budget",
         "5",
+        "--mixed-precision-probes",
     )
 
     for job in suite.build_jobs(args, suite_id="suite-test"):
         assert job.command[job.command.index("--frontier-wave-size") + 1] == "12"
         assert job.command[job.command.index("--device-batch-size") + 1] == "64"
         assert job.command[job.command.index("--child-admission-budget") + 1] == "5"
+        assert "--mixed-precision-probes" in job.command
 
 
 def test_wave_and_batch_controls_default_to_legacy_page_size(tmp_path: Path):
@@ -100,6 +102,7 @@ def test_wave_and_batch_controls_default_to_legacy_page_size(tmp_path: Path):
     assert "--frontier-wave-size" not in command
     assert "--device-batch-size" not in command
     assert "--child-admission-budget" not in command
+    assert "--no-mixed-precision-probes" in command
 
 
 def test_worker_parses_independent_wave_and_batch_controls(tmp_path: Path):
@@ -123,12 +126,14 @@ def test_worker_parses_independent_wave_and_batch_controls(tmp_path: Path):
             "32",
             "--child-admission-budget",
             "3",
+            "--mixed-precision-probes",
         )
     )
 
     assert args.frontier_wave_size == 8
     assert args.device_batch_size == 32
     assert args.child_admission_budget == 3
+    assert args.mixed_precision_probes is True
 
 
 def test_worker_environment_overrides_backend_before_process_start():

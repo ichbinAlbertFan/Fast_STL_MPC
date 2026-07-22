@@ -218,6 +218,11 @@ def _configuration_arguments(args: argparse.Namespace) -> tuple[str, ...]:
             if args.violation_branching
             else "--no-violation-branching"
         ),
+        (
+            "--mixed-precision-probes"
+            if args.mixed_precision_probes
+            else "--no-mixed-precision-probes"
+        ),
     )
     optional_capacities = (
         ("--frontier-wave-size", args.frontier_wave_size),
@@ -496,6 +501,11 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
     parser.add_argument("--frontier-wave-size", type=int)
     parser.add_argument("--device-batch-size", type=int)
     parser.add_argument("--child-admission-budget", type=int)
+    parser.add_argument(
+        "--mixed-precision-probes",
+        action=argparse.BooleanOptionalAction,
+        default=False,
+    )
     parser.add_argument("--max-nodes", type=int, default=4096)
     parser.add_argument("--probe-iterations", type=int, default=120)
     parser.add_argument("--lookahead-groups", type=int, default=1)

@@ -179,6 +179,13 @@ class MapsProbeResult(NamedTuple):
     numerical_conflict: Array
 
 
+class MapsProbeCandidate(NamedTuple):
+    """Unverified low-precision probe output for a separate verifier."""
+
+    result: MapsResult
+    farkas_ray: Array
+
+
 class DualLowerBound(NamedTuple):
     value: Array
     valid: Array
@@ -1507,6 +1514,150 @@ def build_maps_batch_kernel(
     )
 
 
+def build_maps_heterogeneous_batch_kernel(
+    cfg: MapsConfig,
+    *,
+    iteration_limit: int | None = None,
+):
+    """Batch nodes that each carry their own metric, factor, and warm state."""
+    solve_one = lambda base, rows, metric, factor, state: solve_maps_node(
+        cfg,
+        base,
+        rows,
+        metric,
+        factor,
+        state,
+        iteration_limit=iteration_limit,
+    )
+    return jax.jit(
+        jax.vmap(solve_one, in_axes=(None, 0, 0, 0, 0))
+    )
+
+
+def solve_maps_probe_candidate_node(
+    cfg: MapsConfig,
+    base: BaseQP,
+    rows: NodeRows,
+    metric: MetricBlocks,
+    factor: MetricFactor,
+    initial_state: MapsState | None = None,
+    *,
+    iteration_limit: int | None = None,
+    candidate_warmup: int = 8,
+    candidate_frequency: int = 4,
+) -> MapsProbeCandidate:
+    """Generate primal, dual, and Farkas candidates without certifying them."""
+    if candidate_warmup < 1:
+        raise ValueError("candidate_warmup must be positive")
+    if candidate_frequency < 1:
+        raise ValueError("candidate_frequency must be positive")
+    limit = cfg.max_iterations if iteration_limit is None else iteration_limit
+    state0 = initialize_maps_state(base, rows) if initial_state is None else initial_state
+    finite0 = (
+        jnp.all(jnp.isfinite(state0.x))
+        & jnp.all(jnp.isfinite(state0.u))
+        & jnp.all(jnp.isfinite(state0.w))
+        & jnp.all(jnp.isfinite(state0.y))
+    )
+    scalar_inf = jnp.asarray(jnp.inf, dtype=base.Q.dtype)
+    zero_ray = jnp.zeros_like(state0.y)
+
+    def body(carry):
+        iteration, state, _, _, finite, _, candidate_ray = carry
+        new_state, info = maps_iteration(base, rows, metric, factor, state, cfg)
+        converged = (
+            (info.primal_residual <= info.eps_primal)
+            & (info.dual_residual <= info.eps_dual)
+            & info.finite
+        )
+        completed = iteration + 1
+        check = (
+            (completed >= candidate_warmup)
+            & ((completed - candidate_warmup) % candidate_frequency == 0)
+        )
+        raw_ray = factor.rho * (new_state.y - state.y)
+        ray_norm = jnp.linalg.norm(raw_ray.reshape(-1), ord=jnp.inf)
+        normalized_ray = raw_ray / jnp.maximum(
+            ray_norm,
+            jnp.finfo(raw_ray.dtype).tiny,
+        )
+        candidate_ray = jnp.where(check, normalized_ray, candidate_ray)
+        ray_finite = jnp.all(jnp.isfinite(candidate_ray))
+        return (
+            completed,
+            new_state,
+            info.primal_residual,
+            info.dual_residual,
+            finite & info.finite & ray_finite,
+            converged,
+            candidate_ray,
+        )
+
+    def condition(carry):
+        iteration, _, _, _, finite, converged, _ = carry
+        return (iteration < limit) & finite & ~converged
+
+    initial = (
+        jnp.asarray(0, dtype=jnp.int32),
+        state0,
+        scalar_inf,
+        scalar_inf,
+        finite0,
+        jnp.asarray(False),
+        zero_ray,
+    )
+    output = lax.while_loop(condition, body, initial)
+    iterations, state, primal, dual, finite, converged, candidate_ray = output
+    status = jnp.where(
+        ~finite,
+        jnp.asarray(MapsStatus.UNKNOWN_NUMERICAL, dtype=jnp.int32),
+        jnp.where(
+            converged,
+            jnp.asarray(MapsStatus.QP_CONVERGED, dtype=jnp.int32),
+            jnp.asarray(MapsStatus.MAX_ITER, dtype=jnp.int32),
+        ),
+    )
+    objective = jnp.where(
+        finite,
+        quadratic_objective(base, state.x, state.u),
+        jnp.asarray(jnp.inf, dtype=base.Q.dtype),
+    )
+    return MapsProbeCandidate(
+        MapsResult(
+            x=state.x,
+            u=state.u,
+            w=state.w,
+            y=state.y,
+            iterations=iterations,
+            primal_residual=primal,
+            dual_residual=dual,
+            status=status,
+            objective=objective,
+        ),
+        candidate_ray,
+    )
+
+
+def build_maps_probe_candidate_batch_kernel(
+    cfg: MapsConfig,
+    *,
+    iteration_limit: int | None = None,
+    candidate_warmup: int = 8,
+    candidate_frequency: int = 4,
+):
+    solve_one = lambda base, rows, metric, factor: solve_maps_probe_candidate_node(
+        cfg,
+        base,
+        rows,
+        metric,
+        factor,
+        iteration_limit=iteration_limit,
+        candidate_warmup=candidate_warmup,
+        candidate_frequency=candidate_frequency,
+    )
+    return jax.jit(jax.vmap(solve_one, in_axes=(None, 0, None, None)))
+
+
 def solve_maps_probe_node(
     cfg: MapsConfig,
     base: BaseQP,
@@ -1759,6 +1910,29 @@ def solve_maps_with_rho_ladder(
     ), bucket, migrations
 
 
+def build_exact_polish_metric_factor(
+    cfg: MapsConfig,
+    base: BaseQP,
+    rows: NodeRows,
+    *,
+    rho: float = 1.0,
+) -> tuple[MetricBlocks, MetricFactor]:
+    """Build and verify the node-specific exact Gram factorization."""
+    metric = exact_gram_metric(rows)
+    check = verify_envelope(metric, (rows,), cfg.psd_tol)
+    if not check.valid:
+        raise InvalidEnvelopeError(
+            f"exact Gram failed PSD verification: {check.worst_eigenvalue:.3e}"
+        )
+    factor = build_metric_factor(
+        base,
+        metric,
+        rho,
+        jitter_max=cfg.jitter_max,
+    )
+    return metric, factor
+
+
 def exact_polish(
     cfg: MapsConfig,
     base: BaseQP,
@@ -1767,13 +1941,12 @@ def exact_polish(
     *,
     rho: float = 1.0,
 ) -> MapsResult:
-    metric = exact_gram_metric(rows)
-    check = verify_envelope(metric, (rows,), cfg.psd_tol)
-    if not check.valid:
-        raise InvalidEnvelopeError(
-            f"exact Gram failed PSD verification: {check.worst_eigenvalue:.3e}"
-        )
-    factor = build_metric_factor(base, metric, rho, jitter_max=cfg.jitter_max)
+    metric, factor = build_exact_polish_metric_factor(
+        cfg,
+        base,
+        rows,
+        rho=rho,
+    )
     if isinstance(warm_start, MapsResult):
         state = MapsState(
             warm_start.x, warm_start.u, warm_start.w, warm_start.y

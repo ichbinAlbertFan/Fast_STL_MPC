@@ -9,10 +9,12 @@ import jax.numpy as jnp
 import numpy as np
 import pytest
 
+import primal_dual_ilqr.stl_theory_solver as theory_solver_module
 from primal_dual_ilqr.maps_rss import (
     BaseQP,
     MapsConfig,
     MapsStatus,
+    NumericalFactorError,
     validate_qp_result,
 )
 from primal_dual_ilqr.osqp_reference import solve_osqp_node
@@ -174,6 +176,48 @@ def test_solver_config_rejects_noninteger_capacity_controls(field):
         replace(TheorySolverConfig(), **{field: 1.5})
 
 
+def test_solver_config_rejects_nonboolean_mixed_precision_control():
+    with pytest.raises(TypeError, match="mixed_precision_probes"):
+        replace(TheorySolverConfig(), mixed_precision_probes=1)
+
+
+def test_mixed_precision_setup_failure_falls_back_to_fp64(monkeypatch):
+    original = theory_solver_module.build_metric_factor
+
+    def fail_fp32(base, metric, rho, **kwargs):
+        if np.dtype(base.Q.dtype) == np.dtype(np.float32):
+            raise NumericalFactorError("forced FP32 factor failure")
+        return original(base, metric, rho, **kwargs)
+
+    monkeypatch.setattr(theory_solver_module, "build_metric_factor", fail_fp32)
+    task = EventGraphTask(
+        name="mixed-setup-fallback",
+        horizon=1,
+        state_dim=4,
+        control_dim=2,
+        dt=1.0,
+        events=(),
+    )
+    solved = solve_event_stl_miqp(
+        make_base(controllable=True),
+        task,
+        replace(
+            solver_config(),
+            mixed_precision_probes=True,
+            literal_probe_rounds=0,
+            primal_heuristic_attempts=0,
+            primal_heuristic_candidates=0,
+        ),
+    )
+
+    assert solved.status in (
+        TheorySolveStatus.OPTIMAL,
+        TheorySolveStatus.OPTIMAL_TOLERANCE,
+    )
+    assert solved.stats.fp32_candidate_lanes == 0
+    assert solved.stats.fp64_probe_recoveries > 0
+
+
 def test_legacy_page_size_provides_all_batch_control_defaults():
     config = TheorySolverConfig(page_size=7)
 
@@ -269,6 +313,73 @@ def test_runtime_reuses_jitted_callables_across_warm_solver_invocations():
     assert _cached_route_screen_kernel(
         solver_config().maps
     ) is _cached_route_screen_kernel(solver_config().maps)
+
+
+def test_heterogeneous_polish_batch_matches_serial_exact_refinement():
+    horizon = 2
+    base = make_double_integrator_base(
+        horizon,
+        1.0,
+        initial=(0.0, 0.0, 0.0, 0.0),
+        goal=(0.0, 0.0, 0.0, 0.0),
+    )
+    task = EventGraphTask(
+        name="batched-exact-polish",
+        horizon=horizon,
+        state_dim=4,
+        control_dim=2,
+        dt=1.0,
+        events=(
+            TemporalEvent(
+                "target",
+                (1, 2),
+                1,
+                (box_predicate("origin", (0.0, 0.0), (0.2, 0.2)),),
+            ),
+        ),
+    )
+    basis = compile_witness_probe_basis(base, task)
+    counters = {
+        "probe_batches": 0,
+        "probe_lanes": 0,
+        "padded_lanes": 0,
+        "materialization_replays": 0,
+        "probe_metadata_transfers": 0,
+        "exact_polish_batches": 0,
+        "exact_polish_lanes": 0,
+    }
+    runtime = _ProbeRuntime(base, task, basis, solver_config(), counters)
+    rows = tuple(
+        compile_witness_probe(
+            task,
+            basis,
+            (EventAssignment("target", witness, 0),),
+            (),
+            probe_id=witness,
+        ).rows
+        for witness in (1, 2)
+    )
+    assert not np.array_equal(np.asarray(rows[0].C), np.asarray(rows[1].C))
+    probed = runtime.solve(rows)
+    warm_starts = tuple(evaluation.probe.result for evaluation in probed)
+
+    batched = runtime.polish_batch(rows, warm_starts)
+    serial = tuple(
+        runtime.polish(row, warm_start)
+        for row, warm_start in zip(rows, warm_starts)
+    )
+
+    assert [evaluation.status for evaluation in batched] == [
+        evaluation.status for evaluation in serial
+    ]
+    np.testing.assert_allclose(
+        [float(evaluation.probe.result.objective) for evaluation in batched],
+        [float(evaluation.probe.result.objective) for evaluation in serial],
+        atol=1e-10,
+        rtol=0.0,
+    )
+    assert counters["exact_polish_batches"] == 3
+    assert counters["exact_polish_lanes"] == 4
 
 
 def test_gap_tolerance_uses_full_objective_offset():
@@ -418,6 +529,24 @@ def test_literal_farkas_cut_removes_infeasible_stl_alternative():
     assert certificate.eps_infeas == solver_config().eps_infeas
     assert certificate.dtype == "float64"
 
+    mixed = solve_event_stl_miqp(
+        make_base(controllable=False),
+        task,
+        replace(
+            solver_config(),
+            mixed_precision_probes=True,
+            device_batch_size=2,
+        ),
+    )
+    assert mixed.status in (
+        TheorySolveStatus.OPTIMAL,
+        TheorySolveStatus.OPTIMAL_TOLERANCE,
+    )
+    assert mixed.assignments[0].alternative == 1
+    assert mixed.stats.literal_cuts == 1
+    assert mixed.stats.fp32_candidate_lanes > 0
+    assert all(conflict.dtype == "float64" for conflict in mixed.conflicts)
+
 
 def test_exact_event_solver_matches_exhaustive_qp_reference():
     task = EventGraphTask(
@@ -522,6 +651,40 @@ def test_exact_event_solver_matches_exhaustive_qp_reference():
     assert narrow_device.stats.branch_bundles_created >= 1
     assert narrow_device.stats.max_deferred_children >= 2
     assert narrow_device.stats.deferred_child_admissions >= 1
+
+    mixed_precision = solve_event_stl_miqp(
+        base,
+        task,
+        replace(
+            solver_config(),
+            mixed_precision_probes=True,
+            frontier_wave_size=2,
+            device_batch_size=2,
+            child_admission_budget=1,
+            primal_heuristic_attempts=0,
+            primal_heuristic_candidates=0,
+        ),
+    )
+    assert mixed_precision.status in (
+        TheorySolveStatus.OPTIMAL,
+        TheorySolveStatus.OPTIMAL_TOLERANCE,
+    )
+    np.testing.assert_allclose(
+        mixed_precision.objective,
+        min(reference_objectives),
+        atol=2e-5,
+        rtol=0.0,
+    )
+    assert mixed_precision.stats.fp32_candidate_batches > 0
+    assert mixed_precision.stats.fp32_candidate_lanes > 0
+    assert (
+        mixed_precision.stats.fp64_bound_verifications
+        == mixed_precision.stats.fp32_candidate_lanes
+    )
+    assert (
+        mixed_precision.stats.fp64_certificate_verifications
+        == mixed_precision.stats.fp32_candidate_lanes
+    )
 
 
 def test_partial_relaxation_completion_closes_exact_root_union():
@@ -1040,7 +1203,10 @@ def test_materialization_replay_uses_replay_certificate_metadata():
     rows = compile_witness_probe_basis(base, task).mandatory_rows
     runtime = object.__new__(_ProbeRuntime)
     runtime.base = base
-    runtime.config = SimpleNamespace(effective_node_batch_size=1)
+    runtime.config = SimpleNamespace(
+        effective_node_batch_size=1,
+        mixed_precision_probes=False,
+    )
     runtime.metric = None
     runtime.factor = SimpleNamespace(rho=1.0)
     runtime.dual_factor = None
@@ -1112,7 +1278,10 @@ def test_nonfinite_objective_upper_bound_cannot_close_a_feasible_leaf(monkeypatc
     assert solved.stats.unresolved_leaves == 1
 
 
-def test_batched_route_screen_builds_a_strictly_validated_root_incumbent():
+@pytest.mark.parametrize("mixed_precision_probes", (False, True))
+def test_batched_route_screen_builds_a_strictly_validated_root_incumbent(
+    mixed_precision_probes,
+):
     horizon = 8
     task = EventGraphTask(
         name="route-screen-root-incumbent",
@@ -1157,6 +1326,7 @@ def test_batched_route_screen_builds_a_strictly_validated_root_incumbent():
             original_tolerance=1e-5,
         ),
         page_size=4,
+        mixed_precision_probes=mixed_precision_probes,
         max_nodes=1,
         probe_iterations=160,
         literal_probe_rounds=0,

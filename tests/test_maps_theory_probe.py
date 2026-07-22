@@ -14,9 +14,11 @@ from primal_dual_ilqr.maps_rss import (
     NodeRows,
     build_dual_bound_batch_kernel,
     build_group_gershgorin_envelope,
+    build_maps_probe_candidate_batch_kernel,
     build_maps_probe_batch_kernel,
     build_metric_factor,
     conservative_stage_strong_convexity,
+    evaluate_dual_lower_bound,
     quadratic_objective,
     quadratic_objective_roundoff_bound,
     stack_nodes,
@@ -124,6 +126,91 @@ def test_batched_maps_probe_only_promotes_verified_infeasibility():
     assert MapsStatus(int(statuses[1])) == MapsStatus.QP_CONVERGED
     assert not certified[1]
     assert not np.any(conflicts)
+
+
+def test_fp32_probe_candidate_never_self_certifies_and_reverifies_in_fp64():
+    base = make_fixed_state_base(0.0)
+    infeasible = terminal_lower_bound(1.0, 0)
+    feasible = terminal_lower_bound(-1.0, 1)
+
+    def to_float32(value):
+        array = jnp.asarray(value)
+        return (
+            array.astype(jnp.float32)
+            if jnp.issubdtype(array.dtype, jnp.floating)
+            else array
+        )
+
+    base32 = jax.tree.map(to_float32, base)
+    infeasible32 = jax.tree.map(to_float32, infeasible)
+    feasible32 = jax.tree.map(to_float32, feasible)
+    metric32 = build_group_gershgorin_envelope(
+        None,
+        ((infeasible32, feasible32),),
+    )
+    factor32 = build_metric_factor(base32, metric32, rho=1.0)
+    assert factor32.P.dtype == jnp.float32
+    assert factor32.K.dtype == jnp.float32
+    kernel = build_maps_probe_candidate_batch_kernel(
+        MapsConfig(
+            rho_ladder=(1.0,),
+            max_iterations=40,
+            eps_abs=1e-6,
+            eps_rel=1e-6,
+        ),
+        iteration_limit=40,
+        candidate_warmup=1,
+        candidate_frequency=1,
+    )
+    candidates = kernel(
+        base32,
+        stack_nodes((infeasible32, feasible32)),
+        metric32,
+        factor32,
+    )
+    candidate_statuses = np.asarray(jax.device_get(candidates.result.status))
+    candidate_ray = candidates.farkas_ray[0].astype(jnp.float64)
+    verified = verify_box_farkas_ray(
+        base.A,
+        base.B,
+        infeasible.C,
+        infeasible.D,
+        base.c,
+        infeasible.lb,
+        infeasible.ub,
+        candidate_ray,
+        atol=1e-9,
+        rtol=1e-9,
+    )
+    feasible_recheck = verify_box_farkas_ray(
+        base.A,
+        base.B,
+        feasible.C,
+        feasible.D,
+        base.c,
+        feasible.lb,
+        feasible.ub,
+        candidates.farkas_ray[1].astype(jnp.float64),
+        atol=1e-9,
+        rtol=1e-9,
+    )
+    dual_bound = evaluate_dual_lower_bound(
+        base,
+        feasible,
+        (factor32.rho * candidates.result.y[1]).astype(jnp.float64),
+        build_metric_factor(base, zero_metric(base), rho=1.0),
+        conservative_stage_strong_convexity(base),
+    )
+    reference, _ = solve_osqp_node(base, feasible)
+
+    assert all(
+        MapsStatus(int(status)) != MapsStatus.QP_INFEASIBLE
+        for status in candidate_statuses
+    )
+    assert bool(verified.certified)
+    assert not bool(feasible_recheck.certified)
+    assert bool(dual_bound.valid)
+    assert float(dual_bound.value) <= float(reference.objective) + 1e-12
 
 
 def test_invalid_ray_or_bound_domain_never_certifies():

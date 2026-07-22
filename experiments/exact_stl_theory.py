@@ -437,6 +437,11 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
     parser.add_argument("--frontier-wave-size", type=int)
     parser.add_argument("--device-batch-size", type=int)
     parser.add_argument("--child-admission-budget", type=int)
+    parser.add_argument(
+        "--mixed-precision-probes",
+        action=argparse.BooleanOptionalAction,
+        default=False,
+    )
     parser.add_argument("--max-nodes", type=int, default=4096)
     parser.add_argument("--probe-iterations", type=int, default=120)
     parser.add_argument("--lookahead-groups", type=int, default=1)
@@ -519,6 +524,7 @@ def main() -> None:
         frontier_wave_size=args.frontier_wave_size,
         device_batch_size=args.device_batch_size,
         child_admission_budget=args.child_admission_budget,
+        mixed_precision_probes=args.mixed_precision_probes,
         max_nodes=args.max_nodes,
         probe_iterations=args.probe_iterations,
         objective_tolerance=args.objective_tolerance,
@@ -547,6 +553,7 @@ def main() -> None:
         f"_rp{args.completion_polishes}"
         f"_ru{args.completion_max_unresolved_events}"
         f"_vb{int(args.violation_branching)}"
+        f"_mp{int(args.mixed_precision_probes)}"
     )
     optional_stem = "".join(
         f"_{label}{value}"

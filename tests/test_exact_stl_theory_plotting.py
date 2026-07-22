@@ -130,6 +130,13 @@ def _plot_result() -> tuple[EventGraphTask, TheorySolveResult]:
         padded_lanes=0,
         materialization_replays=0,
         probe_metadata_transfers=3,
+        fp32_candidate_batches=0,
+        fp32_candidate_lanes=0,
+        fp64_bound_verifications=0,
+        fp64_certificate_verifications=0,
+        fp64_probe_recoveries=0,
+        exact_polish_batches=0,
+        exact_polish_lanes=0,
         frontier_waves=3,
         max_frontier_size=8,
         max_wave_nodes=4,
@@ -234,12 +241,14 @@ def test_theory_cli_parses_independent_wave_and_batch_controls(tmp_path: Path):
             "64",
             "--child-admission-budget",
             "5",
+            "--mixed-precision-probes",
         )
     )
 
     assert args.frontier_wave_size == 12
     assert args.device_batch_size == 64
     assert args.child_admission_budget == 5
+    assert args.mixed_precision_probes is True
 
 
 def test_summary_records_configuration_and_objective_semantics():
@@ -251,6 +260,7 @@ def test_summary_records_configuration_and_objective_semantics():
         frontier_wave_size=11,
         device_batch_size=32,
         child_admission_budget=4,
+        mixed_precision_probes=True,
         max_nodes=23,
         objective_offset=1.5,
     )
@@ -271,6 +281,7 @@ def test_summary_records_configuration_and_objective_semantics():
     assert summary["solver_config"]["frontier_wave_size"] == 11
     assert summary["solver_config"]["device_batch_size"] == 32
     assert summary["solver_config"]["child_admission_budget"] == 4
+    assert summary["solver_config"]["mixed_precision_probes"] is True
     assert summary["solver_config"]["max_nodes"] == 23
     assert summary["raw_trajectory_objective"] == pytest.approx(3.25)
     assert summary["objective_upper_bound"] == pytest.approx(3.250001)
