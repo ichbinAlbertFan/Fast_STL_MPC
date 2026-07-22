@@ -175,6 +175,8 @@ def solver_config() -> TheorySolverConfig:
         "literal_probe_rounds",
         "primal_heuristic_attempts",
         "primal_heuristic_candidates",
+        "route_primal_rescue_lanes",
+        "route_primal_rescue_iterations",
         "relaxation_completion_attempts",
         "relaxation_completion_polish_attempts",
         "relaxation_completion_max_unresolved_events",
@@ -195,6 +197,7 @@ def test_solver_config_rejects_noninteger_capacity_controls(field):
         "record_anytime_trace",
         "mixed_precision_probes",
         "mixed_precision_polish",
+        "accept_validated_max_iter_primals",
     ),
 )
 def test_solver_config_rejects_nonboolean_control(field):
@@ -215,6 +218,29 @@ def test_mixed_precision_polish_budget_defaults_to_full_refinement_limit():
         replace(config, mixed_precision_polish_iterations=0)
     with pytest.raises(ValueError, match="cannot exceed full polish limit"):
         replace(config, mixed_precision_polish_iterations=801)
+
+
+def test_route_primal_rescue_is_disabled_by_default_and_strictly_validated():
+    config = TheorySolverConfig()
+
+    assert config.route_primal_rescue_lanes == 0
+    assert config.route_primal_rescue_iterations == 5000
+    assert config.route_primal_rescue_rho == 100.0
+    assert config.accept_validated_max_iter_primals is True
+    assert replace(
+        config,
+        accept_validated_max_iter_primals=False,
+    ).accept_validated_max_iter_primals is False
+    with pytest.raises(ValueError, match="cannot exceed"):
+        replace(config, route_primal_rescue_lanes=65)
+    with pytest.raises(ValueError, match="limits are invalid"):
+        replace(config, route_primal_rescue_iterations=0)
+    with pytest.raises(TypeError, match="route_primal_rescue_rho"):
+        replace(config, route_primal_rescue_rho=True)
+    with pytest.raises(ValueError, match="route_primal_rescue_rho"):
+        replace(config, route_primal_rescue_rho=0.0)
+    with pytest.raises(ValueError, match="route_primal_rescue_rho"):
+        replace(config, route_primal_rescue_rho=np.inf)
 
 
 def test_anytime_trace_capacity_is_bounded_and_requires_endpoint_slots():
@@ -422,6 +448,7 @@ def test_runtime_reuses_jitted_callables_across_warm_solver_invocations():
     assert first.bound_kernel is second.bound_kernel
     assert first.metadata_kernel is second.metadata_kernel
     assert first.exact_polish_setup_kernel is second.exact_polish_setup_kernel
+    assert first.route_primal_rescue_kernel is None
     assert _cached_route_screen_kernel(
         solver_config().maps
     ) is _cached_route_screen_kernel(solver_config().maps)
@@ -881,6 +908,10 @@ def _polish_counters() -> dict[str, int]:
         "fp32_polish_bound_rejections": 0,
         "fp64_polish_recovery_batches": 0,
         "fp64_polish_recoveries": 0,
+        "route_primal_rescue_batches": 0,
+        "route_primal_rescue_lanes": 0,
+        "route_primal_rescue_validated_max_iter": 0,
+        "route_primal_rescue_successes": 0,
     }
 
 
@@ -960,6 +991,400 @@ def test_heterogeneous_polish_batch_matches_serial_exact_refinement():
     )
     assert counters["exact_polish_batches"] == 2
     assert counters["exact_polish_lanes"] == 3
+
+
+def test_route_primal_rescue_pages_in_order_and_keeps_results_on_device(
+    monkeypatch,
+):
+    base, task, basis, rows = _heterogeneous_polish_problem()
+    counters = _polish_counters()
+    config = replace(
+        solver_config(),
+        route_primal_rescue_lanes=2,
+        route_primal_rescue_iterations=8,
+        route_primal_rescue_rho=10.0,
+        device_batch_size=1,
+    )
+    runtime = _ProbeRuntime(base, task, basis, config, counters)
+    warm_starts = tuple(
+        evaluation.probe.result for evaluation in runtime.solve(rows)
+    )
+    original_kernel = runtime.route_primal_rescue_kernel
+    original_setup = runtime.exact_polish_setup_kernel
+    calls = []
+    setup_calls = []
+    block_calls = []
+
+    def record_setup(*args):
+        metrics, factors, factor_info = original_setup(*args)
+        page_index = len(setup_calls)
+        setup_calls.append(page_index)
+        return (
+            metrics,
+            factors,
+            factor_info._replace(
+                valid=jnp.asarray([page_index == 0], dtype=bool)
+            ),
+        )
+
+    def record_batch(candidate_base, batched_rows, metrics, factors, states):
+        calls.append(
+            (
+                np.dtype(candidate_base.Q.dtype),
+                int(batched_rows.active.shape[0]),
+                np.asarray(factors.rho),
+                np.asarray(states.y),
+            )
+        )
+        return original_kernel(
+            candidate_base,
+            batched_rows,
+            metrics,
+            factors,
+            states,
+        )
+
+    def record_block(value):
+        block_calls.append(value)
+
+    monkeypatch.setattr(runtime, "exact_polish_setup_kernel", record_setup)
+    monkeypatch.setattr(runtime, "route_primal_rescue_kernel", record_batch)
+    monkeypatch.setattr(
+        theory_solver_module,
+        "_block_until_ready_tree",
+        record_block,
+    )
+    rescued = runtime.rescue_route_primals(rows, warm_starts)
+
+    assert len(calls) == 2
+    assert setup_calls == [0, 1]
+    assert all(call[0] == np.dtype(np.float32) for call in calls)
+    assert [call[1] for call in calls] == [1, 1]
+    for call in calls:
+        np.testing.assert_allclose(call[2], 10.0)
+        np.testing.assert_array_equal(call[3], 0.0)
+    assert len(block_calls) == 2
+    assert all(isinstance(value.x, jax.Array) for value in block_calls)
+    assert len(rescued) == 2
+    assert rescued[0] is not None
+    assert rescued[1] is None
+    assert isinstance(rescued[0].x, jax.Array)
+    assert np.dtype(rescued[0].x.dtype) == np.dtype(np.float64)
+    assert counters["route_primal_rescue_batches"] == 2
+    assert counters["route_primal_rescue_lanes"] == 2
+
+
+def test_max_iter_primal_requires_full_independent_validation():
+    base, task, _, rows = _heterogeneous_polish_problem()
+    result, _ = solve_osqp_node(base, rows[0])
+    candidate = result._replace(
+        status=jnp.asarray(MapsStatus.MAX_ITER, dtype=jnp.int32)
+    )
+
+    assert theory_solver_module._validate_leaf_candidate(
+        task,
+        base,
+        rows[0],
+        candidate,
+        1e-6,
+        True,
+    ) is None
+    validation = theory_solver_module._validate_primal_candidate(
+        task,
+        base,
+        rows[0],
+        candidate,
+        1e-6,
+        True,
+    )
+    assert validation is not None
+    assert validation.valid
+
+    invalid_x = np.array(candidate.x, copy=True)
+    invalid_x[0, 0] += 1.0
+    invalid = candidate._replace(x=invalid_x)
+    assert theory_solver_module._validate_primal_candidate(
+        task,
+        base,
+        rows[0],
+        invalid,
+        1e-6,
+        True,
+    ) is None
+
+
+def test_relaxation_inspection_obeys_max_iter_gate_without_rejecting_convergence():
+    base, task, basis, rows = _heterogeneous_polish_problem()
+    model = build_event_domain_model(task, base=base)
+    state = root_assignment(model)
+    result, _ = solve_osqp_node(base, rows[0])
+    candidate = result._replace(
+        status=jnp.asarray(MapsStatus.MAX_ITER, dtype=jnp.int32)
+    )
+
+    inspected, violation_group = theory_solver_module._inspect_relaxation_candidate(
+        task,
+        base,
+        model,
+        basis,
+        state,
+        [],
+        candidate,
+        1e-6,
+        True,
+        True,
+        -1,
+    )
+
+    assert inspected is not None
+    assert inspected.validation.valid
+    assert violation_group is None
+    disabled, _ = theory_solver_module._inspect_relaxation_candidate(
+        task,
+        base,
+        model,
+        basis,
+        state,
+        [],
+        candidate,
+        1e-6,
+        True,
+        False,
+        -2,
+    )
+    assert disabled is None
+    converged, _ = theory_solver_module._inspect_relaxation_candidate(
+        task,
+        base,
+        model,
+        basis,
+        state,
+        [],
+        candidate._replace(
+            status=jnp.asarray(MapsStatus.QP_CONVERGED, dtype=jnp.int32)
+        ),
+        1e-6,
+        True,
+        False,
+        -3,
+    )
+    assert converged is not None
+    rejected, _ = theory_solver_module._inspect_relaxation_candidate(
+        task,
+        base,
+        model,
+        basis,
+        state,
+        [],
+        candidate._replace(
+            status=jnp.asarray(MapsStatus.UNKNOWN_NUMERICAL, dtype=jnp.int32)
+        ),
+        1e-6,
+        True,
+        True,
+        -4,
+    )
+    assert rejected is None
+
+
+@pytest.mark.parametrize(
+    ("candidate_valid", "accept_max_iter", "candidate_status"),
+    (
+        *((valid, accept, MapsStatus.MAX_ITER)
+          for valid, accept in product((False, True), repeat=2)),
+        (True, False, MapsStatus.QP_CONVERGED),
+    ),
+)
+def test_route_rescue_accepts_only_independently_validated_max_iter(
+    monkeypatch,
+    candidate_valid,
+    accept_max_iter,
+    candidate_status,
+):
+    task = EventGraphTask(
+        name="route-rescue-max-iter",
+        horizon=1,
+        state_dim=4,
+        control_dim=2,
+        dt=1.0,
+        events=(
+            TemporalEvent(
+                "target",
+                (0, 1),
+                1,
+                (box_predicate("origin", (0.0, 0.0), (0.1, 0.1)),),
+            ),
+        ),
+    )
+    base = make_base(controllable=False)
+    schedule = EventGraphSchedule(
+        schedule_id=0,
+        assignments=(EventAssignment("target", 1, 0),),
+        route_id=0,
+        obstacle_faces=(),
+    )
+    seed = compile_schedule(base, task, schedule)
+    solved_qp, _ = solve_osqp_node(base, seed.rows)
+    candidate_x = np.array(solved_qp.x, copy=True)
+    if not candidate_valid:
+        candidate_x[0, 0] += 1.0
+    candidate = solved_qp._replace(
+        x=candidate_x,
+        status=jnp.asarray(candidate_status, dtype=jnp.int32),
+    )
+    screened = jax.tree.map(
+        lambda value: jnp.expand_dims(jnp.asarray(value), axis=0),
+        candidate,
+    )
+
+    monkeypatch.setattr(
+        theory_solver_module,
+        "_route_primal_seeds",
+        lambda base_arg, task_arg, limit: (seed,),
+    )
+    monkeypatch.setattr(
+        _ProbeRuntime,
+        "screen_route_candidates",
+        lambda self, candidates: screened,
+    )
+
+    def fake_rescue(runtime, rows, warm_starts):
+        assert len(rows) == len(warm_starts) == 1
+        runtime.counters["route_primal_rescue_batches"] += 1
+        runtime.counters["route_primal_rescue_lanes"] += 1
+        return (candidate,)
+
+    monkeypatch.setattr(_ProbeRuntime, "rescue_route_primals", fake_rescue)
+    solved = solve_event_stl_miqp(
+        base,
+        task,
+        replace(
+            solver_config(),
+            max_nodes=1,
+            literal_probe_rounds=0,
+            primal_heuristic_attempts=0,
+            primal_heuristic_candidates=1,
+            route_primal_rescue_lanes=1,
+            route_primal_rescue_iterations=8,
+            accept_validated_max_iter_primals=accept_max_iter,
+            relaxation_completion_attempts=0,
+            relaxation_completion_polish_attempts=0,
+        ),
+    )
+
+    assert solved.stats.route_primal_rescue_batches == 1
+    assert solved.stats.route_primal_rescue_lanes == 1
+    expected = candidate_valid and (
+        candidate_status == MapsStatus.QP_CONVERGED or accept_max_iter
+    )
+    assert solved.stats.route_primal_rescue_validated_max_iter == int(
+        expected and candidate_status == MapsStatus.MAX_ITER
+    )
+    assert solved.stats.route_primal_rescue_successes == int(expected)
+    assert solved.stats.primal_heuristic_successes == 0
+    assert (solved.trajectory is not None) is expected
+    if expected:
+        assert solved.validation is not None
+        assert solved.validation.valid
+        assert solved.stats.first_valid_incumbent_nodes == 0
+
+
+@pytest.mark.parametrize(
+    ("legacy_objective", "expected_objective", "expected_updates"),
+    ((0.0, 0.0, 2), (20.0, 10.0, 1)),
+)
+def test_legacy_route_attempt_runs_after_rescue_and_only_improves_incumbent(
+    monkeypatch,
+    legacy_objective,
+    expected_objective,
+    expected_updates,
+):
+    task = EventGraphTask(
+        name="route-rescue-legacy-order",
+        horizon=1,
+        state_dim=4,
+        control_dim=2,
+        dt=1.0,
+        events=(
+            TemporalEvent(
+                "target",
+                (0, 1),
+                1,
+                (box_predicate("origin", (0.0, 0.0), (0.1, 0.1)),),
+            ),
+        ),
+    )
+    base = make_base(controllable=False)
+    seed = compile_schedule(
+        base,
+        task,
+        EventGraphSchedule(
+            schedule_id=0,
+            assignments=(EventAssignment("target", 1, 0),),
+            route_id=0,
+            obstacle_faces=(),
+        ),
+    )
+    solved_qp, _ = solve_osqp_node(base, seed.rows)
+    rescue_result = solved_qp._replace(
+        objective=jnp.asarray(10.0, dtype=jnp.float64),
+        status=jnp.asarray(MapsStatus.MAX_ITER, dtype=jnp.int32),
+    )
+    legacy_result = solved_qp._replace(
+        objective=jnp.asarray(legacy_objective, dtype=jnp.float64),
+        status=jnp.asarray(MapsStatus.QP_CONVERGED, dtype=jnp.int32),
+    )
+    screened = jax.tree.map(
+        lambda value: jnp.expand_dims(jnp.asarray(value), axis=0),
+        rescue_result,
+    )
+    polish_calls = []
+
+    monkeypatch.setattr(
+        theory_solver_module,
+        "_route_primal_seeds",
+        lambda base_arg, task_arg, limit: (seed,),
+    )
+    monkeypatch.setattr(
+        _ProbeRuntime,
+        "screen_route_candidates",
+        lambda self, candidates: screened,
+    )
+
+    def fake_rescue(runtime, rows, warm_starts):
+        runtime.counters["route_primal_rescue_batches"] += 1
+        runtime.counters["route_primal_rescue_lanes"] += 1
+        return (rescue_result,)
+
+    def fake_polish(runtime, rows, warm_start, *, primal_only=False):
+        polish_calls.append(primal_only)
+        return SimpleNamespace(probe=SimpleNamespace(result=legacy_result))
+
+    monkeypatch.setattr(_ProbeRuntime, "rescue_route_primals", fake_rescue)
+    monkeypatch.setattr(_ProbeRuntime, "polish", fake_polish)
+    solved = solve_event_stl_miqp(
+        base,
+        task,
+        replace(
+            solver_config(),
+            max_nodes=1,
+            literal_probe_rounds=0,
+            primal_heuristic_attempts=1,
+            primal_heuristic_candidates=1,
+            route_primal_rescue_lanes=1,
+            route_primal_rescue_iterations=8,
+            relaxation_completion_attempts=0,
+            relaxation_completion_polish_attempts=0,
+        ),
+    )
+
+    assert polish_calls == [False]
+    assert solved.stats.route_primal_rescue_successes == 1
+    assert solved.stats.route_primal_rescue_validated_max_iter == 1
+    assert solved.stats.primal_heuristic_attempts == 1
+    assert solved.stats.primal_heuristic_successes == 1
+    assert solved.stats.incumbent_updates == expected_updates
+    assert solved.objective == pytest.approx(expected_objective, abs=1e-12)
 
 
 def test_mixed_polish_batch_is_fp64_validated_and_preserves_lane_order(
@@ -1699,7 +2124,15 @@ def test_exact_event_solver_matches_exhaustive_qp_reference():
     )
 
 
-def test_partial_relaxation_completion_closes_exact_root_union():
+@pytest.mark.parametrize(
+    ("force_max_iter", "accept_max_iter"),
+    ((False, False), (True, True), (True, False)),
+)
+def test_partial_relaxation_completion_closes_exact_root_union(
+    monkeypatch,
+    force_max_iter,
+    accept_max_iter,
+):
     task = EventGraphTask(
         name="root-relaxation-completion",
         horizon=1,
@@ -1724,9 +2157,49 @@ def test_partial_relaxation_completion_closes_exact_root_union():
         primal_heuristic_attempts=0,
         relaxation_completion_attempts=1,
         relaxation_completion_max_unresolved_events=1,
+        accept_validated_max_iter_primals=accept_max_iter,
     )
+    if force_max_iter:
+        config = replace(config, prepared_node_rows=False)
+        original_solve = _ProbeRuntime.solve
+
+        def return_validated_primal_as_max_iter(runtime, rows, need_full=None):
+            evaluations = original_solve(runtime, rows, need_full)
+            return tuple(
+                replace(
+                    evaluation,
+                    status=MapsStatus.MAX_ITER,
+                    probe=(
+                        None
+                        if evaluation.probe is None
+                        else evaluation.probe._replace(
+                            result=evaluation.probe.result._replace(
+                                status=jnp.asarray(
+                                    MapsStatus.MAX_ITER,
+                                    dtype=jnp.int32,
+                                )
+                            )
+                        )
+                    ),
+                )
+                for evaluation in evaluations
+            )
+
+        monkeypatch.setattr(
+            _ProbeRuntime,
+            "solve",
+            return_validated_primal_as_max_iter,
+        )
 
     solved = solve_event_stl_miqp(make_base(controllable=True), task, config)
+
+    if force_max_iter and not accept_max_iter:
+        assert solved.stats.nodes_processed > 1
+        assert solved.stats.relaxation_completion_attempts == 1
+        assert solved.stats.relaxation_completion_successes == 0
+        assert solved.stats.relaxation_completion_closures == 0
+        assert solved.stats.relaxation_completion_validated_max_iter == 0
+        return
 
     assert solved.status == TheorySolveStatus.OPTIMAL_TOLERANCE
     assert solved.assignments == (EventAssignment("target", 1, 0),)
@@ -1737,6 +2210,9 @@ def test_partial_relaxation_completion_closes_exact_root_union():
     assert solved.stats.relaxation_completion_attempts == 1
     assert solved.stats.relaxation_completion_successes == 1
     assert solved.stats.relaxation_completion_closures == 1
+    assert solved.stats.relaxation_completion_validated_max_iter == int(
+        force_max_iter
+    )
 
 
 def test_partial_completion_without_closed_gap_still_partitions_all_children():
@@ -2576,6 +3052,10 @@ def test_batched_route_screen_builds_a_strictly_validated_root_incumbent(
     assert solved.stats.primal_screen_batches == 1
     assert solved.stats.primal_heuristic_attempts >= 1
     assert solved.stats.primal_heuristic_successes == 1
+    assert solved.stats.route_primal_rescue_batches == 0
+    assert solved.stats.route_primal_rescue_lanes == 0
+    assert solved.stats.route_primal_rescue_validated_max_iter == 0
+    assert solved.stats.route_primal_rescue_successes == 0
     assert len(solved.obstacle_assignments) == horizon + 1
     exact_rows = compile_witness_probe(
         task,

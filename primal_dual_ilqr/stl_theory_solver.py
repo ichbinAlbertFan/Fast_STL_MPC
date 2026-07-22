@@ -121,8 +121,12 @@ class TheorySolverConfig:
     objective_offset: float = 0.0
     use_exact_leaf_polish: bool = True
     require_continuous_obstacle_validation: bool = True
+    accept_validated_max_iter_primals: bool = True
     primal_heuristic_attempts: int = 4
     primal_heuristic_candidates: int = 64
+    route_primal_rescue_lanes: int = 0
+    route_primal_rescue_iterations: int = 5000
+    route_primal_rescue_rho: float = 100.0
     relaxation_completion_attempts: int = 64
     relaxation_completion_polish_attempts: int = 8
     relaxation_completion_max_unresolved_events: int = 0
@@ -141,6 +145,8 @@ class TheorySolverConfig:
             self.literal_events_per_round,
             self.primal_heuristic_attempts,
             self.primal_heuristic_candidates,
+            self.route_primal_rescue_lanes,
+            self.route_primal_rescue_iterations,
             self.relaxation_completion_attempts,
             self.relaxation_completion_polish_attempts,
             self.relaxation_completion_max_unresolved_events,
@@ -190,6 +196,8 @@ class TheorySolverConfig:
         if (
             self.primal_heuristic_attempts < 0
             or self.primal_heuristic_candidates < 0
+            or self.route_primal_rescue_lanes < 0
+            or self.route_primal_rescue_iterations <= 0
             or self.relaxation_completion_attempts < 0
             or self.relaxation_completion_polish_attempts < 0
             or self.relaxation_completion_max_unresolved_events < 0
@@ -198,6 +206,24 @@ class TheorySolverConfig:
             raise ValueError(
                 "primal/completion heuristic and leaf polish limits are invalid"
             )
+        if self.route_primal_rescue_lanes > self.primal_heuristic_candidates:
+            raise ValueError(
+                "route_primal_rescue_lanes cannot exceed "
+                "primal_heuristic_candidates"
+            )
+        if (
+            isinstance(self.route_primal_rescue_rho, (bool, np.bool_))
+            or not isinstance(
+                self.route_primal_rescue_rho,
+                (int, float, np.integer, np.floating),
+            )
+        ):
+            raise TypeError("route_primal_rescue_rho must be numeric")
+        if (
+            not np.isfinite(self.route_primal_rescue_rho)
+            or self.route_primal_rescue_rho <= 0.0
+        ):
+            raise ValueError("route_primal_rescue_rho must be finite and positive")
         if (
             not np.isfinite(self.leaf_solver_tolerance)
             or self.leaf_solver_tolerance <= 0.0
@@ -232,6 +258,13 @@ class TheorySolverConfig:
             raise TypeError("deterministic_bound_ordering must be boolean")
         if not isinstance(self.record_anytime_trace, (bool, np.bool_)):
             raise TypeError("record_anytime_trace must be boolean")
+        if not isinstance(
+            self.accept_validated_max_iter_primals,
+            (bool, np.bool_),
+        ):
+            raise TypeError(
+                "accept_validated_max_iter_primals must be boolean"
+            )
         if (
             self.mixed_precision_polish_iterations is not None
             and self.mixed_precision_polish_iterations
@@ -394,6 +427,11 @@ class TheorySolveStats:
     incumbent_updates: int = 0
     anytime_trace_points: int = 0
     anytime_trace_truncated: bool = False
+    route_primal_rescue_batches: int = 0
+    route_primal_rescue_lanes: int = 0
+    route_primal_rescue_validated_max_iter: int = 0
+    route_primal_rescue_successes: int = 0
+    relaxation_completion_validated_max_iter: int = 0
 
 
 @dataclass(frozen=True)
@@ -971,11 +1009,24 @@ class _ProbeRuntime:
         self.candidate_factor = None
         self.candidate_kernel = None
         self.candidate_verifier_kernel = None
+        self.route_primal_rescue_kernel = None
         self.mixed_precision_available = False
         self.mixed_precision_polish_available = False
-        if config.mixed_precision_probes or config.mixed_precision_polish:
+        if (
+            config.mixed_precision_probes
+            or config.mixed_precision_polish
+            or config.route_primal_rescue_lanes > 0
+        ):
             self.candidate_base = _cast_floating_tree(base, jnp.float32)
             self.mixed_precision_polish_available = config.mixed_precision_polish
+        if config.route_primal_rescue_lanes > 0:
+            rescue_config = replace(
+                self.polish_config,
+                polish_iterations=config.route_primal_rescue_iterations,
+            )
+            self.route_primal_rescue_kernel = (
+                _cached_heterogeneous_polish_kernel(rescue_config)
+            )
         if config.mixed_precision_probes:
             try:
                 candidate_dtype = jnp.float32
@@ -2253,6 +2304,77 @@ class _ProbeRuntime:
             primal_only=primal_only,
         )
 
+    def rescue_route_primals(
+        self,
+        rows: tuple[NodeRows, ...],
+        warm_starts: tuple[MapsResult, ...],
+    ) -> tuple[MapsResult | None, ...]:
+        """Refine route candidates in ordered FP32 pages for primal use only."""
+        if not rows:
+            return ()
+        if len(rows) != len(warm_starts):
+            raise ValueError("route rescue rows and warm starts must match")
+        if self.config.route_primal_rescue_lanes <= 0:
+            raise RuntimeError("route primal rescue is disabled")
+        if self.candidate_base is None or self.route_primal_rescue_kernel is None:
+            raise RuntimeError("route primal rescue runtime was not initialized")
+
+        refinement_started = time.perf_counter()
+        rescued: list[MapsResult | None] = []
+        page_size = self.config.effective_device_batch_size
+        for page_start in range(0, len(rows), page_size):
+            page_rows = rows[page_start : page_start + page_size]
+            page_warm_starts = warm_starts[page_start : page_start + page_size]
+            rows32 = _cast_floating_tree(stack_nodes(page_rows), jnp.float32)
+            states32 = jax.tree.map(
+                lambda *values: jnp.stack(values),
+                *(
+                    initialize_maps_state(
+                        self.candidate_base,
+                        jax.tree.map(lambda value: value[index], rows32),
+                        x=_cast_floating_tree(warm_start.x, jnp.float32),
+                        u=_cast_floating_tree(warm_start.u, jnp.float32),
+                    )
+                    for index, warm_start in enumerate(page_warm_starts)
+                ),
+            )
+            metrics32, factors32, factor_info = self.exact_polish_setup_kernel(
+                self.candidate_base,
+                rows32,
+                self.config.route_primal_rescue_rho,
+                self.polish_config.jitter_max,
+            )
+            polished32 = self.route_primal_rescue_kernel(
+                self.candidate_base,
+                rows32,
+                metrics32,
+                factors32,
+                states32,
+            )
+            polished = _cast_floating_tree(polished32, self.base.Q.dtype)
+            objectives = jax.vmap(
+                lambda x, u: quadratic_objective(self.base, x, u)
+            )(polished.x, polished.u)
+            polished = polished._replace(objective=objectives)
+            _block_until_ready_tree(polished)
+            factor_valid = np.asarray(
+                jax.device_get(factor_info.valid),
+                dtype=bool,
+            )
+            rescued.extend(
+                jax.tree.map(lambda value: value[index], polished)
+                if bool(factor_valid[index])
+                else None
+                for index in range(len(page_rows))
+            )
+            self.counters["route_primal_rescue_batches"] += 1
+            self.counters["route_primal_rescue_lanes"] += len(page_rows)
+        self._record_seconds(
+            "polish_refinement_seconds",
+            time.perf_counter() - refinement_started,
+        )
+        return tuple(rescued)
+
     def _polish_fp64(
         self,
         rows: NodeRows,
@@ -3458,6 +3580,25 @@ def _validate_leaf_candidate(
         MapsStatus.VALIDATED_FEASIBLE,
     ):
         return None
+    return _validate_primal_candidate(
+        task,
+        base,
+        rows,
+        result,
+        tolerance,
+        require_continuous_obstacles,
+    )
+
+
+def _validate_primal_candidate(
+    task: EventGraphTask,
+    base: BaseQP,
+    rows: NodeRows,
+    result: MapsResult,
+    tolerance: float,
+    require_continuous_obstacles: bool,
+) -> TrajectoryValidation | None:
+    """Validate a finite primal point without trusting solver status or duals."""
     qp_validation = validate_qp_result(base, rows, result, tolerance=tolerance)
     if not qp_validation.valid:
         return None
@@ -3639,8 +3780,21 @@ def _inspect_relaxation_candidate(
     result: MapsResult,
     tolerance: float,
     require_continuous_obstacles: bool,
+    accept_validated_max_iter_primals: bool,
     probe_id: int,
 ) -> tuple[_RelaxationCandidate | None, int | None]:
+    status = _maps_status(result)
+    if (
+        status == MapsStatus.MAX_ITER
+        and not accept_validated_max_iter_primals
+    ):
+        return None, None
+    if status not in (
+        MapsStatus.QP_CONVERGED,
+        MapsStatus.MAX_ITER,
+        MapsStatus.VALIDATED_FEASIBLE,
+    ):
+        return None, None
     trajectory = np.asarray(jax.device_get(result.x), dtype=np.float64)
     control = np.asarray(jax.device_get(result.u), dtype=np.float64)
     groups = basis.event_groups + basis.obstacle_groups
@@ -3711,7 +3865,7 @@ def _inspect_relaxation_candidate(
         obstacle_assignments,
         probe_id=probe_id,
     )
-    validation = _validate_leaf_candidate(
+    validation = _validate_primal_candidate(
         task,
         base,
         completed.rows,
@@ -3841,6 +3995,11 @@ def solve_event_stl_miqp(
         "primal_leaf_polishes": 0,
         "primal_screen_candidates": 0,
         "primal_screen_batches": 0,
+        "route_primal_rescue_batches": 0,
+        "route_primal_rescue_lanes": 0,
+        "route_primal_rescue_validated_max_iter": 0,
+        "route_primal_rescue_successes": 0,
+        "relaxation_completion_validated_max_iter": 0,
         "relaxation_completion_attempts": 0,
         "relaxation_completion_polishes": 0,
         "relaxation_completion_successes": 0,
@@ -4030,7 +4189,10 @@ def solve_event_stl_miqp(
         task,
         (
             config.primal_heuristic_candidates
-            if config.primal_heuristic_attempts > 0
+            if (
+                config.primal_heuristic_attempts > 0
+                or config.route_primal_rescue_lanes > 0
+            )
             else 0
         ),
     )
@@ -4060,7 +4222,10 @@ def solve_event_stl_miqp(
             for assignment in seed.schedule.assignments
         )
     )
-    if route_primal_seeds and config.primal_heuristic_attempts > 0:
+    if route_primal_seeds and (
+        config.primal_heuristic_attempts > 0
+        or config.route_primal_rescue_lanes > 0
+    ):
         screened_routes = runtime.screen_route_candidates(route_primal_seeds)
         route_scores = original_candidate_scores(
             base,
@@ -4073,6 +4238,110 @@ def solve_event_stl_miqp(
             for index in np.argsort(route_scores, kind="stable")
             if np.isfinite(route_scores[index])
         )
+        if config.route_primal_rescue_lanes > 0:
+            rescue_indices = ranked_routes[:config.route_primal_rescue_lanes]
+            rescue_results = runtime.rescue_route_primals(
+                tuple(route_primal_seeds[index].rows for index in rescue_indices),
+                tuple(
+                    jax.tree.map(
+                        lambda value, index=index: value[index],
+                        screened_routes,
+                    )
+                    for index in rescue_indices
+                ),
+            )
+            rescue_incumbent = None
+            for route_index, rescue_result in zip(
+                rescue_indices,
+                rescue_results,
+            ):
+                if rescue_result is None:
+                    continue
+                rescue_status = _maps_status(rescue_result)
+                if (
+                    rescue_status == MapsStatus.MAX_ITER
+                    and not config.accept_validated_max_iter_primals
+                ):
+                    continue
+                if rescue_status not in (
+                    MapsStatus.QP_CONVERGED,
+                    MapsStatus.MAX_ITER,
+                    MapsStatus.VALIDATED_FEASIBLE,
+                ):
+                    continue
+                seed = route_primal_seeds[route_index]
+                with timings.validation():
+                    obstacle_candidate = _rounded_obstacle_completion(
+                        task,
+                        model,
+                        root.state,
+                        rescue_result.x,
+                        None,
+                    )
+                    exact_rows = compile_witness_probe(
+                        task,
+                        basis,
+                        seed.schedule.assignments,
+                        obstacle_candidate,
+                        probe_id=-(route_index + 1),
+                    ).rows
+                    rescue_validation = _validate_primal_candidate(
+                        task,
+                        base,
+                        exact_rows,
+                        rescue_result,
+                        config.maps.original_tolerance,
+                        config.require_continuous_obstacle_validation,
+                    )
+                if rescue_validation is None:
+                    continue
+                counters["route_primal_rescue_successes"] += 1
+                if rescue_status == MapsStatus.MAX_ITER:
+                    counters["route_primal_rescue_validated_max_iter"] += 1
+                with timings.validation():
+                    objective_error = _host_float(
+                        quadratic_objective_roundoff_bound(
+                            base,
+                            rescue_result.x,
+                            rescue_result.u,
+                        )
+                    )
+                    objective_upper = (
+                        _host_float(rescue_result.objective) + objective_error
+                    )
+                if not np.isfinite(objective_upper):
+                    continue
+                if (
+                    rescue_incumbent is None
+                    or objective_upper < rescue_incumbent[0]
+                ):
+                    rescue_incumbent = (
+                        objective_upper,
+                        seed,
+                        obstacle_candidate,
+                        rescue_result,
+                        rescue_validation,
+                    )
+            if (
+                rescue_incumbent is not None
+                and rescue_incumbent[0] < incumbent_objective
+            ):
+                (
+                    incumbent_objective,
+                    rescue_seed,
+                    incumbent_obstacle_assignments,
+                    rescue_result,
+                    incumbent_validation,
+                ) = rescue_incumbent
+                incumbent_assignments = rescue_seed.schedule.assignments
+                incumbent_result = rescue_result._replace(
+                    status=jnp.asarray(
+                        MapsStatus.VALIDATED_FEASIBLE,
+                        dtype=jnp.int32,
+                    )
+                )
+                record_incumbent_update("route_primal_rescue")
+
         for route_index in ranked_routes:
             if (
                 counters["primal_heuristic_attempts"]
@@ -4150,17 +4419,18 @@ def solve_event_stl_miqp(
             if not np.isfinite(objective_upper):
                 continue
             counters["primal_heuristic_successes"] += 1
-            incumbent_objective = objective_upper
-            incumbent_assignments = seed.schedule.assignments
-            incumbent_obstacle_assignments = obstacle_candidate
-            incumbent_result = heuristic_result._replace(
-                status=jnp.asarray(
-                    MapsStatus.VALIDATED_FEASIBLE,
-                    dtype=jnp.int32,
+            if objective_upper < incumbent_objective:
+                incumbent_objective = objective_upper
+                incumbent_assignments = seed.schedule.assignments
+                incumbent_obstacle_assignments = obstacle_candidate
+                incumbent_result = heuristic_result._replace(
+                    status=jnp.asarray(
+                        MapsStatus.VALIDATED_FEASIBLE,
+                        dtype=jnp.int32,
+                    )
                 )
-            )
-            incumbent_validation = heuristic_validation
-            record_incumbent_update("route_heuristic")
+                incumbent_validation = heuristic_validation
+                record_incumbent_update("route_heuristic")
             break
         del screened_routes, route_scores, ranked_routes
     route_primal_seeds = ()
@@ -4412,6 +4682,7 @@ def solve_event_stl_miqp(
                         evaluation.probe.result,
                         config.maps.original_tolerance,
                         config.require_continuous_obstacle_validation,
+                        config.accept_validated_max_iter_primals,
                         node.node_id,
                     )
                 completion_inspections[node.node_id] = (
@@ -4546,6 +4817,7 @@ def solve_event_stl_miqp(
                                 evaluation.probe.result,
                                 config.maps.original_tolerance,
                                 config.require_continuous_obstacle_validation,
+                                config.accept_validated_max_iter_primals,
                                 node.node_id,
                             )
                         )
@@ -4597,6 +4869,7 @@ def solve_event_stl_miqp(
                                 candidate_result,
                                 config.maps.original_tolerance,
                                 config.require_continuous_obstacle_validation,
+                                config.accept_validated_max_iter_primals,
                                 node.node_id,
                             )
                         )
@@ -4632,6 +4905,10 @@ def solve_event_stl_miqp(
                             _host_float(candidate_result.objective) + objective_error
                         )
                     if np.isfinite(objective_upper):
+                        if _maps_status(candidate_result) == MapsStatus.MAX_ITER:
+                            counters[
+                                "relaxation_completion_validated_max_iter"
+                            ] += 1
                         counters["relaxation_completion_successes"] += 1
                         if objective_upper < incumbent_objective:
                             incumbent_objective = objective_upper
