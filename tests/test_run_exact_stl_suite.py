@@ -12,6 +12,14 @@ from experiments import exact_stl_benchmark_worker as worker
 from experiments import run_exact_stl_suite as suite
 
 
+def test_suite_registers_the_alternating_service_gate_family():
+    assert {
+        "alternating_service_gate_high",
+        "alternating_service_gate_mid",
+        "alternating_service_gate_low",
+    } <= set(suite.SCENES)
+
+
 def _suite_args(tmp_path: Path, *extra: str):
     return suite.parse_args(
         (

@@ -10,6 +10,14 @@ import pytest
 from experiments import run_exact_stl_study as study
 
 
+def test_study_registers_the_alternating_service_gate_family():
+    assert {
+        "alternating_service_gate_high",
+        "alternating_service_gate_mid",
+        "alternating_service_gate_low",
+    } <= set(study.SCENES)
+
+
 def _help_text() -> str:
     return " ".join(
         (

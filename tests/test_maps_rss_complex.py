@@ -21,6 +21,14 @@ from experiments.maps_rss_complex import (
 )
 from primal_dual_ilqr.maps_rss import MapsResult, MapsStatus
 from primal_dual_ilqr.osqp_reference import OsqpNodeTiming
+from primal_dual_ilqr.stl_theory import (
+    build_event_domain_model,
+    has_completion,
+    propagate_domains,
+    restrict_initial_obstacle_domains,
+    restrict_reachable_domains,
+    root_assignment,
+)
 
 
 def _fake_result(scene: mvp.Scene, objective: float, status: MapsStatus) -> MapsResult:
@@ -86,6 +94,56 @@ def test_complex_scene_production_is_bounded_unique_and_compilable(name: str):
     )
     assert scene.objective_offset > 0.0
     assert len(scene.candidate_pool_hash) == 64
+
+
+def test_alternating_service_gate_family_only_changes_lateral_control_limit():
+    names = (
+        "alternating_service_gate_high",
+        "alternating_service_gate_mid",
+        "alternating_service_gate_low",
+    )
+    built = tuple(SCENE_BUILDERS[name](20, 7) for name in names)
+    tasks = tuple(item[0] for item in built)
+
+    assert tuple(task.control_limit for task in tasks) == (
+        (4.0, 5.0),
+        (4.0, 3.4),
+        (4.0, 2.2),
+    )
+    reference = replace(tasks[0], control_limit=())
+    assert all(replace(task, control_limit=()) == reference for task in tasks[1:])
+    assert all(item[1:] == built[0][1:] for item in built[1:])
+
+
+@pytest.mark.parametrize(
+    "name",
+    (
+        "alternating_service_gate_high",
+        "alternating_service_gate_mid",
+        "alternating_service_gate_low",
+    ),
+)
+def test_alternating_service_gate_root_domain_has_completion(name: str):
+    task, initial, goal, _, _ = SCENE_BUILDERS[name](20, 7)
+    base = mvp.make_double_integrator_base(
+        20,
+        task.dt,
+        initial_state=initial,
+        goal_state=goal,
+    )
+    model = build_event_domain_model(task, base=base)
+    state = restrict_initial_obstacle_domains(
+        model,
+        task,
+        root_assignment(model),
+        np.asarray(initial, dtype=np.float64),
+    )
+    state = restrict_reachable_domains(model, task, state, base)
+    propagated = propagate_domains(model, state)
+
+    assert not propagated.conflict
+    assert all(propagated.state.allowed_masks)
+    assert has_completion(model, propagated.state)
 
 
 def test_candidate_pool_hash_is_deterministic_and_content_sensitive():

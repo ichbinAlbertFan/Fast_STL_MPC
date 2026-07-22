@@ -426,11 +426,145 @@ def build_weaving_patrol(
     )
 
 
+def _build_alternating_service_gate(
+    T: int,
+    seed: int,
+    *,
+    lateral_control_limit: float,
+) -> tuple[EventGraphTask, tuple[float, ...], tuple[float, ...], tuple[RouteSeed, ...], str]:
+    """Build one member of the shared alternating-service benchmark family."""
+    del seed
+    workspace = box_predicate("workspace", (0.0, 0.0), (3.4, 1.45))
+    events = (
+        TemporalEvent(
+            "upper_service",
+            _window(T, 0.20, 0.30, 2),
+            2,
+            (
+                box_predicate(
+                    "upper-service-bay",
+                    (-2.05, 0.82),
+                    (0.15, 0.035),
+                ),
+            ),
+            int(round(0.20 * T)),
+        ),
+        TemporalEvent(
+            "lower_transfer",
+            _window(T, 0.50, 0.60, 2),
+            2,
+            (
+                box_predicate(
+                    "lower-transfer-bay",
+                    (-0.45, -0.82),
+                    (0.15, 0.035),
+                ),
+            ),
+            int(round(0.50 * T)),
+        ),
+        TemporalEvent(
+            "exit_bay",
+            _window(T, 0.75, 0.90, 2),
+            2,
+            (
+                box_predicate(
+                    "exit-bay-near",
+                    (1.15, -0.82),
+                    (0.15, 0.08),
+                ),
+                box_predicate(
+                    "exit-bay-far",
+                    (1.45, -0.82),
+                    (0.15, 0.08),
+                ),
+            ),
+            int(round(0.85 * T)),
+        ),
+    )
+    task = EventGraphTask(
+        name="alternating_service_gate",
+        horizon=T,
+        state_dim=4,
+        control_dim=2,
+        dt=0.2,
+        events=events,
+        precedence=(
+            Precedence("upper_service", "lower_transfer", min_gap=1),
+            Precedence("lower_transfer", "exit_bay", min_gap=1),
+        ),
+        always=(workspace,),
+        obstacles=(
+            MovingBoxObstacle(
+                "service_cart",
+                centers=((0.35, -0.82),) * (T + 1),
+                half_extent=(0.18, 0.22),
+                margin=0.05,
+            ),
+        ),
+        control_limit=(4.0, lateral_control_limit),
+        velocity_limit=(3.2, 3.2),
+        certification_margin=2e-3,
+    )
+    routes = tuple(
+        RouteSeed(name, bias)
+        for name, bias in (
+            ("upper", 0.32),
+            ("direct", 0.0),
+            ("lower", -0.32),
+            ("wide-upper", 0.72),
+            ("wide-lower", -0.72),
+        )
+    )
+    return (
+        task,
+        (-3.0, 0.0, 0.0, 0.0),
+        (2.5, -0.82, 0.0, 0.0),
+        routes,
+        "3 ordered events | alternating narrow service gates | target OR | obstacle",
+    )
+
+
+def build_alternating_service_gate_high(
+    T: int,
+    seed: int,
+) -> tuple[EventGraphTask, tuple[float, ...], tuple[float, ...], tuple[RouteSeed, ...], str]:
+    return _build_alternating_service_gate(
+        T,
+        seed,
+        lateral_control_limit=5.0,
+    )
+
+
+def build_alternating_service_gate_mid(
+    T: int,
+    seed: int,
+) -> tuple[EventGraphTask, tuple[float, ...], tuple[float, ...], tuple[RouteSeed, ...], str]:
+    return _build_alternating_service_gate(
+        T,
+        seed,
+        lateral_control_limit=3.4,
+    )
+
+
+def build_alternating_service_gate_low(
+    T: int,
+    seed: int,
+) -> tuple[EventGraphTask, tuple[float, ...], tuple[float, ...], tuple[RouteSeed, ...], str]:
+    return _build_alternating_service_gate(
+        T,
+        seed,
+        lateral_control_limit=2.2,
+    )
+
+
 SCENE_BUILDERS: dict[str, SceneBuilder] = {
     "warehouse_dag": build_warehouse_dag,
     "moving_until": build_moving_until,
     "multi_task_merge": build_multi_task_merge,
     "weaving_patrol": build_weaving_patrol,
+    "alternating_service_gate_high": build_alternating_service_gate_high,
+    "alternating_service_gate_mid": build_alternating_service_gate_mid,
+    "alternating_service_gate_low": build_alternating_service_gate_low,
 }
 
 ASSIGNMENT_COUNT_LIMIT = 1_000_000

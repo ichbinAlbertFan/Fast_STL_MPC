@@ -25,6 +25,9 @@ SCENES = (
     "moving_until",
     "multi_task_merge",
     "weaving_patrol",
+    "alternating_service_gate_high",
+    "alternating_service_gate_mid",
+    "alternating_service_gate_low",
 )
 BACKENDS = ("cpu", "cuda")
 VARIANTS = (
