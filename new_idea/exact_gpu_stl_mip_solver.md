@@ -300,6 +300,41 @@ justify a non-default cap. The clean medians, rejection counts, revision, and
 raw-file hashes are recorded in
 `exact_gpu_stl_polish_results_2026-07-22.csv`.
 
+### Device-batched exact factor setup
+
+Revision `399fad9` removes the per-lane Host setup that remained in the FP64
+refinement path. Fixed-shape node rows now enter one JAX outer-lane `vmap` that
+constructs each exact Gram, computes the bounded numerical jitter, and builds
+the node-specific TVLQR/PAS factor. The inner factorization still scans only
+along the original stage axis; it does not form a dense horizon-wide QP. Bad
+lanes carry explicit setup diagnostics and a finite fallback factor, and no
+result is consumed unless the original exact-factor setup is valid. Ordinary
+FP64 node-probe pages also dispatch as one macro-wave before synchronized
+metadata transfer; accepted-certificate replays form a second aggregate wave
+only when required.
+
+A clean five-repetition warm cohort used the same `multi_task_merge`, `T=20`,
+64-node configuration and the same RTX 4060 Laptop GPU:
+
+| backend | wall median (s) | probe device (s) | exact refinement (s) | wall range (s) |
+|---|---:|---:|---:|---:|
+| CPU | 9.313 | 4.789 | 0.314 | 9.250--9.947 |
+| CUDA | 13.332 | 4.530 | 1.441 | 12.240--14.191 |
+
+Relative to the clean pre-batching records at `aef5bfe`, refinement improved
+from `2.111s` to `0.314s` on CPU (`6.73x`) and from `5.581s` to `1.441s` on
+CUDA (`3.87x`). End-to-end time improved by 18.4% on CPU and 18.5% on CUDA.
+All records retained the same `NODE_LIMIT` status, assignment, 64 processed
+nodes, 18 frontier waves, 67 probe batches, 751 probe lanes, four physical
+refinement batches, nine refinement lanes, and full-objective bounds to the
+existing CPU/CUDA numerical tolerance.
+
+This is a successful kernel-architecture result, but not yet an end-to-end GPU
+speedup: CUDA remains `1.43x` slower than CPU on this consumer GPU. The largest
+remaining backend gaps are Host search/row construction, setup, metadata, and
+the residual FP64 refinement cost. The medians and raw hashes are appended to
+`exact_gpu_stl_polish_results_2026-07-22.csv`.
+
 ## Publication Gaps
 
 The implementation is now a credible exact-solver prototype, but it is not yet
@@ -326,10 +361,11 @@ a complete paper result. Remaining work is:
    refinement by cohort size. FP32 candidate generation, FP64 primal/bound
    validation, rejection-reason accounting, and lane-local FP64 recovery are
    implemented. The first clean CUDA ablation shows that four accepted lanes do
-   not amortize five recoveries at a 900-iteration FP32 budget. Factor
-   construction remains host-orchestrated; a capped FP32 presolve still needs a
-   paired CUDA test before considering a multi-penalty portfolio or deeper
-   panelization.
+   not amortize five recoveries at a 900-iteration FP32 budget, and a 448-step
+   cap also failed to improve CUDA time. Device-batched FP64 exact-Gram/factor
+   setup is now the successful default path. The next execution milestone is a
+   compact prepared-row representation that removes repeated Host row assembly;
+   deeper mixed-precision portfolios are not currently justified.
 5. Decide whether the paper claims sampled-time exactness only or adds a separate
    exact segment-corridor formulation. Continuous validation alone is a safety
    gate, not completeness for all continuous-time collision-free trajectories.
