@@ -33,6 +33,9 @@ def _help_text() -> str:
             "--child-admission-budget",
             "--adaptive-child-admission",
             "--prepared-node-rows",
+            "--deterministic-bound-ordering",
+            "--no-deterministic-bound-ordering",
+            "--bound-order-quantum",
             "--record-anytime-trace",
             "--no-record-anytime-trace",
             "--anytime-trace-max-points",
@@ -215,6 +218,9 @@ def test_wave_and_batch_controls_reach_suite_command_and_cell_record(
         "5",
         "--adaptive-child-admission",
         "--no-prepared-node-rows",
+        "--deterministic-bound-ordering",
+        "--bound-order-quantum",
+        "0.0005",
         "--record-anytime-trace",
         "--anytime-trace-max-points",
         "64",
@@ -231,6 +237,8 @@ def test_wave_and_batch_controls_reach_suite_command_and_cell_record(
     assert cell.configuration["child_admission_budget"] == 5
     assert cell.configuration["adaptive_child_admission"] is True
     assert cell.configuration["prepared_node_rows"] is False
+    assert cell.configuration["deterministic_bound_ordering"] is True
+    assert cell.configuration["bound_order_quantum"] == 5e-4
     assert cell.configuration["record_anytime_trace"] is True
     assert cell.configuration["anytime_trace_max_points"] == 64
     assert cell.configuration["mixed_precision_probes"] is True
@@ -241,6 +249,8 @@ def test_wave_and_batch_controls_reach_suite_command_and_cell_record(
     assert cell.command[cell.command.index("--child-admission-budget") + 1] == "5"
     assert "--adaptive-child-admission" in cell.command
     assert "--no-prepared-node-rows" in cell.command
+    assert "--deterministic-bound-ordering" in cell.command
+    assert cell.command[cell.command.index("--bound-order-quantum") + 1] == "0.0005"
     assert "--record-anytime-trace" in cell.command
     assert cell.command[cell.command.index("--anytime-trace-max-points") + 1] == "64"
     assert "--mixed-precision-probes" in cell.command
@@ -256,10 +266,13 @@ def test_wave_and_batch_controls_reach_suite_command_and_cell_record(
     assert disabled.configuration["mixed_precision_polish"] is False
     assert disabled.configuration["adaptive_child_admission"] is False
     assert disabled.configuration["prepared_node_rows"] is True
+    assert disabled.configuration["deterministic_bound_ordering"] is False
+    assert disabled.configuration["bound_order_quantum"] == 1e-4
     assert disabled.configuration["record_anytime_trace"] is False
     assert disabled.configuration["anytime_trace_max_points"] == 8192
     assert "--no-adaptive-child-admission" in disabled.command
     assert "--prepared-node-rows" in disabled.command
+    assert "--no-deterministic-bound-ordering" in disabled.command
     assert "--no-record-anytime-trace" in disabled.command
     assert disabled.configuration["mixed_precision_polish_iterations"] is None
     assert "--no-mixed-precision-polish" in disabled.command
@@ -285,10 +298,21 @@ def test_study_rejects_polish_cap_above_full_budget(tmp_path: Path):
             "3",
         )
 
+    for value in ("0", "-1", "nan", "inf", "not-a-float"):
+        with pytest.raises(SystemExit):
+            _args(
+                tmp_path / f"invalid-quantum-{value}",
+                "--bound-order-quantum",
+                value,
+            )
+
 
 @pytest.mark.parametrize(
     "missing",
     (
+        "--deterministic-bound-ordering",
+        "--no-deterministic-bound-ordering",
+        "--bound-order-quantum",
         "--record-anytime-trace",
         "--no-record-anytime-trace",
         "--anytime-trace-max-points",
@@ -324,6 +348,10 @@ def test_child_manifest_validates_anytime_configuration_identity(tmp_path: Path)
     assert study._validate_suite_manifest(payload, cell) == ("suite-test", 2)
     arguments["anytime_trace_max_points"] = 63
     with pytest.raises(ValueError, match="anytime_trace_max_points"):
+        study._validate_suite_manifest(payload, cell)
+    arguments["anytime_trace_max_points"] = 64
+    arguments["bound_order_quantum"] = 2e-4
+    with pytest.raises(ValueError, match="bound_order_quantum"):
         study._validate_suite_manifest(payload, cell)
 
 
@@ -414,6 +442,8 @@ def test_dry_run_writes_atomic_plan_without_launching_suites(
     assert manifest["arguments"]["mixed_precision_polish"] is False
     assert manifest["arguments"]["mixed_precision_polish_iterations"] is None
     assert manifest["arguments"]["record_anytime_trace"] is False
+    assert manifest["arguments"]["deterministic_bound_ordering"] is False
+    assert manifest["arguments"]["bound_order_quantum"] == 1e-4
     assert manifest["arguments"]["anytime_trace_max_points"] == 8192
     assert manifest["cell_count"] == 4
     assert all(
@@ -460,6 +490,8 @@ def test_completed_cell_validates_child_manifest_and_records_status(
             "child_admission_budget": None,
             "adaptive_child_admission": False,
             "prepared_node_rows": True,
+            "deterministic_bound_ordering": False,
+            "bound_order_quantum": 1e-4,
             "record_anytime_trace": False,
             "anytime_trace_max_points": 8192,
             "mixed_precision_probes": False,

@@ -237,6 +237,8 @@ def _cell_configuration(
         "child_admission_budget": args.child_admission_budget,
         "adaptive_child_admission": args.adaptive_child_admission,
         "prepared_node_rows": args.prepared_node_rows,
+        "deterministic_bound_ordering": args.deterministic_bound_ordering,
+        "bound_order_quantum": args.bound_order_quantum,
         "record_anytime_trace": args.record_anytime_trace,
         "anytime_trace_max_points": args.anytime_trace_max_points,
         "mixed_precision_probes": args.mixed_precision_probes,
@@ -323,6 +325,13 @@ def _suite_command(
             if configuration["prepared_node_rows"]
             else "--no-prepared-node-rows"
         ),
+        (
+            "--deterministic-bound-ordering"
+            if configuration["deterministic_bound_ordering"]
+            else "--no-deterministic-bound-ordering"
+        ),
+        "--bound-order-quantum",
+        repr(configuration["bound_order_quantum"]),
         (
             "--record-anytime-trace"
             if configuration["record_anytime_trace"]
@@ -452,6 +461,9 @@ def _validate_suite_capabilities(
         "--child-admission-budget",
         "--adaptive-child-admission",
         "--prepared-node-rows",
+        "--deterministic-bound-ordering",
+        "--no-deterministic-bound-ordering",
+        "--bound-order-quantum",
         "--record-anytime-trace",
         "--no-record-anytime-trace",
         "--anytime-trace-max-points",
@@ -559,6 +571,10 @@ def _validate_suite_manifest(
             "adaptive_child_admission"
         ],
         "prepared_node_rows": configuration["prepared_node_rows"],
+        "deterministic_bound_ordering": configuration[
+            "deterministic_bound_ordering"
+        ],
+        "bound_order_quantum": configuration["bound_order_quantum"],
         "record_anytime_trace": configuration["record_anytime_trace"],
         "anytime_trace_max_points": configuration[
             "anytime_trace_max_points"
@@ -698,6 +714,12 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
         default=True,
     )
     parser.add_argument(
+        "--deterministic-bound-ordering",
+        action=argparse.BooleanOptionalAction,
+        default=False,
+    )
+    parser.add_argument("--bound-order-quantum", type=float, default=1e-4)
+    parser.add_argument(
         "--record-anytime-trace",
         action=argparse.BooleanOptionalAction,
         default=False,
@@ -783,6 +805,8 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
         parser.error("horizons, capacities, and iterations must be positive")
     if args.anytime_trace_max_points < 4:
         parser.error("--anytime-trace-max-points must be at least four")
+    if not math.isfinite(args.bound_order_quantum) or args.bound_order_quantum <= 0:
+        parser.error("--bound-order-quantum must be finite and positive")
     optional_capacities = (
         args.frontier_wave_size,
         args.device_batch_size,

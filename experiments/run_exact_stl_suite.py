@@ -56,6 +56,8 @@ class BenchmarkJob:
     repetition_offset: int
     repetitions: int
     mixed_precision_polish_iterations: int | None
+    deterministic_bound_ordering: bool
+    bound_order_quantum: float
     record_anytime_trace: bool
     anytime_trace_max_points: int
     output_json: Path
@@ -236,6 +238,13 @@ def _configuration_arguments(args: argparse.Namespace) -> tuple[str, ...]:
             else "--no-prepared-node-rows"
         ),
         (
+            "--deterministic-bound-ordering"
+            if args.deterministic_bound_ordering
+            else "--no-deterministic-bound-ordering"
+        ),
+        "--bound-order-quantum",
+        repr(args.bound_order_quantum),
+        (
             "--record-anytime-trace"
             if args.record_anytime_trace
             else "--no-record-anytime-trace"
@@ -334,6 +343,10 @@ def build_jobs(
                             mixed_precision_polish_iterations=(
                                 args.mixed_precision_polish_iterations
                             ),
+                            deterministic_bound_ordering=(
+                                args.deterministic_bound_ordering
+                            ),
+                            bound_order_quantum=args.bound_order_quantum,
                             record_anytime_trace=args.record_anytime_trace,
                             anytime_trace_max_points=(
                                 args.anytime_trace_max_points
@@ -370,6 +383,10 @@ def build_jobs(
                             mixed_precision_polish_iterations=(
                                 args.mixed_precision_polish_iterations
                             ),
+                            deterministic_bound_ordering=(
+                                args.deterministic_bound_ordering
+                            ),
+                            bound_order_quantum=args.bound_order_quantum,
                             record_anytime_trace=args.record_anytime_trace,
                             anytime_trace_max_points=(
                                 args.anytime_trace_max_points
@@ -458,6 +475,15 @@ def _validate_worker_payload(
         ):
             raise ValueError(
                 "benchmark record mixed precision polish iteration mismatch"
+            )
+        if (
+            solver_config.get("deterministic_bound_ordering")
+            != job.deterministic_bound_ordering
+            or solver_config.get("bound_order_quantum")
+            != job.bound_order_quantum
+        ):
+            raise ValueError(
+                "benchmark record deterministic bound ordering mismatch"
             )
         if (
             solver_config.get("record_anytime_trace")
@@ -591,6 +617,12 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
         default=True,
     )
     parser.add_argument(
+        "--deterministic-bound-ordering",
+        action=argparse.BooleanOptionalAction,
+        default=False,
+    )
+    parser.add_argument("--bound-order-quantum", type=float, default=1e-4)
+    parser.add_argument(
         "--record-anytime-trace",
         action=argparse.BooleanOptionalAction,
         default=False,
@@ -651,6 +683,8 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
         parser.error("horizon, capacities, and iterations must be positive")
     if args.anytime_trace_max_points < 4:
         parser.error("--anytime-trace-max-points must be at least four")
+    if not math.isfinite(args.bound_order_quantum) or args.bound_order_quantum <= 0:
+        parser.error("--bound-order-quantum must be finite and positive")
     optional_capacities = (
         args.frontier_wave_size,
         args.device_batch_size,

@@ -296,6 +296,8 @@ def _build_problem(args: argparse.Namespace, runtime: RuntimeModules):
         child_admission_budget=args.child_admission_budget,
         adaptive_child_admission=args.adaptive_child_admission,
         prepared_node_rows=args.prepared_node_rows,
+        deterministic_bound_ordering=args.deterministic_bound_ordering,
+        bound_order_quantum=args.bound_order_quantum,
         record_anytime_trace=args.record_anytime_trace,
         anytime_trace_max_points=args.anytime_trace_max_points,
         mixed_precision_probes=args.mixed_precision_probes,
@@ -602,6 +604,12 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
         default=True,
     )
     parser.add_argument(
+        "--deterministic-bound-ordering",
+        action=argparse.BooleanOptionalAction,
+        default=False,
+    )
+    parser.add_argument("--bound-order-quantum", type=float, default=1e-4)
+    parser.add_argument(
         "--record-anytime-trace",
         action=argparse.BooleanOptionalAction,
         default=False,
@@ -661,6 +669,8 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
         parser.error("repetitions, horizon, capacities, and iterations must be positive")
     if args.anytime_trace_max_points < 4:
         parser.error("--anytime-trace-max-points must be at least four")
+    if not math.isfinite(args.bound_order_quantum) or args.bound_order_quantum <= 0:
+        parser.error("--bound-order-quantum must be finite and positive")
     optional_capacities = (
         args.frontier_wave_size,
         args.device_batch_size,

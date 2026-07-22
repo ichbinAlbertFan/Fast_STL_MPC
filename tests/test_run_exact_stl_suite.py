@@ -92,6 +92,9 @@ def test_wave_and_batch_controls_reach_worker_commands(tmp_path: Path):
         "5",
         "--adaptive-child-admission",
         "--no-prepared-node-rows",
+        "--deterministic-bound-ordering",
+        "--bound-order-quantum",
+        "0.0005",
         "--record-anytime-trace",
         "--anytime-trace-max-points",
         "64",
@@ -107,6 +110,10 @@ def test_wave_and_batch_controls_reach_worker_commands(tmp_path: Path):
         assert job.command[job.command.index("--child-admission-budget") + 1] == "5"
         assert "--adaptive-child-admission" in job.command
         assert "--no-prepared-node-rows" in job.command
+        assert "--deterministic-bound-ordering" in job.command
+        assert job.command[job.command.index("--bound-order-quantum") + 1] == "0.0005"
+        assert job.deterministic_bound_ordering is True
+        assert job.bound_order_quantum == 5e-4
         assert "--record-anytime-trace" in job.command
         assert job.command[job.command.index("--anytime-trace-max-points") + 1] == "64"
         assert job.record_anytime_trace is True
@@ -121,6 +128,8 @@ def test_wave_and_batch_controls_reach_worker_commands(tmp_path: Path):
     assert suite._argument_record(args)["mixed_precision_polish"] is True
     assert suite._argument_record(args)["adaptive_child_admission"] is True
     assert suite._argument_record(args)["prepared_node_rows"] is False
+    assert suite._argument_record(args)["deterministic_bound_ordering"] is True
+    assert suite._argument_record(args)["bound_order_quantum"] == 5e-4
     assert suite._argument_record(args)["record_anytime_trace"] is True
     assert suite._argument_record(args)["anytime_trace_max_points"] == 64
     assert (
@@ -141,6 +150,8 @@ def test_wave_and_batch_controls_default_to_legacy_page_size(tmp_path: Path):
     assert "--child-admission-budget" not in command
     assert "--no-adaptive-child-admission" in command
     assert "--prepared-node-rows" in command
+    assert "--no-deterministic-bound-ordering" in command
+    assert command[command.index("--bound-order-quantum") + 1] == "0.0001"
     assert "--no-record-anytime-trace" in command
     assert command[command.index("--anytime-trace-max-points") + 1] == "8192"
     assert "--no-mixed-precision-probes" in command
@@ -173,6 +184,9 @@ def test_worker_parses_independent_wave_and_batch_controls(tmp_path: Path):
             "3",
             "--adaptive-child-admission",
             "--no-prepared-node-rows",
+            "--deterministic-bound-ordering",
+            "--bound-order-quantum",
+            "0.0005",
             "--mixed-precision-probes",
             "--mixed-precision-polish",
             "--mixed-precision-polish-iterations",
@@ -185,6 +199,8 @@ def test_worker_parses_independent_wave_and_batch_controls(tmp_path: Path):
     assert args.child_admission_budget == 3
     assert args.adaptive_child_admission is True
     assert args.prepared_node_rows is False
+    assert args.deterministic_bound_ordering is True
+    assert args.bound_order_quantum == 5e-4
     assert args.mixed_precision_probes is True
     assert args.mixed_precision_polish is True
     assert args.mixed_precision_polish_iterations == 240
@@ -210,6 +226,8 @@ def test_worker_parses_independent_wave_and_batch_controls(tmp_path: Path):
     assert disabled.mixed_precision_polish_iterations is None
     assert disabled.adaptive_child_admission is False
     assert disabled.prepared_node_rows is True
+    assert disabled.deterministic_bound_ordering is False
+    assert disabled.bound_order_quantum == 1e-4
 
 
 def test_benchmark_clis_reject_polish_cap_above_full_budget(tmp_path: Path):
@@ -222,6 +240,34 @@ def test_benchmark_clis_reject_polish_cap_above_full_budget(tmp_path: Path):
             "120",
             "--mixed-precision-polish-iterations",
             "121",
+        )
+
+
+@pytest.mark.parametrize("value", ("0", "-1", "nan", "inf", "not-a-float"))
+def test_benchmark_clis_reject_invalid_bound_order_quantum(
+    tmp_path: Path,
+    value: str,
+):
+    with pytest.raises(SystemExit):
+        _suite_args(tmp_path / "suite", "--bound-order-quantum", value)
+    with pytest.raises(SystemExit):
+        worker.parse_args(
+            (
+                "--output-json",
+                str(tmp_path / "worker.json"),
+                "--suite-id",
+                "suite",
+                "--job-id",
+                "job",
+                "--requested-backend",
+                "cpu",
+                "--timing-mode",
+                "cold",
+                "--scene",
+                "warehouse_dag",
+                "--bound-order-quantum",
+                value,
+            )
         )
 
     with pytest.raises(SystemExit):
@@ -437,6 +483,8 @@ def test_run_job_sets_backend_and_validates_worker_records(tmp_path, monkeypatch
                     "repetition": 0,
                     "solver_config": {
                         "mixed_precision_polish_iterations": None,
+                        "deterministic_bound_ordering": False,
+                        "bound_order_quantum": 1e-4,
                         "record_anytime_trace": False,
                         "anytime_trace_max_points": 8192,
                     },
@@ -539,6 +587,8 @@ def test_suite_validates_requested_anytime_trace_identity(tmp_path: Path):
         "repetition": job.repetition_offset,
         "solver_config": {
             "mixed_precision_polish_iterations": None,
+            "deterministic_bound_ordering": False,
+            "bound_order_quantum": 1e-4,
             "record_anytime_trace": True,
             "anytime_trace_max_points": 64,
         },
@@ -562,6 +612,9 @@ def test_suite_validates_requested_anytime_trace_identity(tmp_path: Path):
         "points": [],
     }
     with pytest.raises(ValueError, match="trace identity mismatch"):
+        suite._validate_worker_payload(payload, job, "suite-test")
+    record["solver_config"]["deterministic_bound_ordering"] = True
+    with pytest.raises(ValueError, match="deterministic bound ordering"):
         suite._validate_worker_payload(payload, job, "suite-test")
 
 

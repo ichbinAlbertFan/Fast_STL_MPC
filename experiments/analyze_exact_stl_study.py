@@ -32,6 +32,8 @@ EXECUTION_CONFIG_FIELDS = (
     "child_admission_budget",
     "adaptive_child_admission",
     "prepared_node_rows",
+    "deterministic_bound_ordering",
+    "bound_order_quantum",
     "record_anytime_trace",
     "anytime_trace_max_points",
     "mixed_precision_probes",
@@ -463,6 +465,10 @@ def _validate_cell_record(
             "adaptive_child_admission"
         ),
         "prepared_node_rows": configuration.get("prepared_node_rows"),
+        "deterministic_bound_ordering": configuration.get(
+            "deterministic_bound_ordering"
+        ),
+        "bound_order_quantum": configuration.get("bound_order_quantum"),
         "record_anytime_trace": configuration.get("record_anytime_trace"),
         "anytime_trace_max_points": configuration.get(
             "anytime_trace_max_points"
