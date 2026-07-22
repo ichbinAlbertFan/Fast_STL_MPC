@@ -15,6 +15,7 @@ from primal_dual_ilqr.maps_rss import (
     MapsConfig,
     MapsStatus,
     NumericalFactorError,
+    exact_polish,
     validate_qp_result,
 )
 from primal_dual_ilqr.osqp_reference import solve_osqp_node
@@ -330,6 +331,7 @@ def test_runtime_reuses_jitted_callables_across_warm_solver_invocations():
     assert first.probe_kernel is second.probe_kernel
     assert first.bound_kernel is second.bound_kernel
     assert first.metadata_kernel is second.metadata_kernel
+    assert first.exact_polish_setup_kernel is second.exact_polish_setup_kernel
     assert _cached_route_screen_kernel(
         solver_config().maps
     ) is _cached_route_screen_kernel(solver_config().maps)
@@ -415,22 +417,36 @@ def test_heterogeneous_polish_batch_matches_serial_exact_refinement():
     warm_starts = tuple(evaluation.probe.result for evaluation in probed)
 
     batched = runtime.polish_batch(rows, warm_starts)
-    serial = tuple(
-        runtime.polish(row, warm_start)
+    serial_results = tuple(
+        exact_polish(
+            runtime.polish_config,
+            base,
+            row,
+            warm_start,
+            rho=runtime.config.rho,
+        )
         for row, warm_start in zip(rows, warm_starts)
     )
 
     assert [evaluation.status for evaluation in batched] == [
-        evaluation.status for evaluation in serial
+        MapsStatus(int(np.asarray(result.status))) for result in serial_results
     ]
     np.testing.assert_allclose(
         [float(evaluation.probe.result.objective) for evaluation in batched],
-        [float(evaluation.probe.result.objective) for evaluation in serial],
+        [float(result.objective) for result in serial_results],
         atol=1e-10,
         rtol=0.0,
     )
-    assert counters["exact_polish_batches"] == 3
-    assert counters["exact_polish_lanes"] == 4
+    scalar = runtime.polish(rows[0], warm_starts[0])
+    assert scalar.status == MapsStatus(int(np.asarray(serial_results[0].status)))
+    np.testing.assert_allclose(
+        float(scalar.probe.result.objective),
+        float(serial_results[0].objective),
+        atol=1e-10,
+        rtol=0.0,
+    )
+    assert counters["exact_polish_batches"] == 2
+    assert counters["exact_polish_lanes"] == 3
 
 
 def test_mixed_polish_batch_is_fp64_validated_and_preserves_lane_order(
@@ -1464,6 +1480,223 @@ def test_farkas_core_allows_mandatory_only_empty_clause():
     )
 
     assert core == ()
+
+
+def _fake_fp64_probe_runtime(
+    base,
+    *,
+    page_size,
+    metadata_kernel,
+    probe_kernel,
+    bound_kernel,
+):
+    runtime = object.__new__(_ProbeRuntime)
+    runtime.base = base
+    runtime.config = SimpleNamespace(
+        effective_node_batch_size=page_size,
+        mixed_precision_probes=False,
+    )
+    runtime.metric = None
+    runtime.factor = SimpleNamespace(rho=1.0)
+    runtime.dual_factor = None
+    runtime.strong_convexity = None
+    runtime.counters = {
+        "probe_batches": 0,
+        "probe_lanes": 0,
+        "padded_lanes": 0,
+        "materialization_replays": 0,
+        "probe_metadata_transfers": 0,
+    }
+    runtime.metadata_kernel = metadata_kernel
+    runtime.probe_kernel = probe_kernel
+    runtime.bound_kernel = bound_kernel
+    return runtime
+
+
+def test_fp64_macro_wave_aggregates_multi_page_metadata_and_preserves_order(
+    monkeypatch,
+):
+    base = make_base(controllable=True)
+    task = EventGraphTask(
+        name="fp64-macro-wave-order",
+        horizon=1,
+        state_dim=4,
+        control_dim=2,
+        dt=1.0,
+        events=(),
+    )
+    row = compile_witness_probe_basis(base, task).mandatory_rows
+    metadata_calls = []
+    block_calls = []
+
+    def metadata_kernel(*args):
+        page_index = len(metadata_calls)
+        metadata_calls.append(page_index)
+        return (
+            jnp.asarray(
+                [MapsStatus.QP_CONVERGED, MapsStatus.MAX_ITER],
+                dtype=jnp.int32,
+            ),
+            jnp.zeros((2,), dtype=bool),
+            jnp.zeros((2,), dtype=bool),
+            jnp.ones((2,), dtype=bool),
+            jnp.asarray(
+                [2.0 * page_index, 2.0 * page_index + 1.0],
+                dtype=jnp.float64,
+            ),
+        )
+
+    runtime = _fake_fp64_probe_runtime(
+        base,
+        page_size=2,
+        metadata_kernel=metadata_kernel,
+        probe_kernel=lambda *args: pytest.fail("unexpected probe replay"),
+        bound_kernel=lambda *args: pytest.fail("unexpected bound replay"),
+    )
+    monkeypatch.setattr(
+        theory_solver_module,
+        "_block_until_ready_tree",
+        lambda value: block_calls.append(value),
+    )
+
+    evaluations = runtime.solve((row,) * 5, need_full=(False,) * 5)
+
+    assert metadata_calls == [0, 1, 2]
+    assert len(block_calls) == 1
+    assert runtime.counters == {
+        "probe_batches": 3,
+        "probe_lanes": 5,
+        "padded_lanes": 1,
+        "materialization_replays": 0,
+        "probe_metadata_transfers": 1,
+    }
+    assert [evaluation.status for evaluation in evaluations] == [
+        MapsStatus.QP_CONVERGED,
+        MapsStatus.MAX_ITER,
+        MapsStatus.QP_CONVERGED,
+        MapsStatus.MAX_ITER,
+        MapsStatus.QP_CONVERGED,
+    ]
+    assert [evaluation.lower_bound for evaluation in evaluations] == [
+        0.0,
+        1.0,
+        2.0,
+        3.0,
+        4.0,
+    ]
+    assert all(evaluation.probe is None for evaluation in evaluations)
+
+
+def test_fp64_macro_wave_aggregates_certificate_replays_and_uses_replay_metadata(
+    monkeypatch,
+):
+    base = make_base(controllable=True)
+    task = EventGraphTask(
+        name="fp64-macro-wave-replays",
+        horizon=1,
+        state_dim=4,
+        control_dim=2,
+        dt=1.0,
+        events=(),
+    )
+    row = compile_witness_probe_basis(base, task).mandatory_rows
+    initial_certificates = (
+        (True, False),
+        (False, False),
+        (True, False),
+    )
+    initial_statuses = (
+        (MapsStatus.QP_INFEASIBLE, MapsStatus.MAX_ITER),
+        (MapsStatus.MAX_ITER, MapsStatus.QP_CONVERGED),
+        (MapsStatus.QP_INFEASIBLE, MapsStatus.MAX_ITER),
+    )
+    metadata_calls = []
+    probe_calls = []
+    bound_calls = []
+    block_calls = []
+
+    def metadata_kernel(*args):
+        page_index = len(metadata_calls)
+        metadata_calls.append(page_index)
+        return (
+            jnp.asarray(initial_statuses[page_index], dtype=jnp.int32),
+            jnp.asarray(initial_certificates[page_index]),
+            jnp.zeros((2,), dtype=bool),
+            jnp.ones((2,), dtype=bool),
+            jnp.asarray(
+                [-1.0 - 2.0 * page_index, -2.0 - 2.0 * page_index],
+                dtype=jnp.float64,
+            ),
+        )
+
+    def probe_kernel(*args):
+        replay_index = len(probe_calls)
+        probe_calls.append(replay_index)
+        status = (
+            MapsStatus.QP_CONVERGED
+            if replay_index == 0
+            else MapsStatus.MAX_ITER
+        )
+        return SimpleNamespace(
+            result=SimpleNamespace(
+                status=jnp.full((2,), status, dtype=jnp.int32),
+                y=jnp.zeros((2,) + row.lb.shape, dtype=jnp.float64),
+            ),
+            certificate=SimpleNamespace(certified=jnp.zeros((2,), dtype=bool)),
+            numerical_conflict=jnp.zeros((2,), dtype=bool),
+        )
+
+    def bound_kernel(*args):
+        replay_index = len(bound_calls)
+        bound_calls.append(replay_index)
+        start = -10.0 if replay_index == 0 else -20.0
+        return SimpleNamespace(
+            valid=jnp.ones((2,), dtype=bool),
+            value=jnp.asarray([start, start - 1.0], dtype=jnp.float64),
+        )
+
+    runtime = _fake_fp64_probe_runtime(
+        base,
+        page_size=2,
+        metadata_kernel=metadata_kernel,
+        probe_kernel=probe_kernel,
+        bound_kernel=bound_kernel,
+    )
+    monkeypatch.setattr(
+        theory_solver_module,
+        "_block_until_ready_tree",
+        lambda value: block_calls.append(value),
+    )
+
+    evaluations = runtime.solve((row,) * 5, need_full=(False,) * 5)
+
+    assert metadata_calls == [0, 1, 2]
+    assert probe_calls == [0, 1]
+    assert bound_calls == [0, 1]
+    assert len(block_calls) == 2
+    assert runtime.counters == {
+        "probe_batches": 5,
+        "probe_lanes": 8,
+        "padded_lanes": 2,
+        "materialization_replays": 2,
+        "probe_metadata_transfers": 2,
+    }
+    assert [evaluation.status for evaluation in evaluations] == [
+        MapsStatus.QP_CONVERGED,
+        MapsStatus.QP_CONVERGED,
+        MapsStatus.MAX_ITER,
+        MapsStatus.QP_CONVERGED,
+        MapsStatus.MAX_ITER,
+    ]
+    assert [evaluation.lower_bound for evaluation in evaluations] == [
+        -10.0,
+        -11.0,
+        -3.0,
+        -4.0,
+        -20.0,
+    ]
+    assert all(not evaluation.certified for evaluation in evaluations)
+    assert all(evaluation.probe is None for evaluation in evaluations)
 
 
 def test_materialization_replay_uses_replay_certificate_metadata():

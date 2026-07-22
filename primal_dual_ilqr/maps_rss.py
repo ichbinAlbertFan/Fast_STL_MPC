@@ -138,6 +138,14 @@ class MetricBlocks:
         return cls(*children)
 
 
+class MetricFactorBuildInfo(NamedTuple):
+    input_finite: Array
+    required_jitter: Array
+    jitter_within_limit: Array
+    factor_finite: Array
+    valid: Array
+
+
 @register_pytree_node_class
 @dataclass(frozen=True)
 class FamilyScaling:
@@ -778,6 +786,173 @@ def _factor_jitter(
             f"required control jitter {jitter:.3e} exceeds {jitter_max:.3e}"
         )
     return jitter
+
+
+def _factor_jitter_device(
+    base: BaseQP,
+    metric: MetricBlocks,
+    rho: Array | float,
+) -> Array:
+    """Compute the serial factor jitter rule without leaving the device."""
+    dtype = base.R.dtype
+    rho = jnp.asarray(rho, dtype=dtype)
+    control_blocks = base.R + rho * metric.Euu[:-1]
+    control_blocks = 0.5 * (
+        control_blocks + jnp.swapaxes(control_blocks, -1, -2)
+    )
+    minimum = jnp.min(jnp.linalg.eigvalsh(control_blocks)[..., 0])
+    scale = jnp.maximum(
+        jnp.asarray(1.0, dtype=dtype),
+        jnp.max(jnp.abs(control_blocks)),
+    )
+    target = jnp.asarray(1e-10, dtype=dtype) * scale
+    return jnp.maximum(jnp.asarray(0.0, dtype=dtype), target - minimum)
+
+
+def _metric_is_finite(metric: MetricBlocks) -> Array:
+    return (
+        jnp.all(jnp.isfinite(metric.Exx))
+        & jnp.all(jnp.isfinite(metric.Euu))
+        & jnp.all(jnp.isfinite(metric.Exu))
+    )
+
+
+def _select_metric(
+    condition: Array,
+    selected: MetricBlocks,
+    fallback: MetricBlocks,
+) -> MetricBlocks:
+    return jax.tree.map(
+        lambda value, fallback_value: jnp.where(
+            condition, value, fallback_value
+        ),
+        selected,
+        fallback,
+    )
+
+
+def build_exact_polish_metric_factor_batch_kernel():
+    """Build same-shape node-specific exact metrics and factors on device.
+
+    The outer batch axis is independent of the stage axis used by TVLQR/PAS.
+    A lane with invalid metric data, excessive jitter, or a non-finite factor
+    returns ``valid=False`` and safe zero-metric fallback inputs. Callers must
+    gate every result from such a lane on the returned diagnostics.
+    """
+
+    def build_batch(base, rows, rho, jitter_max):
+        dtype = base.Q.dtype
+        rho = jnp.asarray(rho, dtype=dtype)
+        jitter_max = jnp.asarray(jitter_max, dtype=dtype)
+        zero = zero_metric(base)
+        fallback_jitter = _factor_jitter_device(base, zero, rho)
+        fallback_jitter = jnp.where(
+            jnp.isfinite(fallback_jitter),
+            fallback_jitter,
+            jnp.asarray(0.0, dtype=dtype),
+        )
+        fallback_factor = precompute_metric_factors(
+            base.Q,
+            base.q,
+            base.R,
+            base.r,
+            base.M,
+            base.A,
+            base.B,
+            base.c,
+            zero.Exx,
+            zero.Euu,
+            zero.Exu,
+            rho,
+            jitter=fallback_jitter,
+        )
+        base_finite = jnp.all(
+            jnp.stack(
+                tuple(
+                    jnp.all(jnp.isfinite(value))
+                    for value in (
+                        base.Q,
+                        base.q,
+                        base.R,
+                        base.r,
+                        base.M,
+                        base.A,
+                        base.B,
+                        base.c,
+                    )
+                )
+            )
+        )
+        shared_inputs_valid = (
+            base_finite
+            & jnp.isfinite(rho)
+            & jnp.isfinite(jitter_max)
+            & (jitter_max >= 0.0)
+        )
+
+        def build_one(node):
+            exact_metric = exact_gram_metric(node)
+            input_finite = shared_inputs_valid & _metric_is_finite(exact_metric)
+            finite_metric = _select_metric(input_finite, exact_metric, zero)
+            required_jitter = _factor_jitter_device(base, finite_metric, rho)
+            reported_jitter = jnp.where(
+                input_finite,
+                required_jitter,
+                jnp.asarray(jnp.inf, dtype=dtype),
+            )
+            jitter_within_limit = (
+                input_finite
+                & jnp.isfinite(required_jitter)
+                & (required_jitter <= jitter_max)
+            )
+            factor_metric = _select_metric(
+                jitter_within_limit,
+                finite_metric,
+                zero,
+            )
+            factor_jitter = jnp.where(
+                jitter_within_limit,
+                required_jitter,
+                fallback_jitter,
+            )
+            candidate_factor = precompute_metric_factors(
+                base.Q,
+                base.q,
+                base.R,
+                base.r,
+                base.M,
+                base.A,
+                base.B,
+                base.c,
+                factor_metric.Exx,
+                factor_metric.Euu,
+                factor_metric.Exu,
+                rho,
+                jitter=factor_jitter,
+            )
+            factor_finite = jnp.all(
+                jnp.isfinite(candidate_factor.control_cholesky)
+            )
+            valid = jitter_within_limit & factor_finite
+            safe_metric = _select_metric(valid, exact_metric, zero)
+            safe_factor = jax.tree.map(
+                lambda value, fallback_value: jnp.where(
+                    valid, value, fallback_value
+                ),
+                candidate_factor,
+                fallback_factor,
+            )
+            return safe_metric, safe_factor, MetricFactorBuildInfo(
+                input_finite=input_finite,
+                required_jitter=reported_jitter,
+                jitter_within_limit=jitter_within_limit,
+                factor_finite=factor_finite,
+                valid=valid,
+            )
+
+        return jax.vmap(build_one)(rows)
+
+    return jax.jit(build_batch)
 
 
 def build_metric_factor(

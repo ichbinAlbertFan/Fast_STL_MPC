@@ -24,7 +24,7 @@ from .maps_rss import (
     NodeRows,
     NumericalFactorError,
     build_dual_bound_batch_kernel,
-    build_exact_polish_metric_factor,
+    build_exact_polish_metric_factor_batch_kernel,
     build_group_gershgorin_envelope,
     build_maps_batch_kernel,
     build_maps_heterogeneous_batch_kernel,
@@ -34,7 +34,6 @@ from .maps_rss import (
     conservative_stage_strong_convexity,
     evaluate_dual_lower_bound,
     exact_gram_metric,
-    exact_polish,
     initialize_maps_state,
     original_candidate_scores,
     quadratic_objective,
@@ -676,6 +675,11 @@ def _cached_heterogeneous_polish_kernel(maps_config: MapsConfig):
     )
 
 
+@lru_cache(maxsize=1)
+def _cached_exact_polish_setup_kernel():
+    return build_exact_polish_metric_factor_batch_kernel()
+
+
 class _ProbeRuntime:
     def __init__(
         self,
@@ -732,6 +736,7 @@ class _ProbeRuntime:
         self.polish_batch_kernel = _cached_heterogeneous_polish_kernel(
             self.polish_config
         )
+        self.exact_polish_setup_kernel = _cached_exact_polish_setup_kernel()
         candidate_polish_config = replace(
             self.polish_config,
             polish_iterations=config.effective_mixed_precision_polish_iterations,
@@ -860,6 +865,10 @@ class _ProbeRuntime:
             raise ValueError("need_full must match the probe row count")
         output: list[_ProbeEvaluation] = []
         page_size = self.config.effective_node_batch_size
+        pending = []
+        metadata_devices = []
+        waitables = []
+        device_started = time.perf_counter()
         for start in range(0, len(rows), page_size):
             page = list(rows[start:start + page_size])
             actual = len(page)
@@ -868,7 +877,6 @@ class _ProbeRuntime:
             page_need_full = need_full[start:start + actual]
             solved = None
             if any(page_need_full):
-                device_started = time.perf_counter()
                 solved = self.probe_kernel(
                     self.base,
                     batched_rows,
@@ -882,22 +890,15 @@ class _ProbeRuntime:
                     self.dual_factor,
                     self.strong_convexity,
                 )
-                _block_until_ready_tree((solved, bounds))
-                self._record_seconds(
-                    "probe_device_seconds",
-                    time.perf_counter() - device_started,
+                metadata_device = (
+                    solved.result.status,
+                    solved.certificate.certified,
+                    solved.numerical_conflict,
+                    bounds.valid,
+                    bounds.value,
                 )
-                metadata = self._device_get_probe(
-                    (
-                        solved.result.status,
-                        solved.certificate.certified,
-                        solved.numerical_conflict,
-                        bounds.valid,
-                        bounds.value,
-                    )
-                )
+                waitable = (solved, bounds)
             else:
-                device_started = time.perf_counter()
                 metadata_device = self.metadata_kernel(
                     self.base,
                     batched_rows,
@@ -906,49 +907,94 @@ class _ProbeRuntime:
                     self.dual_factor,
                     self.strong_convexity,
                 )
-                _block_until_ready_tree(metadata_device)
-                self._record_seconds(
-                    "probe_device_seconds",
-                    time.perf_counter() - device_started,
-                )
-                metadata = self._device_get_probe(metadata_device)
+                waitable = metadata_device
+            pending.append((start, actual, batched_rows, solved))
+            metadata_devices.append(metadata_device)
+            waitables.append(waitable)
             self.counters["probe_batches"] += 1
             self.counters["probe_lanes"] += actual
             self.counters["padded_lanes"] += page_size - actual
-            initial_certified = np.asarray(metadata[1])
-            if solved is None and bool(np.any(initial_certified[:actual])):
-                device_started = time.perf_counter()
-                solved = self.probe_kernel(
-                    self.base,
+
+        _block_until_ready_tree(tuple(waitables))
+        self._record_seconds(
+            "probe_device_seconds",
+            time.perf_counter() - device_started,
+        )
+        metadata_pages = list(
+            self._device_get_probe(tuple(metadata_devices))
+        )
+        del metadata_devices, waitables
+
+        replay_pending = []
+        replay_device_started = time.perf_counter()
+        for page_index, item in enumerate(pending):
+            _, actual, batched_rows, solved = item
+            initial_certified = np.asarray(metadata_pages[page_index][1])
+            if solved is not None or not bool(np.any(initial_certified[:actual])):
+                continue
+            replay_solved = self.probe_kernel(
+                self.base,
+                batched_rows,
+                self.metric,
+                self.factor,
+            )
+            replay_bounds = self.bound_kernel(
+                self.base,
+                batched_rows,
+                self.factor.rho * replay_solved.result.y,
+                self.dual_factor,
+                self.strong_convexity,
+            )
+            replay_metadata = (
+                replay_solved.result.status,
+                replay_solved.certificate.certified,
+                replay_solved.numerical_conflict,
+                replay_bounds.valid,
+                replay_bounds.value,
+            )
+            replay_pending.append(
+                (
+                    page_index,
+                    replay_solved,
+                    replay_metadata,
+                    (replay_solved, replay_bounds),
+                )
+            )
+            self.counters["probe_batches"] += 1
+            self.counters["probe_lanes"] += actual
+            self.counters["padded_lanes"] += page_size - actual
+            self.counters["materialization_replays"] += 1
+
+        if replay_pending:
+            _block_until_ready_tree(tuple(item[3] for item in replay_pending))
+            self._record_seconds(
+                "probe_device_seconds",
+                time.perf_counter() - replay_device_started,
+            )
+            replay_metadata_pages = self._device_get_probe(
+                tuple(item[2] for item in replay_pending)
+            )
+            for (
+                page_index,
+                replay_solved,
+                _,
+                _,
+            ), replay_metadata in zip(replay_pending, replay_metadata_pages):
+                start, actual, batched_rows, _ = pending[page_index]
+                pending[page_index] = (
+                    start,
+                    actual,
                     batched_rows,
-                    self.metric,
-                    self.factor,
+                    replay_solved,
                 )
-                bounds = self.bound_kernel(
-                    self.base,
-                    batched_rows,
-                    self.factor.rho * solved.result.y,
-                    self.dual_factor,
-                    self.strong_convexity,
-                )
-                _block_until_ready_tree((solved, bounds))
-                self._record_seconds(
-                    "probe_device_seconds",
-                    time.perf_counter() - device_started,
-                )
-                metadata = self._device_get_probe(
-                    (
-                        solved.result.status,
-                        solved.certificate.certified,
-                        solved.numerical_conflict,
-                        bounds.valid,
-                        bounds.value,
-                    )
-                )
-                self.counters["probe_batches"] += 1
-                self.counters["probe_lanes"] += actual
-                self.counters["padded_lanes"] += page_size - actual
-                self.counters["materialization_replays"] += 1
+                metadata_pages[page_index] = replay_metadata
+
+        for (
+            start,
+            actual,
+            _,
+            solved,
+        ), metadata in zip(pending, metadata_pages):
             status, certified, numerical_conflict, bound_valid, bound_value = (
                 np.asarray(value) for value in metadata
             )
@@ -957,7 +1003,11 @@ class _ProbeRuntime:
                 materialize = bool(certified[index]) or need_full[global_index]
                 if materialize and solved is None:
                     raise RuntimeError("full probe output was not materialized")
-                probe = jax.tree.map(lambda value: value[index], solved) if materialize else None
+                probe = (
+                    jax.tree.map(lambda value: value[index], solved)
+                    if materialize
+                    else None
+                )
                 lower_bound = (
                     float(bound_value[index])
                     if bool(bound_valid[index]) and np.isfinite(bound_value[index])
@@ -1480,72 +1530,11 @@ class _ProbeRuntime:
         *,
         primal_only: bool = False,
     ) -> _ProbeEvaluation:
-        refinement_started = time.perf_counter()
-        self.counters["exact_polish_batches"] += 1
-        self.counters["exact_polish_lanes"] += 1
-        transported = (
-            initialize_maps_state(
-                self.base,
-                rows,
-                x=warm_start.x,
-                u=warm_start.u,
-            )
-            if primal_only
-            else warm_start
-        )
-        _block_until_ready_tree(transported)
-        polished = exact_polish(
-            self.polish_config,
-            self.base,
-            rows,
-            transported,
-            rho=self.config.rho,
-        )
-        bound = evaluate_dual_lower_bound(
-            self.base,
-            rows,
-            self.config.rho * polished.y,
-            self.dual_factor,
-            self.strong_convexity,
-        )
-        certificate = verify_box_farkas_ray(
-            self.base.A,
-            self.base.B,
-            rows.C,
-            rows.D,
-            self.base.c,
-            rows.lb,
-            rows.ub,
-            jnp.zeros_like(rows.lb),
-            atol=self.config.eps_infeas,
-            rtol=self.config.eps_infeas,
-        )
-        numerical_conflict = jnp.asarray(False)
-        _block_until_ready_tree(
-            (polished, bound, certificate, numerical_conflict)
-        )
-        status = _maps_status(polished)
-        bound_value = _host_float(bound.value)
-        bound_valid = _host_bool(bound.valid)
-        self._record_seconds(
-            "polish_refinement_seconds",
-            time.perf_counter() - refinement_started,
-        )
-        return _ProbeEvaluation(
-            probe=MapsProbeResult(
-                polished,
-                certificate,
-                numerical_conflict,
-            ),
-            status=status,
-            certified=False,
-            numerical_conflict=False,
-            lower_bound=(
-                bound_value
-                if bound_valid and np.isfinite(bound_value)
-                else None
-            ),
-        )
+        return self._polish_batch_fp64(
+            (rows,),
+            (warm_start,),
+            (primal_only,),
+        )[0]
 
     def polish_batch(
         self,
@@ -1583,32 +1572,13 @@ class _ProbeRuntime:
         warm_starts: tuple[MapsResult, ...],
         primal_only: tuple[bool, ...],
     ) -> tuple[_ProbeEvaluation, ...]:
-        if len(rows) == 1:
-            return (
-                self._polish_fp64(
-                    rows[0],
-                    warm_starts[0],
-                    primal_only=primal_only[0],
-                ),
-            )
-
         refinement_started = time.perf_counter()
-        metrics = []
-        factors = []
         states = []
         for row, warm_start, reset_dual in zip(
             rows,
             warm_starts,
             primal_only,
         ):
-            metric, factor = build_exact_polish_metric_factor(
-                self.polish_config,
-                self.base,
-                row,
-                rho=self.config.rho,
-            )
-            metrics.append(metric)
-            factors.append(factor)
             states.append(
                 initialize_maps_state(
                     self.base,
@@ -1626,13 +1596,13 @@ class _ProbeRuntime:
             )
 
         batched_rows = stack_nodes(rows)
-        batched_metrics = jax.tree.map(
-            lambda *values: jnp.stack(values),
-            *metrics,
-        )
-        batched_factors = jax.tree.map(
-            lambda *values: jnp.stack(values),
-            *factors,
+        batched_metrics, batched_factors, factor_info = (
+            self.exact_polish_setup_kernel(
+                self.base,
+                batched_rows,
+                self.config.rho,
+                self.polish_config.jitter_max,
+            )
         )
         batched_states = jax.tree.map(
             lambda *values: jnp.stack(values),
@@ -1653,10 +1623,33 @@ class _ProbeRuntime:
             self.dual_factor,
             self.strong_convexity,
         )
-        _block_until_ready_tree((polished, bounds, certificates))
-        status_values, bound_valid, bound_values = jax.device_get(
-            (polished.status, bounds.valid, bounds.value)
+        _block_until_ready_tree(
+            (polished, bounds, certificates, factor_info)
         )
+        (
+            status_values,
+            bound_valid,
+            bound_values,
+            factor_valid,
+            required_jitter,
+        ) = jax.device_get(
+            (
+                polished.status,
+                bounds.valid,
+                bounds.value,
+                factor_info.valid,
+                factor_info.required_jitter,
+            )
+        )
+        invalid_factors = np.flatnonzero(~np.asarray(factor_valid, dtype=bool))
+        if invalid_factors.size:
+            details = ", ".join(
+                f"lane {int(index)} jitter={float(required_jitter[index]):.3e}"
+                for index in invalid_factors
+            )
+            raise NumericalFactorError(
+                f"batched exact polish factor setup failed: {details}"
+            )
         self.counters["exact_polish_batches"] += 1
         self.counters["exact_polish_lanes"] += len(rows)
         self._record_seconds(

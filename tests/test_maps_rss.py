@@ -27,6 +27,8 @@ from primal_dual_ilqr.maps_rss import (
     apply_family_scaling,
     apply_node_scaling,
     apply_rows,
+    build_exact_polish_metric_factor,
+    build_exact_polish_metric_factor_batch_kernel,
     build_factor_ladder,
     build_family_gershgorin_envelope,
     build_family_ruiz_scaling,
@@ -200,6 +202,133 @@ def test_primal_rhs_matches_dense_kkt():
     x_dense, u_dense = dense_affine_lqr_solve(base, factor, q_linear, r_linear)
     np.testing.assert_allclose(x_cached, x_dense, atol=2e-9, rtol=2e-9)
     np.testing.assert_allclose(u_cached[:-1], u_dense, atol=2e-9, rtol=2e-9)
+
+
+def test_batched_exact_polish_setup_matches_serial_stage_local_factors():
+    base = make_base(T=4)
+    first = make_rows(base, schedule_id=0)
+    changed_stage = 2
+    second = replace(
+        first,
+        C=first.C.at[changed_stage, 0, 0].add(0.25),
+        schedule_id=jnp.asarray(1, dtype=jnp.int32),
+    )
+    inactive_garbage = replace(
+        first,
+        C=first.C.at[-1, 2, 0].set(1e6),
+        D=first.D.at[-1, 2, 0].set(-1e6),
+        schedule_id=jnp.asarray(2, dtype=jnp.int32),
+    )
+    rows = (first, second, inactive_garbage)
+    rho = 1.3
+    cfg = MapsConfig()
+
+    metrics, factors, info = build_exact_polish_metric_factor_batch_kernel()(
+        base,
+        stack_nodes(rows),
+        rho,
+        cfg.jitter_max,
+    )
+
+    assert np.all(np.asarray(info.input_finite))
+    assert np.all(np.asarray(info.jitter_within_limit))
+    assert np.all(np.asarray(info.factor_finite))
+    assert np.all(np.asarray(info.valid))
+    for index, row in enumerate(rows):
+        serial_metric, serial_factor = build_exact_polish_metric_factor(
+            cfg,
+            base,
+            row,
+            rho=rho,
+        )
+        batched_metric = jax.tree.map(lambda value: value[index], metrics)
+        batched_factor = jax.tree.map(lambda value: value[index], factors)
+        for actual, expected in zip(
+            jax.tree.leaves((batched_metric, batched_factor)),
+            jax.tree.leaves((serial_metric, serial_factor)),
+        ):
+            np.testing.assert_allclose(actual, expected, atol=1e-11, rtol=1e-11)
+        np.testing.assert_allclose(
+            info.required_jitter[index],
+            serial_factor.jitter,
+            atol=1e-15,
+            rtol=0.0,
+        )
+
+    changed_metric_stages = np.any(
+        np.asarray(metrics.Exx[1] != metrics.Exx[0]),
+        axis=(-2, -1),
+    )
+    changed_tilde_stages = np.any(
+        np.asarray(factors.tilde_Q[1] != factors.tilde_Q[0]),
+        axis=(-2, -1),
+    )
+    expected_stages = np.zeros(base.A.shape[0] + 1, dtype=bool)
+    expected_stages[changed_stage] = True
+    np.testing.assert_array_equal(changed_metric_stages, expected_stages)
+    np.testing.assert_array_equal(changed_tilde_stages, expected_stages)
+    for value in jax.tree.leaves((metrics, factors)):
+        np.testing.assert_allclose(
+            value[0],
+            value[2],
+            atol=0.0,
+            rtol=0.0,
+        )
+
+
+def test_batched_exact_polish_setup_isolates_invalid_lanes():
+    base = make_base(T=3)
+    base = replace(base, R=jnp.zeros_like(base.R))
+    good = make_rows(base, schedule_id=0)
+    nonfinite = replace(
+        good,
+        C=good.C.at[0, 0, 0].set(jnp.nan),
+        schedule_id=jnp.asarray(1, dtype=jnp.int32),
+    )
+    over_jitter_limit = replace(
+        good,
+        D=jnp.zeros_like(good.D),
+        schedule_id=jnp.asarray(2, dtype=jnp.int32),
+    )
+    cfg = MapsConfig(jitter_max=0.0)
+
+    metrics, factors, info = build_exact_polish_metric_factor_batch_kernel()(
+        base,
+        stack_nodes((good, nonfinite, over_jitter_limit)),
+        1.0,
+        cfg.jitter_max,
+    )
+
+    np.testing.assert_array_equal(info.input_finite, [True, False, True])
+    np.testing.assert_array_equal(
+        info.jitter_within_limit,
+        [True, False, False],
+    )
+    np.testing.assert_array_equal(info.factor_finite, [True, True, True])
+    np.testing.assert_array_equal(info.valid, [True, False, False])
+    assert np.isinf(float(info.required_jitter[1]))
+    assert float(info.required_jitter[2]) > cfg.jitter_max
+
+    serial_metric, serial_factor = build_exact_polish_metric_factor(
+        cfg,
+        base,
+        good,
+    )
+    for actual, expected in zip(
+        jax.tree.leaves(
+            (
+                jax.tree.map(lambda value: value[0], metrics),
+                jax.tree.map(lambda value: value[0], factors),
+            )
+        ),
+        jax.tree.leaves((serial_metric, serial_factor)),
+    ):
+        np.testing.assert_allclose(actual, expected, atol=1e-11, rtol=1e-11)
+
+    for metric_value in jax.tree.leaves(metrics):
+        np.testing.assert_array_equal(metric_value[1:], 0.0)
+    for factor_value in jax.tree.leaves(factors):
+        assert np.all(np.isfinite(np.asarray(factor_value)))
 
 
 def test_fixed_point_matches_exact_gram_admm():
