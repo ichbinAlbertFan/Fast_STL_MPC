@@ -9,6 +9,98 @@ import pytest
 from experiments import analyze_exact_stl_study as analysis
 
 
+def _trace_number(value=None, kind="finite") -> dict:
+    return {"value": value, "kind": kind}
+
+
+def _trace_point(
+    sequence: int,
+    event: str,
+    *,
+    raw_upper: dict,
+    raw_lower: dict,
+    full_upper: dict,
+    full_lower: dict,
+    relative_gap: dict,
+) -> dict:
+    return {
+        "sequence": sequence,
+        "event": event,
+        "incumbent_source": "leaf" if event == "incumbent_update" else None,
+        "elapsed_ms": float(sequence),
+        "search_elapsed_ms": None if sequence == 0 else float(sequence - 1),
+        "frontier_wave": max(0, sequence - 1),
+        "nodes_processed": max(0, sequence - 1),
+        "frontier_size": 1,
+        "incumbent_updates": int(event == "incumbent_update"),
+        "raw_objective_upper_bound": raw_upper,
+        "raw_objective_lower_bound": raw_lower,
+        "objective_upper_bound": full_upper,
+        "objective_lower_bound": full_lower,
+        "relative_gap": relative_gap,
+        "wave_page_nodes": int(event == "wave_end"),
+        "active_nodes": int(event == "wave_end"),
+        "deferred_children": 0,
+        "admission_budget": 4,
+        "next_admission_budget": 4,
+        "numerical_parked_delta": 0,
+        "numerical_parked_total": 0,
+        "fp64_recovery_delta": 0,
+        "fp64_recovery_total": 0,
+        "unresolved_count": 0,
+        "closed_count": int(event == "solve_end"),
+    }
+
+
+def _anytime_trace() -> dict:
+    positive = _trace_number(None, "positive_infinity")
+    negative = _trace_number(None, "negative_infinity")
+    points = (
+        _trace_point(
+            0,
+            "solve_start",
+            raw_upper=positive,
+            raw_lower=negative,
+            full_upper=positive,
+            full_lower=negative,
+            relative_gap=positive,
+        ),
+        _trace_point(
+            1,
+            "wave_end",
+            raw_upper=_trace_number(2.0),
+            raw_lower=negative,
+            full_upper=_trace_number(7.0),
+            full_lower=negative,
+            relative_gap=positive,
+        ),
+        _trace_point(
+            2,
+            "solve_end",
+            raw_upper=_trace_number(4.61),
+            raw_lower=_trace_number(4.60),
+            full_upper=_trace_number(9.61),
+            full_lower=_trace_number(9.60),
+            relative_gap=_trace_number(1e-3),
+        ),
+    )
+    return {
+        "schema_version": analysis.ANYTIME_TRACE_SCHEMA_VERSION,
+        "clock": "time.perf_counter",
+        "elapsed_origin": "solve_event_stl_miqp_entry",
+        "search_elapsed_origin": "post_setup_search_start",
+        "time_unit": "milliseconds",
+        "objective_semantics": (
+            "full_quadratic_tracking_objective_including_offset"
+        ),
+        "objective_offset": 5.0,
+        "truncated": False,
+        "max_points": 64,
+        "point_count": len(points),
+        "points": list(points),
+    }
+
+
 def _record(*, backend: str, variant: str, repetition: int = 0) -> dict:
     config = {
         "page_size": 16,
@@ -17,6 +109,8 @@ def _record(*, backend: str, variant: str, repetition: int = 0) -> dict:
         "child_admission_budget": 5,
         "adaptive_child_admission": True,
         "prepared_node_rows": True,
+        "record_anytime_trace": True,
+        "anytime_trace_max_points": 64,
         "mixed_precision_probes": True,
         "mixed_precision_polish": False,
         "max_nodes": 64,
@@ -39,9 +133,11 @@ def _record(*, backend: str, variant: str, repetition: int = 0) -> dict:
         "repetition": repetition,
         "solver_config": config,
         "objective_semantics": "full_quadratic_tracking_objective_including_offset",
+        "objective_offset": 5.0,
         "objective_upper_bound": 9.61,
         "objective_lower_bound": 9.60,
         "relative_gap": 1e-3,
+        "anytime_trace": _anytime_trace(),
         "status": "OPTIMAL_TOLERANCE",
         "validation_accepted": True,
         "validation": {
@@ -73,6 +169,8 @@ def _record(*, backend: str, variant: str, repetition: int = 0) -> dict:
         "stats": {
             "nodes_created": 20,
             "nodes_processed": 16,
+            "anytime_trace_points": 3,
+            "anytime_trace_truncated": False,
             "frontier_waves": 3,
             "max_frontier_size": 12,
             "max_wave_nodes": 8,
@@ -169,6 +267,8 @@ def _write_study(root: Path, *, missing_variant: str | None = None) -> Path:
                         "child_admission_budget": 5,
                         "adaptive_child_admission": True,
                         "prepared_node_rows": True,
+                        "record_anytime_trace": True,
+                        "anytime_trace_max_points": 64,
                         "mixed_precision_probes": True,
                         "mixed_precision_polish": False,
                         "max_nodes": 64,
@@ -198,6 +298,8 @@ def test_analyze_writes_strict_paired_tables(tmp_path: Path):
     payload = analysis.analyze(study, output)
 
     assert payload["record_count"] == 10
+    assert payload["anytime_trace_record_count"] == 10
+    assert payload["anytime_trace_point_count"] == 30
     assert payload["ablation_pair_count"] == 8
     assert payload["backend_pair_count"] == 5
     with (output / "backends.csv").open(newline="", encoding="utf-8") as handle:
@@ -205,6 +307,28 @@ def test_analyze_writes_strict_paired_tables(tmp_path: Path):
     assert {float(row["cpu_over_cuda_speedup"]) for row in backend_rows} == {2.0}
     with (output / "runs.csv").open(newline="", encoding="utf-8") as handle:
         run_rows = list(csv.DictReader(handle))
+    with (output / "anytime_trace.csv").open(
+        newline="", encoding="utf-8"
+    ) as handle:
+        trace_rows = list(csv.DictReader(handle))
+    assert len(trace_rows) == 30
+    assert {row["trace_schema_version"] for row in trace_rows} == {
+        analysis.ANYTIME_TRACE_SCHEMA_VERSION
+    }
+    solve_starts = [row for row in trace_rows if row["event"] == "solve_start"]
+    assert {row["raw_objective_upper_bound_kind"] for row in solve_starts} == {
+        "positive_infinity"
+    }
+    assert {row["raw_objective_upper_bound_value"] for row in solve_starts} == {
+        ""
+    }
+    solve_ends = [row for row in trace_rows if row["event"] == "solve_end"]
+    assert {float(row["raw_objective_upper_bound_value"]) for row in solve_ends} == {
+        4.61
+    }
+    assert {float(row["objective_upper_bound_value"]) for row in solve_ends} == {
+        9.61
+    }
     assert {
         row["variant"]: int(row["primal_screen_candidates"])
         for row in run_rows
@@ -506,6 +630,8 @@ def test_analysis_rejects_mismatched_polish_cap(tmp_path: Path):
         ("child_admission_budget", 6),
         ("adaptive_child_admission", False),
         ("prepared_node_rows", False),
+        ("record_anytime_trace", False),
+        ("anytime_trace_max_points", 63),
         ("mixed_precision_probes", False),
     ),
 )
@@ -522,6 +648,61 @@ def test_analysis_rejects_mismatched_execution_config(
 
     with pytest.raises(analysis.AnalysisError, match=field):
         analysis.load_study(study)
+
+
+def test_analysis_rejects_lossy_or_inconsistent_anytime_trace(tmp_path: Path):
+    study = _write_study(tmp_path / "study")
+    record_path = next(study.glob("cells/cell-lazy-cpu/suite/records.jsonl"))
+    record = json.loads(record_path.read_text(encoding="utf-8"))
+    point = record["anytime_trace"]["points"][0]
+    point["raw_objective_upper_bound"] = {
+        "value": 123.0,
+        "kind": "positive_infinity",
+    }
+    record_path.write_text(json.dumps(record) + "\n", encoding="utf-8")
+
+    with pytest.raises(analysis.AnalysisError, match="must be null"):
+        analysis.load_study(study)
+
+
+def test_analysis_rejects_anytime_trace_stats_summary_mismatch(tmp_path: Path):
+    study = _write_study(tmp_path / "study")
+    record_path = next(study.glob("cells/cell-lazy-cpu/suite/records.jsonl"))
+    record = json.loads(record_path.read_text(encoding="utf-8"))
+    record["stats"]["anytime_trace_points"] = 2
+    record_path.write_text(json.dumps(record) + "\n", encoding="utf-8")
+
+    with pytest.raises(analysis.AnalysisError, match="trace/stats summary"):
+        analysis.load_study(study)
+
+
+def test_analysis_rejects_final_anytime_objective_mismatch(tmp_path: Path):
+    study = _write_study(tmp_path / "study")
+    record_path = next(study.glob("cells/cell-lazy-cpu/suite/records.jsonl"))
+    record = json.loads(record_path.read_text(encoding="utf-8"))
+    final_point = record["anytime_trace"]["points"][-1]
+    final_point["raw_objective_upper_bound"]["value"] = 4.62
+    final_point["objective_upper_bound"]["value"] = 9.62
+    record_path.write_text(json.dumps(record) + "\n", encoding="utf-8")
+
+    with pytest.raises(analysis.AnalysisError, match="final record"):
+        analysis.load_study(study)
+
+
+def test_final_nonfinite_anytime_value_matches_by_kind():
+    analysis._require_matching_trace_number(
+        _trace_number(None, "positive_infinity"),
+        None,
+        field="objective_upper_bound",
+        nonfinite_kind="positive_infinity",
+    )
+    with pytest.raises(analysis.AnalysisError, match="kind"):
+        analysis._require_matching_trace_number(
+            _trace_number(None, "negative_infinity"),
+            None,
+            field="objective_upper_bound",
+            nonfinite_kind="positive_infinity",
+        )
 
 
 def test_analysis_refuses_nonempty_output_directory(tmp_path: Path):

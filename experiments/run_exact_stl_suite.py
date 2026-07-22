@@ -33,6 +33,7 @@ BACKENDS = ("cpu", "cuda")
 MANIFEST_SCHEMA_VERSION = "exact-stl-benchmark-suite-v1"
 WORKER_OUTPUT_SCHEMA_VERSION = "exact-stl-benchmark-worker-v1"
 RECORD_SCHEMA_VERSION = "exact-stl-benchmark-record-v1"
+ANYTIME_TRACE_SCHEMA_VERSION = "exact-stl-anytime-trace-v1"
 SOURCE_PATHS = (
     "experiments/exact_stl_benchmark_worker.py",
     "experiments/run_exact_stl_suite.py",
@@ -55,6 +56,8 @@ class BenchmarkJob:
     repetition_offset: int
     repetitions: int
     mixed_precision_polish_iterations: int | None
+    record_anytime_trace: bool
+    anytime_trace_max_points: int
     output_json: Path
     log_path: Path
     command: tuple[str, ...]
@@ -233,6 +236,13 @@ def _configuration_arguments(args: argparse.Namespace) -> tuple[str, ...]:
             else "--no-prepared-node-rows"
         ),
         (
+            "--record-anytime-trace"
+            if args.record_anytime_trace
+            else "--no-record-anytime-trace"
+        ),
+        "--anytime-trace-max-points",
+        str(args.anytime_trace_max_points),
+        (
             "--mixed-precision-probes"
             if args.mixed_precision_probes
             else "--no-mixed-precision-probes"
@@ -324,6 +334,10 @@ def build_jobs(
                             mixed_precision_polish_iterations=(
                                 args.mixed_precision_polish_iterations
                             ),
+                            record_anytime_trace=args.record_anytime_trace,
+                            anytime_trace_max_points=(
+                                args.anytime_trace_max_points
+                            ),
                             output_json=output,
                             log_path=log,
                             command=_job_command(
@@ -355,6 +369,10 @@ def build_jobs(
                             repetitions=args.warm_repetitions,
                             mixed_precision_polish_iterations=(
                                 args.mixed_precision_polish_iterations
+                            ),
+                            record_anytime_trace=args.record_anytime_trace,
+                            anytime_trace_max_points=(
+                                args.anytime_trace_max_points
                             ),
                             output_json=output,
                             log_path=log,
@@ -433,15 +451,37 @@ def _validate_worker_payload(
         ):
             raise ValueError("benchmark record configuration mismatch")
         solver_config = record.get("solver_config")
-        if (
-            not isinstance(solver_config, Mapping)
-            or "mixed_precision_polish_iterations" not in solver_config
-            or solver_config.get("mixed_precision_polish_iterations")
-            != job.mixed_precision_polish_iterations
+        if not isinstance(solver_config, Mapping):
+            raise ValueError("benchmark record has no solver configuration")
+        if solver_config.get("mixed_precision_polish_iterations") != (
+            job.mixed_precision_polish_iterations
         ):
             raise ValueError(
                 "benchmark record mixed precision polish iteration mismatch"
             )
+        if (
+            solver_config.get("record_anytime_trace")
+            != job.record_anytime_trace
+            or solver_config.get("anytime_trace_max_points")
+            != job.anytime_trace_max_points
+        ):
+            raise ValueError("benchmark record anytime trace configuration mismatch")
+        trace = record.get("anytime_trace")
+        if not job.record_anytime_trace:
+            if trace is not None:
+                raise ValueError("benchmark record contains an unrequested trace")
+        else:
+            if not isinstance(trace, Mapping):
+                raise ValueError("benchmark record is missing its requested trace")
+            points = trace.get("points")
+            if (
+                trace.get("schema_version") != ANYTIME_TRACE_SCHEMA_VERSION
+                or trace.get("max_points") != job.anytime_trace_max_points
+                or not isinstance(points, list)
+                or trace.get("point_count") != len(points)
+                or len(points) > job.anytime_trace_max_points
+            ):
+                raise ValueError("benchmark record anytime trace identity mismatch")
         actual_repetitions.add(int(record.get("repetition", -1)))
         validated.append(record)
     if actual_repetitions != expected_repetitions:
@@ -551,6 +591,12 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
         default=True,
     )
     parser.add_argument(
+        "--record-anytime-trace",
+        action=argparse.BooleanOptionalAction,
+        default=False,
+    )
+    parser.add_argument("--anytime-trace-max-points", type=int, default=8192)
+    parser.add_argument(
         "--mixed-precision-probes",
         action=argparse.BooleanOptionalAction,
         default=False,
@@ -589,6 +635,7 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
         args.probe_iterations,
         args.polish_iterations,
         args.leaf_polish_iterations,
+        args.anytime_trace_max_points,
     )
     nonnegative = (
         args.cold_repetitions,
@@ -602,6 +649,8 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
     )
     if any(value <= 0 for value in positive):
         parser.error("horizon, capacities, and iterations must be positive")
+    if args.anytime_trace_max_points < 4:
+        parser.error("--anytime-trace-max-points must be at least four")
     optional_capacities = (
         args.frontier_wave_size,
         args.device_batch_size,

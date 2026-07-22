@@ -15,6 +15,7 @@ from typing import Any, Iterable, Mapping, Sequence
 STUDY_SCHEMA_VERSION = "exact-stl-publication-study-v1"
 RECORD_SCHEMA_VERSION = "exact-stl-benchmark-record-v1"
 ANALYSIS_SCHEMA_VERSION = "exact-stl-publication-analysis-v1"
+ANYTIME_TRACE_SCHEMA_VERSION = "exact-stl-anytime-trace-v1"
 SOLVED_STATUSES = frozenset(("OPTIMAL", "OPTIMAL_TOLERANCE"))
 NUMERICAL_STATUSES = frozenset(("NUMERICAL_UNKNOWN",))
 BASELINE_VARIANT = "lazy"
@@ -31,6 +32,8 @@ EXECUTION_CONFIG_FIELDS = (
     "child_admission_budget",
     "adaptive_child_admission",
     "prepared_node_rows",
+    "record_anytime_trace",
+    "anytime_trace_max_points",
     "mixed_precision_probes",
     "mixed_precision_polish",
     "mixed_precision_polish_iterations",
@@ -182,6 +185,253 @@ def _optional_nonnegative_stat(stats: Mapping[str, Any], field: str) -> int:
     return value
 
 
+def _trace_number(
+    value: Any,
+    *,
+    field: str,
+) -> tuple[float | None, str]:
+    if not isinstance(value, Mapping):
+        raise AnalysisError(f"{field} must be a trace number object")
+    kind = value.get("kind")
+    if kind not in (
+        "finite",
+        "positive_infinity",
+        "negative_infinity",
+        "nan",
+    ):
+        raise AnalysisError(f"{field}.kind is invalid: {kind!r}")
+    raw_value = value.get("value")
+    if kind == "finite":
+        return _finite_float(raw_value, field=f"{field}.value"), kind
+    if raw_value is not None:
+        raise AnalysisError(f"{field}.value must be null for kind {kind!r}")
+    return None, kind
+
+
+def _require_matching_trace_number(
+    trace_value: Any,
+    record_value: Any,
+    *,
+    field: str,
+    nonfinite_kind: str,
+) -> None:
+    value, kind = _trace_number(trace_value, field=f"trace.{field}")
+    if record_value is None:
+        if kind != nonfinite_kind:
+            raise AnalysisError(
+                f"trace.{field} kind {kind!r} disagrees with the final record"
+            )
+        return
+    expected = _finite_float(record_value, field=f"record.{field}")
+    if kind != "finite" or not math.isclose(
+        value,
+        expected,
+        rel_tol=1e-12,
+        abs_tol=1e-12,
+    ):
+        raise AnalysisError(f"trace.{field} disagrees with the final record")
+
+
+def _validated_anytime_trace(
+    record: Mapping[str, Any],
+    solver_config: Mapping[str, Any],
+    *,
+    context: str,
+) -> Mapping[str, Any] | None:
+    requested = solver_config.get("record_anytime_trace") is True
+    trace = record.get("anytime_trace")
+    if not requested:
+        if trace is not None:
+            raise AnalysisError(f"{context} contains an unrequested anytime trace")
+        return None
+    if not isinstance(trace, Mapping):
+        raise AnalysisError(f"{context} is missing its requested anytime trace")
+    expected_constants = {
+        "schema_version": ANYTIME_TRACE_SCHEMA_VERSION,
+        "clock": "time.perf_counter",
+        "elapsed_origin": "solve_event_stl_miqp_entry",
+        "search_elapsed_origin": "post_setup_search_start",
+        "time_unit": "milliseconds",
+        "objective_semantics": (
+            "full_quadratic_tracking_objective_including_offset"
+        ),
+    }
+    mismatched = tuple(
+        field
+        for field, expected in expected_constants.items()
+        if trace.get(field) != expected
+    )
+    if mismatched:
+        raise AnalysisError(
+            f"{context} anytime trace metadata mismatch: {', '.join(mismatched)}"
+        )
+    max_points = _int(trace.get("max_points"), field="trace.max_points")
+    expected_max_points = _int(
+        solver_config.get("anytime_trace_max_points"),
+        field="solver_config.anytime_trace_max_points",
+    )
+    if max_points < 4 or max_points != expected_max_points:
+        raise AnalysisError(f"{context} anytime trace capacity mismatch")
+    if not isinstance(trace.get("truncated"), bool):
+        raise AnalysisError(f"{context} anytime trace truncated flag is invalid")
+    objective_offset = _finite_float(
+        trace.get("objective_offset"),
+        field="trace.objective_offset",
+    )
+    record_offset = _finite_float(
+        record.get("objective_offset"),
+        field="record.objective_offset",
+    )
+    if objective_offset != record_offset:
+        raise AnalysisError(f"{context} anytime trace objective offset mismatch")
+    points = trace.get("points")
+    if not isinstance(points, list) or not points:
+        raise AnalysisError(f"{context} anytime trace has no points")
+    point_count = _int(trace.get("point_count"), field="trace.point_count")
+    if point_count != len(points) or len(points) > max_points:
+        raise AnalysisError(f"{context} anytime trace point count mismatch")
+    sequences: list[int] = []
+    elapsed_values: list[float] = []
+    search_elapsed_values: list[float] = []
+    search_clock_started = False
+    valid_events = frozenset(
+        ("solve_start", "search_start", "incumbent_update", "wave_end", "solve_end")
+    )
+    for index, point in enumerate(points):
+        if not isinstance(point, Mapping):
+            raise AnalysisError(f"{context} anytime trace point {index} is invalid")
+        sequence = _int(point.get("sequence"), field="trace.sequence")
+        sequences.append(sequence)
+        elapsed = _finite_float(point.get("elapsed_ms"), field="trace.elapsed_ms")
+        if elapsed < 0.0:
+            raise AnalysisError("trace.elapsed_ms must be nonnegative")
+        elapsed_values.append(elapsed)
+        search_elapsed = point.get("search_elapsed_ms")
+        if search_elapsed is None:
+            if search_clock_started:
+                raise AnalysisError("trace.search_elapsed_ms cannot return to null")
+        else:
+            search_clock_started = True
+            parsed_search_elapsed = _finite_float(
+                search_elapsed,
+                field="trace.search_elapsed_ms",
+            )
+            if parsed_search_elapsed < 0.0:
+                raise AnalysisError("trace.search_elapsed_ms must be nonnegative")
+            search_elapsed_values.append(parsed_search_elapsed)
+        event = point.get("event")
+        if event not in valid_events:
+            raise AnalysisError(f"{context} anytime trace event is invalid")
+        source = point.get("incumbent_source")
+        if source is not None and not isinstance(source, str):
+            raise AnalysisError(f"{context} anytime trace source is invalid")
+        for field in (
+            "frontier_wave",
+            "nodes_processed",
+            "frontier_size",
+            "incumbent_updates",
+            "wave_page_nodes",
+            "active_nodes",
+            "deferred_children",
+            "admission_budget",
+            "next_admission_budget",
+            "numerical_parked_delta",
+            "numerical_parked_total",
+            "fp64_recovery_delta",
+            "fp64_recovery_total",
+            "unresolved_count",
+            "closed_count",
+        ):
+            value = _int(point.get(field), field=f"trace.{field}")
+            if value < 0:
+                raise AnalysisError(f"trace.{field} must be nonnegative")
+        numbers = {
+            field: _trace_number(point.get(field), field=f"trace.{field}")
+            for field in (
+                "raw_objective_upper_bound",
+                "raw_objective_lower_bound",
+                "objective_upper_bound",
+                "objective_lower_bound",
+                "relative_gap",
+            )
+        }
+        for raw_field, full_field in (
+            ("raw_objective_upper_bound", "objective_upper_bound"),
+            ("raw_objective_lower_bound", "objective_lower_bound"),
+        ):
+            raw_value, raw_kind = numbers[raw_field]
+            full_value, full_kind = numbers[full_field]
+            if raw_kind != full_kind:
+                raise AnalysisError(f"{context} anytime trace bound kinds disagree")
+            if raw_kind == "finite" and not math.isclose(
+                full_value,
+                raw_value + objective_offset,
+                rel_tol=1e-12,
+                abs_tol=1e-12,
+            ):
+                raise AnalysisError(f"{context} anytime trace offset is inconsistent")
+    if sequences[0] != 0 or any(
+        right <= left for left, right in zip(sequences, sequences[1:])
+    ):
+        raise AnalysisError(f"{context} anytime trace sequence is invalid")
+    if not trace["truncated"] and sequences != list(range(len(points))):
+        raise AnalysisError(f"{context} untruncated anytime trace has a sequence gap")
+    if trace["truncated"] and len(points) != max_points:
+        raise AnalysisError(f"{context} truncated anytime trace is below capacity")
+    if any(
+        right < left for left, right in zip(elapsed_values, elapsed_values[1:])
+    ):
+        raise AnalysisError(f"{context} anytime trace elapsed time is not monotone")
+    if any(
+        right < left
+        for left, right in zip(
+            search_elapsed_values,
+            search_elapsed_values[1:],
+        )
+    ):
+        raise AnalysisError(
+            f"{context} anytime trace search elapsed time is not monotone"
+        )
+    if points[0].get("event") != "solve_start" or points[-1].get(
+        "event"
+    ) != "solve_end":
+        raise AnalysisError(f"{context} anytime trace endpoints are invalid")
+    stats = record.get("stats")
+    if not isinstance(stats, Mapping):
+        raise AnalysisError(f"{context} is missing solver stats")
+    stats_points = _int(
+        stats.get("anytime_trace_points"),
+        field="stats.anytime_trace_points",
+    )
+    stats_truncated = stats.get("anytime_trace_truncated")
+    if stats_points != point_count or stats_truncated is not trace["truncated"]:
+        raise AnalysisError(f"{context} anytime trace/stats summary mismatch")
+    final_point = points[-1]
+    _require_matching_trace_number(
+        final_point.get("objective_upper_bound"),
+        record.get("objective_upper_bound"),
+        field="objective_upper_bound",
+        nonfinite_kind="positive_infinity",
+    )
+    _require_matching_trace_number(
+        final_point.get("objective_lower_bound"),
+        record.get("objective_lower_bound"),
+        field="objective_lower_bound",
+        nonfinite_kind=(
+            "positive_infinity"
+            if record.get("status") == "INFEASIBLE"
+            else "negative_infinity"
+        ),
+    )
+    _require_matching_trace_number(
+        final_point.get("relative_gap"),
+        record.get("relative_gap"),
+        field="relative_gap",
+        nonfinite_kind="positive_infinity",
+    )
+    return trace
+
+
 def _validate_cell_record(
     cell_id: str,
     configuration: Mapping[str, Any],
@@ -213,6 +463,10 @@ def _validate_cell_record(
             "adaptive_child_admission"
         ),
         "prepared_node_rows": configuration.get("prepared_node_rows"),
+        "record_anytime_trace": configuration.get("record_anytime_trace"),
+        "anytime_trace_max_points": configuration.get(
+            "anytime_trace_max_points"
+        ),
         "mixed_precision_probes": configuration.get("mixed_precision_probes"),
         "mixed_precision_polish": configuration.get("mixed_precision_polish"),
         "max_nodes": configuration.get("max_nodes"),
@@ -257,6 +511,11 @@ def _validate_cell_record(
     _finite_float(_nested(record, "timing", "wall_solver_seconds"), field="wall time")
     if record.get("validation_accepted") and record.get("validation") is None:
         raise AnalysisError(f"{cell_id} accepts a missing validation result")
+    _validated_anytime_trace(
+        record,
+        solver_config,
+        context=f"{cell_id} record",
+    )
 
 
 def load_study(study_dir: Path) -> tuple[Mapping[str, Any], list[LoadedRecord]]:
@@ -491,6 +750,93 @@ def _base_row(item: LoadedRecord) -> dict[str, Any]:
 
 def build_run_rows(records: Sequence[LoadedRecord]) -> list[dict[str, Any]]:
     return [_base_row(item) for item in records]
+
+
+def build_anytime_trace_rows(
+    records: Sequence[LoadedRecord],
+) -> list[dict[str, Any]]:
+    rows: list[dict[str, Any]] = []
+    scalar_fields = (
+        "sequence",
+        "event",
+        "incumbent_source",
+        "elapsed_ms",
+        "search_elapsed_ms",
+        "frontier_wave",
+        "nodes_processed",
+        "frontier_size",
+        "incumbent_updates",
+        "wave_page_nodes",
+        "active_nodes",
+        "deferred_children",
+        "admission_budget",
+        "next_admission_budget",
+        "numerical_parked_delta",
+        "numerical_parked_total",
+        "fp64_recovery_delta",
+        "fp64_recovery_total",
+        "unresolved_count",
+        "closed_count",
+    )
+    number_fields = (
+        "raw_objective_upper_bound",
+        "raw_objective_lower_bound",
+        "objective_upper_bound",
+        "objective_lower_bound",
+        "relative_gap",
+    )
+    for item in records:
+        solver_config = item.record.get("solver_config")
+        assert isinstance(solver_config, Mapping)
+        trace = _validated_anytime_trace(
+            item.record,
+            solver_config,
+            context=f"{item.cell_id} record",
+        )
+        if trace is None:
+            continue
+        shared = {
+            "cell_id": item.cell_id,
+            "suite_id": item.record.get("suite_id"),
+            "job_id": item.record.get("job_id"),
+            "variant": item.variant,
+            "scene": item.record["scene"],
+            "horizon": item.record["horizon"],
+            "seed": item.record["seed"],
+            "backend": item.record["requested_backend"],
+            "timing_mode": item.record["timing_mode"],
+            "repetition": item.record["repetition"],
+            "status": item.record["status"],
+            "validation_accepted": item.record["validation_accepted"],
+            **{
+                field: _execution_config_value(item, field)
+                for field in EXECUTION_CONFIG_FIELDS
+            },
+            "trace_schema_version": trace["schema_version"],
+            "trace_clock": trace["clock"],
+            "trace_elapsed_origin": trace["elapsed_origin"],
+            "trace_search_elapsed_origin": trace["search_elapsed_origin"],
+            "trace_time_unit": trace["time_unit"],
+            "trace_objective_semantics": trace["objective_semantics"],
+            "trace_truncated": trace["truncated"],
+            "trace_max_points": trace["max_points"],
+            "trace_point_count": trace["point_count"],
+            "objective_offset": trace["objective_offset"],
+        }
+        for point in trace["points"]:
+            row = {
+                **shared,
+                **{field: point.get(field) for field in scalar_fields},
+            }
+            for field in number_fields:
+                value, kind = _trace_number(
+                    point.get(field),
+                    field=f"trace.{field}",
+                )
+                row[f"{field}_value"] = value
+                row[f"{field}_kind"] = kind
+            rows.append(row)
+    return rows
 
 
 def _aggregate_group(items: Sequence[Mapping[str, Any]]) -> dict[str, Any]:
@@ -838,6 +1184,7 @@ def _csv_text(rows: Sequence[Mapping[str, Any]]) -> str:
 
 def _markdown_summary(
     run_rows: Sequence[Mapping[str, Any]],
+    anytime_trace_rows: Sequence[Mapping[str, Any]],
     scaling_rows: Sequence[Mapping[str, Any]],
     ablation_rows: Sequence[Mapping[str, Any]],
     backend_rows: Sequence[Mapping[str, Any]],
@@ -852,6 +1199,7 @@ def _markdown_summary(
         f"- Solved: {solved}/{len(run_rows)}",
         f"- Validated incumbents: {accepted}/{len(run_rows)}",
         f"- Numerical unknown: {unknown}/{len(run_rows)}",
+        f"- Anytime trace points: {len(anytime_trace_rows)}",
         f"- Scaling cohorts: {len(scaling_rows)}",
         f"- Paired ablation records: {len(ablation_rows)}",
         f"- Paired CPU/CUDA records: {len(backend_rows)}",
@@ -859,6 +1207,8 @@ def _markdown_summary(
         "`runs.csv` contains every repetition; `scaling.csv` and "
         "`stability.csv` aggregate seeds/repetitions; `ablations.csv` and "
         "`backends.csv` contain strict paired comparisons.",
+        "`anytime_trace.csv` contains one row per recorded solver progress point; "
+        "non-finite bounds use explicit `*_kind` columns and blank value cells.",
         "",
         "Warm and cold timing modes are never pooled. Empty `backends.csv` means "
         "that the study did not include a complete CPU/CUDA pairing.",
@@ -870,6 +1220,7 @@ def _markdown_summary(
 def analyze(study_dir: Path, output_dir: Path) -> Mapping[str, Any]:
     manifest, records = load_study(study_dir)
     run_rows = build_run_rows(records)
+    anytime_trace_rows = build_anytime_trace_rows(records)
     scaling_rows = build_scaling_rows(run_rows)
     stability_rows = build_stability_rows(run_rows)
     ablation_rows = build_ablation_rows(records)
@@ -883,6 +1234,10 @@ def analyze(study_dir: Path, output_dir: Path) -> Mapping[str, Any]:
         "study_schema_version": manifest["schema_version"],
         "study_id": manifest.get("study_id"),
         "record_count": len(run_rows),
+        "anytime_trace_point_count": len(anytime_trace_rows),
+        "anytime_trace_record_count": sum(
+            item.record.get("anytime_trace") is not None for item in records
+        ),
         "variants": sorted({record.variant for record in records}),
         "backends": sorted(
             {str(record.record["requested_backend"]) for record in records}
@@ -892,6 +1247,10 @@ def analyze(study_dir: Path, output_dir: Path) -> Mapping[str, Any]:
         "backend_pair_count": len(backend_rows),
     }
     _atomic_write(output_dir / "runs.csv", _csv_text(run_rows))
+    _atomic_write(
+        output_dir / "anytime_trace.csv",
+        _csv_text(anytime_trace_rows),
+    )
     _atomic_write(output_dir / "scaling.csv", _csv_text(scaling_rows))
     _atomic_write(output_dir / "stability.csv", _csv_text(stability_rows))
     _atomic_write(output_dir / "ablations.csv", _csv_text(ablation_rows))
@@ -902,7 +1261,13 @@ def analyze(study_dir: Path, output_dir: Path) -> Mapping[str, Any]:
     )
     _atomic_write(
         output_dir / "README.md",
-        _markdown_summary(run_rows, scaling_rows, ablation_rows, backend_rows),
+        _markdown_summary(
+            run_rows,
+            anytime_trace_rows,
+            scaling_rows,
+            ablation_rows,
+            backend_rows,
+        ),
     )
     return payload
 

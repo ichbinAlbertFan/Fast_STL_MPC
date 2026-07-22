@@ -92,6 +92,9 @@ def test_wave_and_batch_controls_reach_worker_commands(tmp_path: Path):
         "5",
         "--adaptive-child-admission",
         "--no-prepared-node-rows",
+        "--record-anytime-trace",
+        "--anytime-trace-max-points",
+        "64",
         "--mixed-precision-probes",
         "--mixed-precision-polish",
         "--mixed-precision-polish-iterations",
@@ -104,6 +107,10 @@ def test_wave_and_batch_controls_reach_worker_commands(tmp_path: Path):
         assert job.command[job.command.index("--child-admission-budget") + 1] == "5"
         assert "--adaptive-child-admission" in job.command
         assert "--no-prepared-node-rows" in job.command
+        assert "--record-anytime-trace" in job.command
+        assert job.command[job.command.index("--anytime-trace-max-points") + 1] == "64"
+        assert job.record_anytime_trace is True
+        assert job.anytime_trace_max_points == 64
         assert "--mixed-precision-probes" in job.command
         assert "--mixed-precision-polish" in job.command
         assert (
@@ -114,6 +121,8 @@ def test_wave_and_batch_controls_reach_worker_commands(tmp_path: Path):
     assert suite._argument_record(args)["mixed_precision_polish"] is True
     assert suite._argument_record(args)["adaptive_child_admission"] is True
     assert suite._argument_record(args)["prepared_node_rows"] is False
+    assert suite._argument_record(args)["record_anytime_trace"] is True
+    assert suite._argument_record(args)["anytime_trace_max_points"] == 64
     assert (
         suite._argument_record(args)["mixed_precision_polish_iterations"]
         == 240
@@ -132,6 +141,8 @@ def test_wave_and_batch_controls_default_to_legacy_page_size(tmp_path: Path):
     assert "--child-admission-budget" not in command
     assert "--no-adaptive-child-admission" in command
     assert "--prepared-node-rows" in command
+    assert "--no-record-anytime-trace" in command
+    assert command[command.index("--anytime-trace-max-points") + 1] == "8192"
     assert "--no-mixed-precision-probes" in command
     assert args.mixed_precision_polish is False
     assert "--no-mixed-precision-polish" in command
@@ -398,7 +409,11 @@ def test_run_job_sets_backend_and_validates_worker_records(tmp_path, monkeypatch
             "0",
         )
     )
-    job = suite.build_jobs(args, suite_id="suite-test")[0]
+    job = next(
+        job
+        for job in suite.build_jobs(args, suite_id="suite-test")
+        if job.timing_mode == "cold"
+    )
     observed_environment = {}
 
     def fake_run(command, *, cwd, env, stdout, stderr, text, check):
@@ -422,7 +437,10 @@ def test_run_job_sets_backend_and_validates_worker_records(tmp_path, monkeypatch
                     "repetition": 0,
                     "solver_config": {
                         "mixed_precision_polish_iterations": None,
+                        "record_anytime_trace": False,
+                        "anytime_trace_max_points": 8192,
                     },
+                    "anytime_trace": None,
                 }
             ],
         }
@@ -495,6 +513,55 @@ def test_suite_rejects_worker_record_with_wrong_polish_cap(tmp_path: Path):
     }
 
     with pytest.raises(ValueError, match="polish iteration mismatch"):
+        suite._validate_worker_payload(payload, job, "suite-test")
+
+
+def test_suite_validates_requested_anytime_trace_identity(tmp_path: Path):
+    args = _suite_args(
+        tmp_path,
+        "--record-anytime-trace",
+        "--anytime-trace-max-points",
+        "64",
+    )
+    job = next(
+        job
+        for job in suite.build_jobs(args, suite_id="suite-test")
+        if job.timing_mode == "cold"
+    )
+    record = {
+        "schema_version": suite.RECORD_SCHEMA_VERSION,
+        "suite_id": "suite-test",
+        "job_id": job.job_id,
+        "timing_mode": job.timing_mode,
+        "requested_backend": job.backend,
+        "scene": job.scene,
+        "seed": job.seed,
+        "repetition": job.repetition_offset,
+        "solver_config": {
+            "mixed_precision_polish_iterations": None,
+            "record_anytime_trace": True,
+            "anytime_trace_max_points": 64,
+        },
+        "anytime_trace": None,
+    }
+    payload = {
+        "schema_version": suite.WORKER_OUTPUT_SCHEMA_VERSION,
+        "suite_id": "suite-test",
+        "job_id": job.job_id,
+        "timing_mode": job.timing_mode,
+        "requested_backend": job.backend,
+        "records": [record],
+    }
+
+    with pytest.raises(ValueError, match="missing its requested trace"):
+        suite._validate_worker_payload(payload, job, "suite-test")
+    record["anytime_trace"] = {
+        "schema_version": suite.ANYTIME_TRACE_SCHEMA_VERSION,
+        "max_points": 63,
+        "point_count": 0,
+        "points": [],
+    }
+    with pytest.raises(ValueError, match="trace identity mismatch"):
         suite._validate_worker_payload(payload, job, "suite-test")
 
 

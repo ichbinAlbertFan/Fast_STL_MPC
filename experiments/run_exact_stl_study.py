@@ -237,6 +237,8 @@ def _cell_configuration(
         "child_admission_budget": args.child_admission_budget,
         "adaptive_child_admission": args.adaptive_child_admission,
         "prepared_node_rows": args.prepared_node_rows,
+        "record_anytime_trace": args.record_anytime_trace,
+        "anytime_trace_max_points": args.anytime_trace_max_points,
         "mixed_precision_probes": args.mixed_precision_probes,
         "mixed_precision_polish": args.mixed_precision_polish,
         "mixed_precision_polish_iterations": (
@@ -321,6 +323,13 @@ def _suite_command(
             if configuration["prepared_node_rows"]
             else "--no-prepared-node-rows"
         ),
+        (
+            "--record-anytime-trace"
+            if configuration["record_anytime_trace"]
+            else "--no-record-anytime-trace"
+        ),
+        "--anytime-trace-max-points",
+        str(configuration["anytime_trace_max_points"]),
         (
             "--mixed-precision-probes"
             if configuration["mixed_precision_probes"]
@@ -443,6 +452,9 @@ def _validate_suite_capabilities(
         "--child-admission-budget",
         "--adaptive-child-admission",
         "--prepared-node-rows",
+        "--record-anytime-trace",
+        "--no-record-anytime-trace",
+        "--anytime-trace-max-points",
         "--mixed-precision-probes",
         "--mixed-precision-polish",
         "--no-mixed-precision-polish",
@@ -547,6 +559,10 @@ def _validate_suite_manifest(
             "adaptive_child_admission"
         ],
         "prepared_node_rows": configuration["prepared_node_rows"],
+        "record_anytime_trace": configuration["record_anytime_trace"],
+        "anytime_trace_max_points": configuration[
+            "anytime_trace_max_points"
+        ],
         "mixed_precision_probes": configuration["mixed_precision_probes"],
         "mixed_precision_polish": configuration["mixed_precision_polish"],
         "mixed_precision_polish_iterations": configuration[
@@ -682,6 +698,12 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
         default=True,
     )
     parser.add_argument(
+        "--record-anytime-trace",
+        action=argparse.BooleanOptionalAction,
+        default=False,
+    )
+    parser.add_argument("--anytime-trace-max-points", type=int, default=8192)
+    parser.add_argument(
         "--mixed-precision-probes",
         action=argparse.BooleanOptionalAction,
         default=False,
@@ -745,6 +767,7 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
         *args.probe_iterations,
         args.polish_iterations,
         args.leaf_polish_iterations,
+        args.anytime_trace_max_points,
     )
     nonnegative = (
         args.cold_repetitions,
@@ -758,6 +781,8 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
     )
     if any(value <= 0 for value in positive):
         parser.error("horizons, capacities, and iterations must be positive")
+    if args.anytime_trace_max_points < 4:
+        parser.error("--anytime-trace-max-points must be at least four")
     optional_capacities = (
         args.frontier_wave_size,
         args.device_batch_size,
