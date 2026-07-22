@@ -36,7 +36,11 @@ def _record(*, backend: str, variant: str, repetition: int = 0) -> dict:
         "relative_gap": 1e-3,
         "status": "OPTIMAL_TOLERANCE",
         "validation_accepted": True,
-        "validation": {"valid": True},
+        "validation": {
+            "valid": True,
+            "minimum_stl_robustness": 0.012,
+            "certified_obstacle_clearance_lower_bound": 0.034,
+        },
         "task_complexity": {
             "event_count": 4,
             "event_group_count": 4,
@@ -181,6 +185,60 @@ def test_analyze_writes_strict_paired_tables(tmp_path: Path):
         float(row["timing_probe_device_seconds_median"])
         for row in scaling_rows
     } == {0.5}
+    with (output / "stability.csv").open(newline="", encoding="utf-8") as handle:
+        stability_rows = list(csv.DictReader(handle))
+    assert {float(row["minimum_stl_robustness_min"]) for row in stability_rows} == {
+        0.012
+    }
+    assert {
+        float(row["certified_obstacle_clearance_lower_bound_min"])
+        for row in stability_rows
+    } == {0.034}
+    assert {row["status_consistent_within_seed"] for row in stability_rows} == {
+        "True"
+    }
+
+
+def test_stability_separates_repeat_drift_from_seed_variation():
+    rows = []
+    for seed, upper_base in ((3, 9.61), (4, 10.2)):
+        for repetition, drift in enumerate((0.0, 2e-7)):
+            record = _record(backend="cpu", variant="lazy", repetition=repetition)
+            record["seed"] = seed
+            record["objective_upper_bound"] = upper_base + drift
+            record["objective_lower_bound"] = upper_base - 0.01 + drift
+            record["timing"]["wall_solver_seconds"] = 2.0 + 0.1 * repetition
+            rows.append(
+                analysis._base_row(
+                    analysis.LoadedRecord(
+                        cell_id=f"cell-{seed}-{repetition}",
+                        variant="lazy",
+                        cell_configuration={
+                            "page_size": 16,
+                            "max_nodes": 64,
+                            "probe_iterations": 80,
+                        },
+                        record=record,
+                    )
+                )
+            )
+
+    [stability] = analysis.build_stability_rows(rows)
+
+    assert stability["seed_count"] == 2
+    assert stability["minimum_repetitions_per_seed"] == 2
+    assert stability["maximum_repetitions_per_seed"] == 2
+    assert stability["status_consistent_within_seed"] is True
+    assert stability["validation_consistent_within_seed"] is True
+    assert stability["objective_upper_bound_max_within_seed_span"] == pytest.approx(
+        2e-7
+    )
+    assert stability["objective_lower_bound_max_within_seed_span"] == pytest.approx(
+        2e-7
+    )
+    assert stability["wall_time_max_within_seed_cv"] == pytest.approx(
+        0.05 / 2.05
+    )
 
 
 def test_analysis_allows_scaling_study_without_every_ablation(tmp_path: Path):

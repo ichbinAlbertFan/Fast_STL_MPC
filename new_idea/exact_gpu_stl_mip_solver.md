@@ -161,6 +161,8 @@ experimental claims without changing solver semantics:
   refinement, and validation; these disjoint phases sum to internal wall time.
 - `analyze_exact_stl_study.py` produces per-run, scaling, multi-seed stability,
   paired ablation, and paired CPU/CUDA tables with strict source/config checks.
+  Stability rows distinguish cross-seed task variation from within-seed repeat
+  drift and retain minimum robustness/continuous-clearance evidence.
 - `plot_exact_stl_study.py` renders warm scaling, solve/incumbent rate,
   ablation, and CPU/CUDA panels without pooling cold and warm records.
 - The paired `no-route-screen` variant sets the route candidate pool to zero

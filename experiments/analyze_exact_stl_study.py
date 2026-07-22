@@ -291,6 +291,9 @@ def _base_row(item: LoadedRecord) -> dict[str, Any]:
     git = record.get("git", {})
     if not isinstance(git, Mapping):
         raise AnalysisError("git provenance must be an object when present")
+    validation = record.get("validation")
+    if validation is not None and not isinstance(validation, Mapping):
+        raise AnalysisError("validation must be an object when present")
     wall = _finite_float(timing["wall_solver_seconds"], field="wall time")
     gap_value = record.get("relative_gap")
     relative_gap = (
@@ -345,6 +348,16 @@ def _base_row(item: LoadedRecord) -> dict[str, Any]:
         "solved": record["status"] in SOLVED_STATUSES,
         "numerical_unknown": record["status"] in NUMERICAL_STATUSES,
         "validation_accepted": bool(record["validation_accepted"]),
+        "minimum_stl_robustness": (
+            validation.get("minimum_stl_robustness")
+            if validation is not None
+            else None
+        ),
+        "certified_obstacle_clearance_lower_bound": (
+            validation.get("certified_obstacle_clearance_lower_bound")
+            if validation is not None
+            else None
+        ),
         "wall_solver_seconds": wall,
         **{
             f"timing_{field}_seconds": breakdown.get(field)
@@ -414,6 +427,29 @@ def _aggregate_group(items: Sequence[Mapping[str, Any]]) -> dict[str, Any]:
         for item in items
         if item.get("search_probe_lanes_per_second") is not None
     ]
+    upper_bounds = [
+        _finite_float(item["objective_upper_bound"], field="objective upper bound")
+        for item in items
+        if item.get("objective_upper_bound") is not None
+    ]
+    lower_bounds = [
+        _finite_float(item["objective_lower_bound"], field="objective lower bound")
+        for item in items
+        if item.get("objective_lower_bound") is not None
+    ]
+    robustness = [
+        _finite_float(item["minimum_stl_robustness"], field="STL robustness")
+        for item in items
+        if item.get("minimum_stl_robustness") is not None
+    ]
+    clearance = [
+        _finite_float(
+            item["certified_obstacle_clearance_lower_bound"],
+            field="certified obstacle clearance",
+        )
+        for item in items
+        if item.get("certified_obstacle_clearance_lower_bound") is not None
+    ]
     count = len(items)
     aggregate = {
         "runs": count,
@@ -428,6 +464,20 @@ def _aggregate_group(items: Sequence[Mapping[str, Any]]) -> dict[str, Any]:
         "wall_p95_seconds": _quantile(wall, 0.95),
         "gap_median": statistics.median(gaps) if gaps else None,
         "gap_p95": _quantile(gaps, 0.95),
+        "objective_upper_bound_median": (
+            statistics.median(upper_bounds) if upper_bounds else None
+        ),
+        "objective_upper_bound_min": min(upper_bounds) if upper_bounds else None,
+        "objective_upper_bound_max": max(upper_bounds) if upper_bounds else None,
+        "objective_lower_bound_median": (
+            statistics.median(lower_bounds) if lower_bounds else None
+        ),
+        "objective_lower_bound_min": min(lower_bounds) if lower_bounds else None,
+        "objective_lower_bound_max": max(lower_bounds) if lower_bounds else None,
+        "minimum_stl_robustness_min": min(robustness) if robustness else None,
+        "certified_obstacle_clearance_lower_bound_min": (
+            min(clearance) if clearance else None
+        ),
         "nodes_processed_median": statistics.median(nodes),
         "probe_lanes_per_second_median": statistics.median(lanes) if lanes else None,
         "search_probe_lanes_per_second_median": (
@@ -504,9 +554,56 @@ def build_stability_rows(run_rows: Sequence[Mapping[str, Any]]) -> list[dict[str
     output = []
     for key, items in sorted(groups.items(), key=lambda pair: tuple(map(str, pair[0]))):
         seeds = sorted({_int(item["seed"], field="seed") for item in items})
+        by_seed: dict[int, list[Mapping[str, Any]]] = {seed: [] for seed in seeds}
+        for item in items:
+            by_seed[_int(item["seed"], field="seed")].append(item)
+
+        def maximum_repeated_span(field: str) -> float | None:
+            spans = []
+            for seed_items in by_seed.values():
+                values = [
+                    _finite_float(item[field], field=field)
+                    for item in seed_items
+                    if item.get(field) is not None
+                ]
+                if len(values) >= 2:
+                    spans.append(max(values) - min(values))
+            return max(spans) if spans else None
+
+        within_seed_wall_cv = []
+        for seed_items in by_seed.values():
+            values = [
+                _finite_float(item["wall_solver_seconds"], field="wall time")
+                for item in seed_items
+            ]
+            if len(values) >= 2:
+                mean = statistics.fmean(values)
+                within_seed_wall_cv.append(
+                    statistics.pstdev(values) / mean if mean > 0.0 else 0.0
+                )
         aggregate = _aggregate_group(items)
         aggregate["seed_count"] = len(seeds)
         aggregate["seeds"] = " ".join(map(str, seeds))
+        repetitions = [len(seed_items) for seed_items in by_seed.values()]
+        aggregate["minimum_repetitions_per_seed"] = min(repetitions)
+        aggregate["maximum_repetitions_per_seed"] = max(repetitions)
+        aggregate["status_consistent_within_seed"] = all(
+            len({str(item["status"]) for item in seed_items}) == 1
+            for seed_items in by_seed.values()
+        )
+        aggregate["validation_consistent_within_seed"] = all(
+            len({bool(item["validation_accepted"]) for item in seed_items}) == 1
+            for seed_items in by_seed.values()
+        )
+        aggregate["objective_upper_bound_max_within_seed_span"] = (
+            maximum_repeated_span("objective_upper_bound")
+        )
+        aggregate["objective_lower_bound_max_within_seed_span"] = (
+            maximum_repeated_span("objective_lower_bound")
+        )
+        aggregate["wall_time_max_within_seed_cv"] = (
+            max(within_seed_wall_cv) if within_seed_wall_cv else None
+        )
         output.append({**dict(zip(fields, key)), **aggregate})
     return output
 

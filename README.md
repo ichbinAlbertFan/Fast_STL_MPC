@@ -276,6 +276,11 @@ conda run -n bnb python experiments/plot_exact_stl_study.py \
 The analysis emits per-run, scaling, stability, paired-ablation, and paired
 CPU/CUDA CSVs. It rejects incomplete pairings, mixed source states, incompatible
 objective semantics, and dirty evidence. It never pools cold and warm timing.
+The stability table separates seeded instance variation from repeated-solve
+drift: it records repeats per seed, within-seed status/validation consistency,
+maximum repeated upper/lower-bound spans, worst validated STL robustness and
+continuous clearance, and within-seed wall-time variation. A drift statistic is
+left empty when a seed has fewer than two repetitions.
 
 Small-instance exactness is checked by a complete event/obstacle enumeration
 using independent sparse OSQP solves. Unknown OSQP leaves make the reference
