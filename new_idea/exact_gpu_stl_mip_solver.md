@@ -227,25 +227,39 @@ experimental claims without changing solver semantics:
 These tools establish the experimental protocol. The first clean CPU/CUDA table
 is recorded above; broader scaling and ablation tables are still required.
 
-## Post-redesign CPU Smoke Evidence
+## Post-redesign CPU/CUDA Evidence
 
-A local warm CPU comparison on 2026-07-22 used `T=20`, page/wave size 16,
+A clean warm comparison at revision `31b22dd` used `T=20`, page/wave size 16,
 child-admission budget 4, 80 probe iterations, and the same 64-node limit on
-`multi_task_merge`. Both precision modes returned `NODE_LIMIT`, the same
-validated upper bound to `8e-13`, and lower bounds differing by `3.1e-7`.
+`multi_task_merge`. Each cell contains two timed repetitions after an untimed
+warmup. CPU and CUDA used JAX/JAXlib 0.7.2 with FP64 enabled; CUDA ran on an
+NVIDIA GeForce RTX 4060 Laptop GPU.
 
-| probe mode | wall (s) | probe device (s) | exact polish (s) | polish batches / lanes | gap |
-|---|---:|---:|---:|---:|---:|
-| FP64 | 10.840 | 4.028 | 2.876 | 5 / 10 | 0.171025% |
-| FP32 candidate + FP64 verify | 12.290 | 4.978 | 2.964 | 5 / 10 | 0.171022% |
+| backend | probe mode | wall median (s) | probe device (s) | exact polish (s) | host search (s) |
+|---|---|---:|---:|---:|---:|
+| CPU | FP64 | 9.804 | 3.947 | 2.048 | 3.293 |
+| CPU | FP32 candidate + FP64 verify | 11.473 | 5.021 | 2.107 | 3.598 |
+| CUDA | FP64 | 21.827 | 10.825 | 5.637 | 4.139 |
+| CUDA | FP32 candidate + FP64 verify | 18.352 | 4.691 | 6.391 | 5.232 |
 
-The heterogeneous refinement path halved the number of refinement launches in
-this run. Relative to the earlier serial-refinement CPU evidence for the same
-scene (`15.840s` wall and about `8.14s` refinement), the current FP64 smoke run
-is materially faster, although the revisions contain other scheduler changes
-and this is not a controlled single-feature speedup claim. Mixed precision is
-slower on CPU, as expected; it remains disabled by default and requires a new
-paired CUDA study before any acceleration claim.
+All four cells returned `NODE_LIMIT` after 64 nodes with a validated incumbent.
+For the same precision mode, CPU/CUDA upper and lower bounds differed by at most
+`1.14e-11` and `4.93e-10`, respectively. The mixed path verified all 696 FP32
+candidate lanes in FP64 and required zero FP64 probe recoveries.
+
+The redesign establishes a narrower positive claim: on CUDA, mixed precision
+reduced probe-device time by `2.31x` and reduced end-to-end time by 15.9%
+relative to the CUDA FP64 path (`1.19x` speedup). It does not yet establish an
+end-to-end GPU speedup. CUDA mixed remained `1.60x` slower than CPU mixed, and
+CUDA FP64 remained `2.23x` slower than CPU FP64. Mixed CUDA also varied from
+`16.657s` to `20.047s` across only two repetitions, so more repeats are needed.
+
+The remaining CUDA costs are now exact refinement (`6.39s` median), host search
+(`5.23s`), and setup (`1.69s`), rather than the shared probe alone. The nine
+exact-refinement lanes were executed in four heterogeneous batches, but their
+node-specific factors and solves remain FP64. The versioned medians and SHA-256
+hashes of the four raw worker files are recorded in
+`exact_gpu_stl_adaptive_results_2026-07-22.csv`.
 
 ## Publication Gaps
 
