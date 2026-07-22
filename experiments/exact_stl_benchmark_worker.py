@@ -312,6 +312,12 @@ def _build_problem(args: argparse.Namespace, runtime: RuntimeModules):
         literal_events_per_round=args.lookahead_groups,
         primal_heuristic_attempts=args.primal_heuristic_attempts,
         primal_heuristic_candidates=args.primal_heuristic_candidates,
+        accept_validated_max_iter_primals=(
+            args.accept_validated_max_iter_primals
+        ),
+        route_primal_rescue_lanes=args.route_primal_rescue_lanes,
+        route_primal_rescue_iterations=args.route_primal_rescue_iterations,
+        route_primal_rescue_rho=args.route_primal_rescue_rho,
         relaxation_completion_attempts=args.relaxation_completions,
         relaxation_completion_polish_attempts=args.completion_polishes,
         relaxation_completion_max_unresolved_events=(
@@ -632,6 +638,16 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
     parser.add_argument("--objective-tolerance", type=float, default=1e-3)
     parser.add_argument("--primal-heuristic-attempts", type=int, default=4)
     parser.add_argument("--primal-heuristic-candidates", type=int, default=64)
+    parser.add_argument(
+        "--accept-validated-max-iter-primals",
+        action=argparse.BooleanOptionalAction,
+        default=True,
+    )
+    parser.add_argument("--route-primal-rescue-lanes", type=int, default=0)
+    parser.add_argument(
+        "--route-primal-rescue-iterations", type=int, default=5000
+    )
+    parser.add_argument("--route-primal-rescue-rho", type=float, default=100.0)
     parser.add_argument("--relaxation-completions", type=int, default=64)
     parser.add_argument("--completion-polishes", type=int, default=8)
     parser.add_argument(
@@ -655,12 +671,14 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
         args.polish_iterations,
         args.leaf_polish_iterations,
         args.anytime_trace_max_points,
+        args.route_primal_rescue_iterations,
     )
     nonnegative = (
         args.repetition_offset,
         args.lookahead_groups,
         args.primal_heuristic_attempts,
         args.primal_heuristic_candidates,
+        args.route_primal_rescue_lanes,
         args.relaxation_completions,
         args.completion_polishes,
         args.completion_max_unresolved_events,
@@ -671,6 +689,11 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
         parser.error("--anytime-trace-max-points must be at least four")
     if not math.isfinite(args.bound_order_quantum) or args.bound_order_quantum <= 0:
         parser.error("--bound-order-quantum must be finite and positive")
+    if (
+        not math.isfinite(args.route_primal_rescue_rho)
+        or args.route_primal_rescue_rho <= 0
+    ):
+        parser.error("--route-primal-rescue-rho must be finite and positive")
     optional_capacities = (
         args.frontier_wave_size,
         args.device_batch_size,
@@ -690,6 +713,11 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
         )
     if any(value < 0 for value in nonnegative):
         parser.error("repetition offsets and branching controls must be nonnegative")
+    if args.route_primal_rescue_lanes > args.primal_heuristic_candidates:
+        parser.error(
+            "--route-primal-rescue-lanes must not exceed "
+            "--primal-heuristic-candidates"
+        )
     if not math.isfinite(args.objective_tolerance) or args.objective_tolerance <= 0:
         parser.error("--objective-tolerance must be finite and positive")
     if args.timing_mode == "cold" and args.repetitions != 1:

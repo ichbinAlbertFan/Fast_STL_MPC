@@ -36,6 +36,10 @@ EXECUTION_CONFIG_FIELDS = (
     "bound_order_quantum",
     "record_anytime_trace",
     "anytime_trace_max_points",
+    "accept_validated_max_iter_primals",
+    "route_primal_rescue_lanes",
+    "route_primal_rescue_iterations",
+    "route_primal_rescue_rho",
     "mixed_precision_probes",
     "mixed_precision_polish",
     "mixed_precision_polish_iterations",
@@ -74,6 +78,11 @@ SOLVER_AUDIT_STAT_FIELDS = (
     "fp32_polish_bound_rejections",
     "fp64_polish_recovery_batches",
     "fp64_polish_recoveries",
+    "route_primal_rescue_batches",
+    "route_primal_rescue_lanes",
+    "route_primal_rescue_validated_max_iter",
+    "route_primal_rescue_successes",
+    "relaxation_completion_validated_max_iter",
 )
 
 
@@ -472,6 +481,18 @@ def _validate_cell_record(
         "record_anytime_trace": configuration.get("record_anytime_trace"),
         "anytime_trace_max_points": configuration.get(
             "anytime_trace_max_points"
+        ),
+        "accept_validated_max_iter_primals": configuration.get(
+            "accept_validated_max_iter_primals"
+        ),
+        "route_primal_rescue_lanes": configuration.get(
+            "route_primal_rescue_lanes"
+        ),
+        "route_primal_rescue_iterations": configuration.get(
+            "route_primal_rescue_iterations"
+        ),
+        "route_primal_rescue_rho": configuration.get(
+            "route_primal_rescue_rho"
         ),
         "mixed_precision_probes": configuration.get("mixed_precision_probes"),
         "mixed_precision_polish": configuration.get("mixed_precision_polish"),

@@ -39,6 +39,11 @@ def _help_text() -> str:
             "--record-anytime-trace",
             "--no-record-anytime-trace",
             "--anytime-trace-max-points",
+            "--accept-validated-max-iter-primals",
+            "--no-accept-validated-max-iter-primals",
+            "--route-primal-rescue-lanes",
+            "--route-primal-rescue-iterations",
+            "--route-primal-rescue-rho",
             "--mixed-precision-probes",
             "--no-mixed-precision-probes",
             "--mixed-precision-polish",
@@ -224,6 +229,13 @@ def test_wave_and_batch_controls_reach_suite_command_and_cell_record(
         "--record-anytime-trace",
         "--anytime-trace-max-points",
         "64",
+        "--route-primal-rescue-lanes",
+        "7",
+        "--route-primal-rescue-iterations",
+        "6000",
+        "--route-primal-rescue-rho",
+        "80",
+        "--no-accept-validated-max-iter-primals",
         "--mixed-precision-probes",
         "--mixed-precision-polish",
         "--mixed-precision-polish-iterations",
@@ -241,6 +253,10 @@ def test_wave_and_batch_controls_reach_suite_command_and_cell_record(
     assert cell.configuration["bound_order_quantum"] == 5e-4
     assert cell.configuration["record_anytime_trace"] is True
     assert cell.configuration["anytime_trace_max_points"] == 64
+    assert cell.configuration["route_primal_rescue_lanes"] == 7
+    assert cell.configuration["route_primal_rescue_iterations"] == 6000
+    assert cell.configuration["route_primal_rescue_rho"] == 80.0
+    assert cell.configuration["accept_validated_max_iter_primals"] is False
     assert cell.configuration["mixed_precision_probes"] is True
     assert cell.configuration["mixed_precision_polish"] is True
     assert cell.configuration["mixed_precision_polish_iterations"] == 240
@@ -253,6 +269,19 @@ def test_wave_and_batch_controls_reach_suite_command_and_cell_record(
     assert cell.command[cell.command.index("--bound-order-quantum") + 1] == "0.0005"
     assert "--record-anytime-trace" in cell.command
     assert cell.command[cell.command.index("--anytime-trace-max-points") + 1] == "64"
+    assert (
+        cell.command[cell.command.index("--route-primal-rescue-lanes") + 1]
+        == "7"
+    )
+    assert (
+        cell.command[cell.command.index("--route-primal-rescue-iterations") + 1]
+        == "6000"
+    )
+    assert (
+        cell.command[cell.command.index("--route-primal-rescue-rho") + 1]
+        == "80.0"
+    )
+    assert "--no-accept-validated-max-iter-primals" in cell.command
     assert "--mixed-precision-probes" in cell.command
     assert "--mixed-precision-polish" in cell.command
     assert (
@@ -270,10 +299,15 @@ def test_wave_and_batch_controls_reach_suite_command_and_cell_record(
     assert disabled.configuration["bound_order_quantum"] == 1e-4
     assert disabled.configuration["record_anytime_trace"] is False
     assert disabled.configuration["anytime_trace_max_points"] == 8192
+    assert disabled.configuration["route_primal_rescue_lanes"] == 0
+    assert disabled.configuration["route_primal_rescue_iterations"] == 5000
+    assert disabled.configuration["route_primal_rescue_rho"] == 100.0
+    assert disabled.configuration["accept_validated_max_iter_primals"] is True
     assert "--no-adaptive-child-admission" in disabled.command
     assert "--prepared-node-rows" in disabled.command
     assert "--no-deterministic-bound-ordering" in disabled.command
     assert "--no-record-anytime-trace" in disabled.command
+    assert "--accept-validated-max-iter-primals" in disabled.command
     assert disabled.configuration["mixed_precision_polish_iterations"] is None
     assert "--no-mixed-precision-polish" in disabled.command
     assert "--mixed-precision-polish-iterations" not in disabled.command
@@ -306,6 +340,31 @@ def test_study_rejects_polish_cap_above_full_budget(tmp_path: Path):
                 value,
             )
 
+    for controls in (
+        ("--route-primal-rescue-lanes", "-1"),
+        (
+            "--primal-heuristic-candidates",
+            "2",
+            "--route-primal-rescue-lanes",
+            "3",
+        ),
+        ("--route-primal-rescue-iterations", "0"),
+        ("--route-primal-rescue-rho", "0"),
+        ("--route-primal-rescue-rho", "nan"),
+        ("--route-primal-rescue-rho", "inf"),
+    ):
+        with pytest.raises(SystemExit):
+            _args(tmp_path / "invalid-route-rescue", *controls)
+
+    with pytest.raises(SystemExit):
+        _args(
+            tmp_path / "incompatible-route-ablation",
+            "--variants",
+            "no-route-screen",
+            "--route-primal-rescue-lanes",
+            "1",
+        )
+
 
 @pytest.mark.parametrize(
     "missing",
@@ -316,6 +375,11 @@ def test_study_rejects_polish_cap_above_full_budget(tmp_path: Path):
         "--record-anytime-trace",
         "--no-record-anytime-trace",
         "--anytime-trace-max-points",
+        "--accept-validated-max-iter-primals",
+        "--no-accept-validated-max-iter-primals",
+        "--route-primal-rescue-lanes",
+        "--route-primal-rescue-iterations",
+        "--route-primal-rescue-rho",
     ),
 )
 def test_suite_capability_check_requires_anytime_controls(missing: str):
@@ -352,6 +416,14 @@ def test_child_manifest_validates_anytime_configuration_identity(tmp_path: Path)
     arguments["anytime_trace_max_points"] = 64
     arguments["bound_order_quantum"] = 2e-4
     with pytest.raises(ValueError, match="bound_order_quantum"):
+        study._validate_suite_manifest(payload, cell)
+    arguments["bound_order_quantum"] = 1e-4
+    arguments["route_primal_rescue_rho"] = 101.0
+    with pytest.raises(ValueError, match="route_primal_rescue_rho"):
+        study._validate_suite_manifest(payload, cell)
+    arguments["route_primal_rescue_rho"] = 100.0
+    arguments["accept_validated_max_iter_primals"] = False
+    with pytest.raises(ValueError, match="accept_validated_max_iter_primals"):
         study._validate_suite_manifest(payload, cell)
 
 
@@ -445,6 +517,10 @@ def test_dry_run_writes_atomic_plan_without_launching_suites(
     assert manifest["arguments"]["deterministic_bound_ordering"] is False
     assert manifest["arguments"]["bound_order_quantum"] == 1e-4
     assert manifest["arguments"]["anytime_trace_max_points"] == 8192
+    assert manifest["arguments"]["route_primal_rescue_lanes"] == 0
+    assert manifest["arguments"]["route_primal_rescue_iterations"] == 5000
+    assert manifest["arguments"]["route_primal_rescue_rho"] == 100.0
+    assert manifest["arguments"]["accept_validated_max_iter_primals"] is True
     assert manifest["cell_count"] == 4
     assert all(
         cell["configuration"]["mixed_precision_polish"] is False
@@ -494,6 +570,10 @@ def test_completed_cell_validates_child_manifest_and_records_status(
             "bound_order_quantum": 1e-4,
             "record_anytime_trace": False,
             "anytime_trace_max_points": 8192,
+            "accept_validated_max_iter_primals": True,
+            "route_primal_rescue_lanes": 0,
+            "route_primal_rescue_iterations": 5000,
+            "route_primal_rescue_rho": 100.0,
             "mixed_precision_probes": False,
             "mixed_precision_polish": False,
             "mixed_precision_polish_iterations": None,

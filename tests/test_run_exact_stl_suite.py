@@ -98,6 +98,13 @@ def test_wave_and_batch_controls_reach_worker_commands(tmp_path: Path):
         "--record-anytime-trace",
         "--anytime-trace-max-points",
         "64",
+        "--route-primal-rescue-lanes",
+        "7",
+        "--route-primal-rescue-iterations",
+        "6000",
+        "--route-primal-rescue-rho",
+        "80",
+        "--no-accept-validated-max-iter-primals",
         "--mixed-precision-probes",
         "--mixed-precision-polish",
         "--mixed-precision-polish-iterations",
@@ -118,6 +125,23 @@ def test_wave_and_batch_controls_reach_worker_commands(tmp_path: Path):
         assert job.command[job.command.index("--anytime-trace-max-points") + 1] == "64"
         assert job.record_anytime_trace is True
         assert job.anytime_trace_max_points == 64
+        assert job.route_primal_rescue_lanes == 7
+        assert job.route_primal_rescue_iterations == 6000
+        assert job.route_primal_rescue_rho == 80.0
+        assert job.accept_validated_max_iter_primals is False
+        assert "--no-accept-validated-max-iter-primals" in job.command
+        assert (
+            job.command[job.command.index("--route-primal-rescue-lanes") + 1]
+            == "7"
+        )
+        assert (
+            job.command[job.command.index("--route-primal-rescue-iterations") + 1]
+            == "6000"
+        )
+        assert (
+            job.command[job.command.index("--route-primal-rescue-rho") + 1]
+            == "80.0"
+        )
         assert "--mixed-precision-probes" in job.command
         assert "--mixed-precision-polish" in job.command
         assert (
@@ -132,6 +156,16 @@ def test_wave_and_batch_controls_reach_worker_commands(tmp_path: Path):
     assert suite._argument_record(args)["bound_order_quantum"] == 5e-4
     assert suite._argument_record(args)["record_anytime_trace"] is True
     assert suite._argument_record(args)["anytime_trace_max_points"] == 64
+    assert suite._argument_record(args)["route_primal_rescue_lanes"] == 7
+    assert (
+        suite._argument_record(args)["route_primal_rescue_iterations"]
+        == 6000
+    )
+    assert suite._argument_record(args)["route_primal_rescue_rho"] == 80.0
+    assert (
+        suite._argument_record(args)["accept_validated_max_iter_primals"]
+        is False
+    )
     assert (
         suite._argument_record(args)["mixed_precision_polish_iterations"]
         == 240
@@ -154,6 +188,14 @@ def test_wave_and_batch_controls_default_to_legacy_page_size(tmp_path: Path):
     assert command[command.index("--bound-order-quantum") + 1] == "0.0001"
     assert "--no-record-anytime-trace" in command
     assert command[command.index("--anytime-trace-max-points") + 1] == "8192"
+    assert command[command.index("--route-primal-rescue-lanes") + 1] == "0"
+    assert (
+        command[command.index("--route-primal-rescue-iterations") + 1]
+        == "5000"
+    )
+    assert command[command.index("--route-primal-rescue-rho") + 1] == "100.0"
+    assert args.accept_validated_max_iter_primals is True
+    assert "--accept-validated-max-iter-primals" in command
     assert "--no-mixed-precision-probes" in command
     assert args.mixed_precision_polish is False
     assert "--no-mixed-precision-polish" in command
@@ -187,6 +229,13 @@ def test_worker_parses_independent_wave_and_batch_controls(tmp_path: Path):
             "--deterministic-bound-ordering",
             "--bound-order-quantum",
             "0.0005",
+            "--route-primal-rescue-lanes",
+            "6",
+            "--route-primal-rescue-iterations",
+            "4000",
+            "--route-primal-rescue-rho",
+            "75",
+            "--no-accept-validated-max-iter-primals",
             "--mixed-precision-probes",
             "--mixed-precision-polish",
             "--mixed-precision-polish-iterations",
@@ -201,6 +250,10 @@ def test_worker_parses_independent_wave_and_batch_controls(tmp_path: Path):
     assert args.prepared_node_rows is False
     assert args.deterministic_bound_ordering is True
     assert args.bound_order_quantum == 5e-4
+    assert args.route_primal_rescue_lanes == 6
+    assert args.route_primal_rescue_iterations == 4000
+    assert args.route_primal_rescue_rho == 75.0
+    assert args.accept_validated_max_iter_primals is False
     assert args.mixed_precision_probes is True
     assert args.mixed_precision_polish is True
     assert args.mixed_precision_polish_iterations == 240
@@ -228,6 +281,10 @@ def test_worker_parses_independent_wave_and_batch_controls(tmp_path: Path):
     assert disabled.prepared_node_rows is True
     assert disabled.deterministic_bound_ordering is False
     assert disabled.bound_order_quantum == 1e-4
+    assert disabled.route_primal_rescue_lanes == 0
+    assert disabled.route_primal_rescue_iterations == 5000
+    assert disabled.route_primal_rescue_rho == 100.0
+    assert disabled.accept_validated_max_iter_primals is True
 
 
 def test_benchmark_clis_reject_polish_cap_above_full_budget(tmp_path: Path):
@@ -294,6 +351,47 @@ def test_benchmark_clis_reject_invalid_bound_order_quantum(
             )
         )
 
+
+@pytest.mark.parametrize(
+    "arguments",
+    (
+        ("--route-primal-rescue-lanes", "-1"),
+        (
+            "--primal-heuristic-candidates",
+            "2",
+            "--route-primal-rescue-lanes",
+            "3",
+        ),
+        ("--route-primal-rescue-iterations", "0"),
+        ("--route-primal-rescue-rho", "0"),
+        ("--route-primal-rescue-rho", "nan"),
+        ("--route-primal-rescue-rho", "inf"),
+    ),
+)
+def test_benchmark_clis_reject_invalid_route_primal_rescue_controls(
+    tmp_path: Path,
+    arguments: tuple[str, ...],
+):
+    with pytest.raises(SystemExit):
+        _suite_args(tmp_path / "suite", *arguments)
+    with pytest.raises(SystemExit):
+        worker.parse_args(
+            (
+                "--output-json",
+                str(tmp_path / "worker.json"),
+                "--suite-id",
+                "suite",
+                "--job-id",
+                "job",
+                "--requested-backend",
+                "cpu",
+                "--timing-mode",
+                "cold",
+                "--scene",
+                "warehouse_dag",
+                *arguments,
+            )
+        )
 
 def test_worker_environment_overrides_backend_before_process_start():
     environment = suite._worker_environment(
@@ -487,6 +585,10 @@ def test_run_job_sets_backend_and_validates_worker_records(tmp_path, monkeypatch
                         "bound_order_quantum": 1e-4,
                         "record_anytime_trace": False,
                         "anytime_trace_max_points": 8192,
+                        "accept_validated_max_iter_primals": True,
+                        "route_primal_rescue_lanes": 0,
+                        "route_primal_rescue_iterations": 5000,
+                        "route_primal_rescue_rho": 100.0,
                     },
                     "anytime_trace": None,
                 }
@@ -591,6 +693,10 @@ def test_suite_validates_requested_anytime_trace_identity(tmp_path: Path):
             "bound_order_quantum": 1e-4,
             "record_anytime_trace": True,
             "anytime_trace_max_points": 64,
+            "accept_validated_max_iter_primals": True,
+            "route_primal_rescue_lanes": 0,
+            "route_primal_rescue_iterations": 5000,
+            "route_primal_rescue_rho": 100.0,
         },
         "anytime_trace": None,
     }
@@ -615,6 +721,16 @@ def test_suite_validates_requested_anytime_trace_identity(tmp_path: Path):
         suite._validate_worker_payload(payload, job, "suite-test")
     record["solver_config"]["deterministic_bound_ordering"] = True
     with pytest.raises(ValueError, match="deterministic bound ordering"):
+        suite._validate_worker_payload(payload, job, "suite-test")
+
+    record["solver_config"]["deterministic_bound_ordering"] = False
+    record["solver_config"]["route_primal_rescue_rho"] = 101.0
+    with pytest.raises(ValueError, match="route primal rescue"):
+        suite._validate_worker_payload(payload, job, "suite-test")
+
+    record["solver_config"]["route_primal_rescue_rho"] = 100.0
+    record["solver_config"]["accept_validated_max_iter_primals"] = False
+    with pytest.raises(ValueError, match="max-iteration primal policy"):
         suite._validate_worker_payload(payload, job, "suite-test")
 
 
