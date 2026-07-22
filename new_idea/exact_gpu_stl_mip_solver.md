@@ -378,6 +378,44 @@ Raw hashes, exact medians, and revision identifiers for the legacy/prepared and
 generic/specialized cohorts are recorded in
 `exact_gpu_stl_prepared_results_2026-07-22.csv`.
 
+### Complex-scene scale crossover
+
+A clean pilot at revision `0a8b250` used the same prepared mixed-probe and FP64
+polish configuration with page/wave/device size 16 and a 64-node limit. It shows
+that accelerator benefit depends on temporal horizon and lane work rather than
+on the nominal combinatorial leaf count alone.
+
+| scene | horizon | repeats | CPU median (s) | CUDA median (s) | CPU/CUDA |
+|---|---:|---:|---:|---:|---:|
+| `moving_until` | 20 | 2 | 1.583 | 2.895 | 0.547 |
+| `warehouse_dag` | 20 | 2 | 2.662 | 3.875 | 0.687 |
+| `multi_task_merge` | 20 | 2 | 6.428 | 7.874 | 0.816 |
+| `multi_task_merge` | 32 | 2 | 10.450 | 8.430 | 1.240* |
+| `multi_task_merge` | 48 | 2 | 12.820 | 10.631 | 1.206 |
+| `weaving_patrol` | 48 | 3 | 13.204 | 8.372 | 1.577 |
+
+Values above one favor CUDA. The `weaving_patrol` pair preserved the selected
+assignment, certificate fingerprints, node and lane counts, and a continuously
+validated incumbent across backends. Its probe phase improved from `10.751s` on
+CPU to `2.982s` on CUDA (`3.60x`), enough to amortize the slower CUDA setup and
+FP64 refinement. Both runs stopped at the node limit with a 57.3% gap, so this
+is a throughput result on a difficult open search, not evidence of fast
+near-optimal solution.
+
+The asterisk marks an invalid direct speedup comparison: at
+`multi_task_merge, T=32`, CPU and CUDA reached different validated incumbents
+and search structures before the common node limit, with gaps of 8.70% and
+19.77%. The row is retained as numerical/search-order evidence rather than
+discarded. The `T=20` and `T=48` pairs preserved assignments and search counters;
+they exhibit a crossover from CUDA slowdown to a `1.21x` CUDA speedup.
+
+All small-scene and scaling runs had zero numerical parking and zero adaptive
+budget changes. The adaptive controller is therefore still unvalidated as a
+performance mechanism. These are two- or three-repeat pilots at one seed; final
+claims require five repeats and multiple seeds. Pair-level hashes and the
+explicit search-structure flags are in
+`exact_gpu_stl_complex_results_2026-07-22.csv`.
+
 ## Publication Gaps
 
 The implementation is now a credible exact-solver prototype, but it is not yet
