@@ -133,8 +133,6 @@ it is not enabled.
 
 CPU cold solver-call times remained in the same range for the first two scenes
 and increased for `multi_task_merge` when several exact refinements were needed.
-These timings are diagnostic only. The sandbox cannot initialize CUDA, so GPU
-throughput and warm timing still require the user's CUDA-visible terminal.
 
 The previously displayed `0.586%` divided the same absolute gap by the
 offset-omitted raw QP objective. Relative gaps are not invariant to additive
@@ -144,9 +142,31 @@ must not be used in comparisons.
 The generated JSON and PNG are in `example_outputs/exact_stl_theory/`; filenames
 encode the scene, horizon, seed, incumbent obstacle-gate mode, page size, node
 budget, iteration budget, and tolerance. Each JSON also records the full solver
-configuration, software versions, and Git revision/dirty state. GPU timings
-must be rerun in the user's CUDA-visible terminal before they are publication
-evidence.
+configuration, software versions, and Git revision/dirty state.
+
+## Current CPU/CUDA Evidence
+
+A clean paired study at revision `a123a80` used JAX/JAXlib 0.7.2, FP64 on both
+backends, an NVIDIA GeForce RTX 4060 Laptop GPU, page size 16, and two timed warm
+repetitions for each of three seeds. All 18 CPU/CUDA pairs used the same search
+tree: status, event assignment, node counts, and validation result matched. The
+maximum CPU/CUDA upper- or lower-bound difference was `1.71e-13`; robustness and
+continuous-clearance differences were below `4.5e-15`.
+
+| scene | pairs | CPU median (s) | CUDA median (s) | median CPU/CUDA time |
+|---|---:|---:|---:|---:|
+| `moving_until` | 6 | 3.506 | 7.945 | 0.458 |
+| `warehouse_dag` | 6 | 8.649 | 15.257 | 0.583 |
+| `multi_task_merge` | 6 | 15.840 | 27.237 | 0.587 |
+
+Values below one in the last column favor CPU. This is therefore negative
+performance evidence, not a GPU-speedup result. Median CUDA probe-device time
+was 2.5--3.9 times the CPU probe time, and CUDA also increased setup, refinement,
+and host/device synchronization costs. The current pages are too small and too
+serial to amortize GPU launch/synchronization overhead, while exact bound and
+certificate work requires FP64. The result supports backend correctness but
+rules out a GPU acceleration claim for the current execution scheme on this
+hardware.
 
 ## Publication Experiment Infrastructure
 
@@ -175,17 +195,19 @@ experimental claims without changing solver semantics:
   source revision. Different timing scopes are shown but not converted into a
   misleading speedup.
 
-These tools establish experimental protocol, not publication evidence by
-themselves. Formal tables still require completed clean-revision CPU/CUDA runs.
+These tools establish the experimental protocol. The first clean CPU/CUDA table
+is recorded above; broader scaling and ablation tables are still required.
 
 ## Publication Gaps
 
 The implementation is now a credible exact-solver prototype, but it is not yet
 a complete paper result. Remaining work is:
 
-1. Run the clean GPU scaling matrix over horizons, event counts, obstacle
-   counts, and page sizes with repeated seeds. The coordinator and aggregation
-   protocol are implemented; the CUDA evidence is not yet collected.
+1. Redesign GPU execution before making a speedup claim. The first clean paired
+   study is slower on CUDA. The next implementation must batch work across
+   frontier nodes, retain more queue/metadata state on device, and reduce the
+   per-node synchronization path. Page-size and horizon scaling should then be
+   rerun on both the available consumer GPU and hardware with stronger FP64.
 2. Run the implemented exhaustive OSQP, MAPS heuristic, eager/lazy,
    strong-branch, violation-branch, and route-screen comparisons at publication
    scale. A commercial MIQP solver and deeper propagation/certificate/no-good/
