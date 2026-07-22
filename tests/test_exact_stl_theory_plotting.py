@@ -253,6 +253,8 @@ def test_theory_cli_parses_independent_wave_and_batch_controls(tmp_path: Path):
             "5",
             "--mixed-precision-probes",
             "--mixed-precision-polish",
+            "--mixed-precision-polish-iterations",
+            "240",
         )
     )
 
@@ -261,11 +263,20 @@ def test_theory_cli_parses_independent_wave_and_batch_controls(tmp_path: Path):
     assert args.child_admission_budget == 5
     assert args.mixed_precision_probes is True
     assert args.mixed_precision_polish is True
+    assert args.mixed_precision_polish_iterations == 240
     assert "_mr1" in _output_stem(args)
+    assert "_mi240" in _output_stem(args)
 
     disabled = parse_args(("--no-mixed-precision-polish",))
     assert disabled.mixed_precision_polish is False
+    assert disabled.mixed_precision_polish_iterations is None
     assert "_mr0" in _output_stem(disabled)
+    assert "_mi" not in _output_stem(disabled)
+
+
+def test_theory_cli_rejects_polish_cap_above_full_budget():
+    with pytest.raises(SystemExit):
+        parse_args(("--mixed-precision-polish-iterations", "901"))
 
 
 def test_summary_records_configuration_and_objective_semantics():
@@ -279,6 +290,7 @@ def test_summary_records_configuration_and_objective_semantics():
         child_admission_budget=4,
         mixed_precision_probes=True,
         mixed_precision_polish=True,
+        mixed_precision_polish_iterations=240,
         max_nodes=23,
         objective_offset=1.5,
     )
@@ -301,6 +313,7 @@ def test_summary_records_configuration_and_objective_semantics():
     assert summary["solver_config"]["child_admission_budget"] == 4
     assert summary["solver_config"]["mixed_precision_probes"] is True
     assert summary["solver_config"]["mixed_precision_polish"] is True
+    assert summary["solver_config"]["mixed_precision_polish_iterations"] == 240
     assert summary["solver_config"]["max_nodes"] == 23
     assert summary["raw_trajectory_objective"] == pytest.approx(3.25)
     assert summary["objective_upper_bound"] == pytest.approx(3.250001)

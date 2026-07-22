@@ -84,6 +84,8 @@ def test_wave_and_batch_controls_reach_worker_commands(tmp_path: Path):
         "5",
         "--mixed-precision-probes",
         "--mixed-precision-polish",
+        "--mixed-precision-polish-iterations",
+        "240",
     )
 
     for job in suite.build_jobs(args, suite_id="suite-test"):
@@ -92,8 +94,16 @@ def test_wave_and_batch_controls_reach_worker_commands(tmp_path: Path):
         assert job.command[job.command.index("--child-admission-budget") + 1] == "5"
         assert "--mixed-precision-probes" in job.command
         assert "--mixed-precision-polish" in job.command
+        assert (
+            job.command[job.command.index("--mixed-precision-polish-iterations") + 1]
+            == "240"
+        )
 
     assert suite._argument_record(args)["mixed_precision_polish"] is True
+    assert (
+        suite._argument_record(args)["mixed_precision_polish_iterations"]
+        == 240
+    )
 
 
 def test_wave_and_batch_controls_default_to_legacy_page_size(tmp_path: Path):
@@ -109,6 +119,8 @@ def test_wave_and_batch_controls_default_to_legacy_page_size(tmp_path: Path):
     assert "--no-mixed-precision-probes" in command
     assert args.mixed_precision_polish is False
     assert "--no-mixed-precision-polish" in command
+    assert args.mixed_precision_polish_iterations is None
+    assert "--mixed-precision-polish-iterations" not in command
 
 
 def test_worker_parses_independent_wave_and_batch_controls(tmp_path: Path):
@@ -134,6 +146,8 @@ def test_worker_parses_independent_wave_and_batch_controls(tmp_path: Path):
             "3",
             "--mixed-precision-probes",
             "--mixed-precision-polish",
+            "--mixed-precision-polish-iterations",
+            "240",
         )
     )
 
@@ -142,6 +156,7 @@ def test_worker_parses_independent_wave_and_batch_controls(tmp_path: Path):
     assert args.child_admission_budget == 3
     assert args.mixed_precision_probes is True
     assert args.mixed_precision_polish is True
+    assert args.mixed_precision_polish_iterations == 240
 
     disabled = worker.parse_args(
         (
@@ -161,6 +176,44 @@ def test_worker_parses_independent_wave_and_batch_controls(tmp_path: Path):
         )
     )
     assert disabled.mixed_precision_polish is False
+    assert disabled.mixed_precision_polish_iterations is None
+
+
+def test_benchmark_clis_reject_polish_cap_above_full_budget(tmp_path: Path):
+    with pytest.raises(SystemExit):
+        _suite_args(
+            tmp_path,
+            "--polish-iterations",
+            "100",
+            "--leaf-polish-iterations",
+            "120",
+            "--mixed-precision-polish-iterations",
+            "121",
+        )
+
+    with pytest.raises(SystemExit):
+        worker.parse_args(
+            (
+                "--output-json",
+                str(tmp_path / "out.json"),
+                "--suite-id",
+                "suite",
+                "--job-id",
+                "job",
+                "--requested-backend",
+                "cpu",
+                "--timing-mode",
+                "cold",
+                "--scene",
+                "warehouse_dag",
+                "--polish-iterations",
+                "100",
+                "--leaf-polish-iterations",
+                "120",
+                "--mixed-precision-polish-iterations",
+                "121",
+            )
+        )
 
 
 def test_worker_environment_overrides_backend_before_process_start():
@@ -345,6 +398,9 @@ def test_run_job_sets_backend_and_validates_worker_records(tmp_path, monkeypatch
                     "scene": "warehouse_dag",
                     "seed": 7,
                     "repetition": 0,
+                    "solver_config": {
+                        "mixed_precision_polish_iterations": None,
+                    },
                 }
             ],
         }
@@ -374,6 +430,50 @@ def test_run_job_sets_backend_and_validates_worker_records(tmp_path, monkeypatch
     assert observed_environment["JAX_PLATFORMS"] == "cuda"
     assert observed_environment["JAX_ENABLE_X64"] == "true"
     assert observed_environment["JAX_COMPILATION_CACHE_DIR"].endswith(job.job_id)
+
+
+def test_suite_rejects_worker_record_with_wrong_polish_cap(tmp_path: Path):
+    args = suite.parse_args(
+        (
+            "--output-dir",
+            str(tmp_path),
+            "--scenes",
+            "warehouse_dag",
+            "--seeds",
+            "7",
+            "--backends",
+            "cpu",
+            "--cold-repetitions",
+            "1",
+            "--warm-repetitions",
+            "0",
+            "--mixed-precision-polish-iterations",
+            "240",
+        )
+    )
+    job = suite.build_jobs(args, suite_id="suite-test")[0]
+    record = {
+        "schema_version": suite.RECORD_SCHEMA_VERSION,
+        "suite_id": "suite-test",
+        "job_id": job.job_id,
+        "timing_mode": "cold",
+        "requested_backend": "cpu",
+        "scene": "warehouse_dag",
+        "seed": 7,
+        "repetition": 0,
+        "solver_config": {"mixed_precision_polish_iterations": 241},
+    }
+    payload = {
+        "schema_version": suite.WORKER_OUTPUT_SCHEMA_VERSION,
+        "suite_id": "suite-test",
+        "job_id": job.job_id,
+        "timing_mode": "cold",
+        "requested_backend": "cpu",
+        "records": [record],
+    }
+
+    with pytest.raises(ValueError, match="polish iteration mismatch"):
+        suite._validate_worker_payload(payload, job, "suite-test")
 
 
 def test_worker_main_returns_nonzero_on_backend_mismatch(tmp_path, monkeypatch):

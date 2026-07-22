@@ -160,6 +160,7 @@ def solver_config() -> TheorySolverConfig:
         "frontier_wave_size",
         "device_batch_size",
         "child_admission_budget",
+        "mixed_precision_polish_iterations",
         "max_nodes",
         "probe_iterations",
         "literal_probe_rounds",
@@ -183,6 +184,21 @@ def test_solver_config_rejects_noninteger_capacity_controls(field):
 def test_solver_config_rejects_nonboolean_mixed_precision_control(field):
     with pytest.raises(TypeError, match=field):
         replace(TheorySolverConfig(), **{field: 1})
+
+
+def test_mixed_precision_polish_budget_defaults_to_full_refinement_limit():
+    config = solver_config()
+
+    assert config.full_polish_iterations == 800
+    assert config.effective_mixed_precision_polish_iterations == 800
+    assert replace(
+        config,
+        mixed_precision_polish_iterations=448,
+    ).effective_mixed_precision_polish_iterations == 448
+    with pytest.raises(ValueError, match="must be positive"):
+        replace(config, mixed_precision_polish_iterations=0)
+    with pytest.raises(ValueError, match="cannot exceed full polish limit"):
+        replace(config, mixed_precision_polish_iterations=801)
 
 
 def test_mixed_precision_setup_failure_falls_back_to_fp64(monkeypatch):
@@ -317,6 +333,19 @@ def test_runtime_reuses_jitted_callables_across_warm_solver_invocations():
     assert _cached_route_screen_kernel(
         solver_config().maps
     ) is _cached_route_screen_kernel(solver_config().maps)
+
+    capped = _ProbeRuntime(
+        base,
+        task,
+        basis,
+        replace(
+            solver_config(),
+            mixed_precision_polish=True,
+            mixed_precision_polish_iterations=448,
+        ),
+        _polish_counters(),
+    )
+    assert capped.candidate_polish_batch_kernel is not capped.polish_batch_kernel
 
 
 def _polish_counters() -> dict[str, int]:

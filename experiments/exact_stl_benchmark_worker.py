@@ -295,6 +295,9 @@ def _build_problem(args: argparse.Namespace, runtime: RuntimeModules):
         child_admission_budget=args.child_admission_budget,
         mixed_precision_probes=args.mixed_precision_probes,
         mixed_precision_polish=args.mixed_precision_polish,
+        mixed_precision_polish_iterations=(
+            args.mixed_precision_polish_iterations
+        ),
         max_nodes=args.max_nodes,
         probe_iterations=args.probe_iterations,
         objective_tolerance=args.objective_tolerance,
@@ -515,6 +518,7 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
         action=argparse.BooleanOptionalAction,
         default=False,
     )
+    parser.add_argument("--mixed-precision-polish-iterations", type=int)
     parser.add_argument("--max-nodes", type=int, default=4096)
     parser.add_argument("--probe-iterations", type=int, default=120)
     parser.add_argument("--lookahead-groups", type=int, default=1)
@@ -559,9 +563,19 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
         args.frontier_wave_size,
         args.device_batch_size,
         args.child_admission_budget,
+        args.mixed_precision_polish_iterations,
     )
     if any(value is not None and value <= 0 for value in optional_capacities):
-        parser.error("optional wave, batch, and admission capacities must be positive")
+        parser.error("optional capacities and iteration limits must be positive")
+    if (
+        args.mixed_precision_polish_iterations is not None
+        and args.mixed_precision_polish_iterations
+        > max(args.polish_iterations, args.leaf_polish_iterations)
+    ):
+        parser.error(
+            "--mixed-precision-polish-iterations must not exceed the full "
+            "polish iteration budget"
+        )
     if any(value < 0 for value in nonnegative):
         parser.error("repetition offsets and branching controls must be nonnegative")
     if not math.isfinite(args.objective_tolerance) or args.objective_tolerance <= 0:

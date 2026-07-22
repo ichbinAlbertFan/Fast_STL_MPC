@@ -266,6 +266,40 @@ node-specific factors and solves remain FP64. The versioned medians and SHA-256
 hashes of the four raw worker files are recorded in
 `exact_gpu_stl_adaptive_results_2026-07-22.csv`.
 
+### Verified mixed-refinement ablation
+
+A second clean warm comparison at revision `aef5bfe` isolated the new
+mixed-precision refinement path. Both variants retained FP32 probe candidates
+with FP64 bound/certificate verification; only the exact-refinement precision
+changed. Each cell again contains two timed repetitions after an untimed
+warmup.
+
+| backend | refinement mode | wall median (s) | probe device (s) | refinement (s) |
+|---|---|---:|---:|---:|
+| CPU | FP64 | 11.419 | 4.996 | 2.111 |
+| CPU | FP32 candidate + FP64 verify/recover | 12.370 | 4.972 | 3.033 |
+| CUDA | FP64 | 16.356 | 3.883 | 5.581 |
+| CUDA | FP32 candidate + FP64 verify/recover | 17.823 | 3.860 | 6.819 |
+
+Four of nine FP32 refinement lanes passed the original FP64 primal and bound
+checks. Five boundary-active lanes failed primal validation and were recovered
+in three FP64 batches; there were no factor, non-finite, or bound rejections.
+The refinement ablation preserved the status, selected assignment, certificate
+fingerprints, 64 processed nodes, 18 frontier waves, and all non-refinement
+counters. On CUDA it nevertheless increased refinement time by 22.2% and wall
+time by 9.0%. Full-budget mixed refinement is therefore negative evidence and
+remains disabled by default.
+
+Iteration traces were bimodal: the four accepted lanes stopped between 305 and
+404 iterations, while all five rejected lanes reached the 900-iteration limit.
+The solver therefore exposes an independent FP32 candidate iteration budget;
+FP64 recovery keeps the full refinement budget and all original validation and
+bound gates. This is an ablation control, not a claimed optimization: an early
+handoff can make the FP64 recovery start worse, so only a paired CUDA result can
+justify a non-default cap. The clean medians, rejection counts, revision, and
+raw-file hashes are recorded in
+`exact_gpu_stl_polish_results_2026-07-22.csv`.
+
 ## Publication Gaps
 
 The implementation is now a credible exact-solver prototype, but it is not yet
@@ -291,10 +325,11 @@ a complete paper result. Remaining work is:
 4. Measure heterogeneous exact-refinement batching and verified mixed
    refinement by cohort size. FP32 candidate generation, FP64 primal/bound
    validation, rejection-reason accounting, and lane-local FP64 recovery are
-   implemented. Factor construction remains host-orchestrated, and preliminary
-   CPU runs reject several boundary-active FP32 candidates on primal feasibility;
-   the clean CUDA ablation must determine whether accepted lanes amortize the
-   recovery work before adding a multi-penalty portfolio or deeper panelization.
+   implemented. The first clean CUDA ablation shows that four accepted lanes do
+   not amortize five recoveries at a 900-iteration FP32 budget. Factor
+   construction remains host-orchestrated; a capped FP32 presolve still needs a
+   paired CUDA test before considering a multi-penalty portfolio or deeper
+   panelization.
 5. Decide whether the paper claims sampled-time exactness only or adds a separate
    exact segment-corridor formulation. Continuous validation alone is a safety
    gate, not completeness for all continuous-time collision-free trajectories.

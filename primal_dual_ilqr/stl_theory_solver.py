@@ -97,6 +97,7 @@ class TheorySolverConfig:
     child_admission_budget: int | None = None
     mixed_precision_probes: bool = False
     mixed_precision_polish: bool = False
+    mixed_precision_polish_iterations: int | None = None
     max_nodes: int = 10_000
     probe_iterations: int = 160
     certificate_warmup: int = 8
@@ -144,6 +145,7 @@ class TheorySolverConfig:
             self.frontier_wave_size,
             self.device_batch_size,
             self.child_admission_budget,
+            self.mixed_precision_polish_iterations,
         )
         if any(
             value is not None
@@ -153,13 +155,13 @@ class TheorySolverConfig:
             )
             for value in optional_integer_controls
         ):
-            raise TypeError("optional wave and batch controls must be integers")
+            raise TypeError("optional capacity and iteration controls must be integers")
         if self.page_size <= 0 or self.max_nodes <= 0 or self.probe_iterations <= 0:
             raise ValueError("page, node, and iteration limits must be positive")
         if any(
             value is not None and value <= 0 for value in optional_integer_controls
         ):
-            raise ValueError("optional wave and batch controls must be positive")
+            raise ValueError("optional capacity and iteration controls must be positive")
         if self.certificate_warmup <= 0 or self.certificate_frequency <= 0:
             raise ValueError("certificate check controls must be positive")
         if (
@@ -195,6 +197,26 @@ class TheorySolverConfig:
             raise TypeError("mixed_precision_probes must be boolean")
         if not isinstance(self.mixed_precision_polish, (bool, np.bool_)):
             raise TypeError("mixed_precision_polish must be boolean")
+        if (
+            self.mixed_precision_polish_iterations is not None
+            and self.mixed_precision_polish_iterations
+            > self.full_polish_iterations
+        ):
+            raise ValueError(
+                "mixed_precision_polish_iterations cannot exceed full polish limit"
+            )
+
+    @property
+    def full_polish_iterations(self) -> int:
+        return max(self.maps.polish_iterations, self.leaf_polish_iterations)
+
+    @property
+    def effective_mixed_precision_polish_iterations(self) -> int:
+        return (
+            self.full_polish_iterations
+            if self.mixed_precision_polish_iterations is None
+            else self.mixed_precision_polish_iterations
+        )
 
     @property
     def effective_frontier_wave_size(self) -> int:
@@ -690,10 +712,7 @@ class _ProbeRuntime:
             config.maps,
             eps_abs=strict_tolerance,
             eps_rel=strict_tolerance,
-            polish_iterations=max(
-                config.maps.polish_iterations,
-                config.leaf_polish_iterations,
-            ),
+            polish_iterations=config.full_polish_iterations,
         )
         self.probe_kernel = _cached_probe_kernel(
             config.maps,
@@ -712,6 +731,15 @@ class _ProbeRuntime:
         )
         self.polish_batch_kernel = _cached_heterogeneous_polish_kernel(
             self.polish_config
+        )
+        candidate_polish_config = replace(
+            self.polish_config,
+            polish_iterations=config.effective_mixed_precision_polish_iterations,
+        )
+        self.candidate_polish_batch_kernel = (
+            self.polish_batch_kernel
+            if candidate_polish_config == self.polish_config
+            else _cached_heterogeneous_polish_kernel(candidate_polish_config)
         )
         self.fp64_verifier_kernel = _cached_candidate_verifier_kernel(
             config.eps_infeas,
@@ -1742,7 +1770,7 @@ class _ProbeRuntime:
                 lambda *values: jnp.stack(values),
                 *candidate_states,
             )
-            polished32 = self.polish_batch_kernel(
+            polished32 = self.candidate_polish_batch_kernel(
                 self.candidate_base,
                 rows32,
                 metrics32,

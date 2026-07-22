@@ -14,6 +14,7 @@ def _record(*, backend: str, variant: str, repetition: int = 0) -> dict:
         "page_size": 16,
         "max_nodes": 64,
         "probe_iterations": 80,
+        "mixed_precision_polish_iterations": 240,
         "literal_events_per_round": 0 if variant == "no-strong-branch" else 1,
         "relaxation_completion_attempts": 0 if variant == "eager" else 64,
         "relaxation_completion_polish_attempts": 0 if variant == "eager" else 8,
@@ -152,6 +153,7 @@ def _write_study(root: Path, *, missing_variant: str | None = None) -> Path:
                         "page_size": 16,
                         "max_nodes": 64,
                         "probe_iterations": 80,
+                        "mixed_precision_polish_iterations": 240,
                     },
                 }
             )
@@ -426,6 +428,20 @@ def test_analysis_rejects_misconfigured_variant(tmp_path: Path):
     record_path.write_text(json.dumps(record) + "\n", encoding="utf-8")
 
     with pytest.raises(analysis.AnalysisError, match="still enables lazy"):
+        analysis.load_study(study)
+
+
+def test_analysis_rejects_mismatched_polish_cap(tmp_path: Path):
+    study = _write_study(tmp_path / "study")
+    record_path = next(study.glob("cells/cell-lazy-cpu/suite/records.jsonl"))
+    record = json.loads(record_path.read_text(encoding="utf-8"))
+    record["solver_config"]["mixed_precision_polish_iterations"] = 241
+    record_path.write_text(json.dumps(record) + "\n", encoding="utf-8")
+
+    with pytest.raises(
+        analysis.AnalysisError,
+        match="mixed_precision_polish_iterations",
+    ):
         analysis.load_study(study)
 
 

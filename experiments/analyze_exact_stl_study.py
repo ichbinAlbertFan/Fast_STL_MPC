@@ -189,9 +189,14 @@ def _validate_cell_record(
         "page_size": configuration.get("page_size"),
         "max_nodes": configuration.get("max_nodes"),
         "probe_iterations": configuration.get("probe_iterations"),
+        "mixed_precision_polish_iterations": configuration.get(
+            "mixed_precision_polish_iterations"
+        ),
     }
     for field, expected_value in expected_config.items():
-        if expected_value is not None and solver_config.get(field) != expected_value:
+        if field in configuration and (
+            field not in solver_config or solver_config.get(field) != expected_value
+        ):
             raise AnalysisError(
                 f"{cell_id} solver/config mismatch for {field}: "
                 f"record={solver_config.get(field)!r}, cell={expected_value!r}"

@@ -51,6 +51,7 @@ class BenchmarkJob:
     seed: int
     repetition_offset: int
     repetitions: int
+    mixed_precision_polish_iterations: int | None
     output_json: Path
     log_path: Path
     command: tuple[str, ...]
@@ -233,6 +234,10 @@ def _configuration_arguments(args: argparse.Namespace) -> tuple[str, ...]:
         ("--frontier-wave-size", args.frontier_wave_size),
         ("--device-batch-size", args.device_batch_size),
         ("--child-admission-budget", args.child_admission_budget),
+        (
+            "--mixed-precision-polish-iterations",
+            args.mixed_precision_polish_iterations,
+        ),
     )
     for option, value in optional_capacities:
         if value is not None:
@@ -303,6 +308,9 @@ def build_jobs(
                             seed=seed,
                             repetition_offset=repetition,
                             repetitions=1,
+                            mixed_precision_polish_iterations=(
+                                args.mixed_precision_polish_iterations
+                            ),
                             output_json=output,
                             log_path=log,
                             command=_job_command(
@@ -332,6 +340,9 @@ def build_jobs(
                             seed=seed,
                             repetition_offset=0,
                             repetitions=args.warm_repetitions,
+                            mixed_precision_polish_iterations=(
+                                args.mixed_precision_polish_iterations
+                            ),
                             output_json=output,
                             log_path=log,
                             command=_job_command(
@@ -408,6 +419,16 @@ def _validate_worker_payload(
             or int(record.get("seed", -1)) != job.seed
         ):
             raise ValueError("benchmark record configuration mismatch")
+        solver_config = record.get("solver_config")
+        if (
+            not isinstance(solver_config, Mapping)
+            or "mixed_precision_polish_iterations" not in solver_config
+            or solver_config.get("mixed_precision_polish_iterations")
+            != job.mixed_precision_polish_iterations
+        ):
+            raise ValueError(
+                "benchmark record mixed precision polish iteration mismatch"
+            )
         actual_repetitions.add(int(record.get("repetition", -1)))
         validated.append(record)
     if actual_repetitions != expected_repetitions:
@@ -516,6 +537,7 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
         action=argparse.BooleanOptionalAction,
         default=False,
     )
+    parser.add_argument("--mixed-precision-polish-iterations", type=int)
     parser.add_argument("--max-nodes", type=int, default=4096)
     parser.add_argument("--probe-iterations", type=int, default=120)
     parser.add_argument("--lookahead-groups", type=int, default=1)
@@ -561,9 +583,19 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
         args.frontier_wave_size,
         args.device_batch_size,
         args.child_admission_budget,
+        args.mixed_precision_polish_iterations,
     )
     if any(value is not None and value <= 0 for value in optional_capacities):
-        parser.error("optional wave, batch, and admission capacities must be positive")
+        parser.error("optional capacities and iteration limits must be positive")
+    if (
+        args.mixed_precision_polish_iterations is not None
+        and args.mixed_precision_polish_iterations
+        > max(args.polish_iterations, args.leaf_polish_iterations)
+    ):
+        parser.error(
+            "--mixed-precision-polish-iterations must not exceed the full "
+            "polish iteration budget"
+        )
     if any(value < 0 for value in nonnegative):
         parser.error("repetition and branching controls must be nonnegative")
     if args.cold_repetitions == 0 and args.warm_repetitions == 0:

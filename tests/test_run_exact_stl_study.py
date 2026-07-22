@@ -26,6 +26,7 @@ def _help_text() -> str:
             "--no-mixed-precision-probes",
             "--mixed-precision-polish",
             "--no-mixed-precision-polish",
+            "--mixed-precision-polish-iterations",
             "--max-nodes",
             "--probe-iterations",
             "--relaxation-completions",
@@ -200,6 +201,8 @@ def test_wave_and_batch_controls_reach_suite_command_and_cell_record(
         "5",
         "--mixed-precision-probes",
         "--mixed-precision-polish",
+        "--mixed-precision-polish-iterations",
+        "240",
     )
 
     cell = study.build_cells(args)[0]
@@ -209,21 +212,50 @@ def test_wave_and_batch_controls_reach_suite_command_and_cell_record(
     assert cell.configuration["child_admission_budget"] == 5
     assert cell.configuration["mixed_precision_probes"] is True
     assert cell.configuration["mixed_precision_polish"] is True
+    assert cell.configuration["mixed_precision_polish_iterations"] == 240
     assert cell.command[cell.command.index("--frontier-wave-size") + 1] == "12"
     assert cell.command[cell.command.index("--device-batch-size") + 1] == "64"
     assert cell.command[cell.command.index("--child-admission-budget") + 1] == "5"
     assert "--mixed-precision-probes" in cell.command
     assert "--mixed-precision-polish" in cell.command
+    assert (
+        cell.command[
+            cell.command.index("--mixed-precision-polish-iterations") + 1
+        ]
+        == "240"
+    )
 
     disabled = study.build_cells(_args(tmp_path / "disabled"))[0]
     assert disabled.configuration["mixed_precision_polish"] is False
+    assert disabled.configuration["mixed_precision_polish_iterations"] is None
     assert "--no-mixed-precision-polish" in disabled.command
+    assert "--mixed-precision-polish-iterations" not in disabled.command
 
 
-def test_suite_capability_check_requires_both_polish_flags():
-    help_text = _help_text().replace("--no-mixed-precision-polish", "")
+def test_study_rejects_polish_cap_above_full_budget(tmp_path: Path):
+    with pytest.raises(SystemExit):
+        _args(
+            tmp_path / "invalid-cap",
+            "--polish-iterations",
+            "100",
+            "--leaf-polish-iterations",
+            "120",
+            "--mixed-precision-polish-iterations",
+            "121",
+        )
 
-    with pytest.raises(RuntimeError, match="no-mixed-precision-polish"):
+
+@pytest.mark.parametrize(
+    "missing",
+    (
+        "--no-mixed-precision-polish",
+        "--mixed-precision-polish-iterations",
+    ),
+)
+def test_suite_capability_check_requires_polish_controls(missing: str):
+    help_text = _help_text().replace(missing, "")
+
+    with pytest.raises(RuntimeError, match=missing.removeprefix("--")):
         study._validate_suite_capabilities(help_text, ("lazy",))
 
 
@@ -298,9 +330,14 @@ def test_dry_run_writes_atomic_plan_without_launching_suites(
     assert manifest["schema_version"] == study.STUDY_SCHEMA_VERSION
     assert manifest["status"] == "dry_run"
     assert manifest["arguments"]["mixed_precision_polish"] is False
+    assert manifest["arguments"]["mixed_precision_polish_iterations"] is None
     assert manifest["cell_count"] == 4
     assert all(
         cell["configuration"]["mixed_precision_polish"] is False
+        for cell in manifest["cells"]
+    )
+    assert all(
+        cell["configuration"]["mixed_precision_polish_iterations"] is None
         for cell in manifest["cells"]
     )
     assert {cell["status"] for cell in manifest["cells"]} == {"planned"}
@@ -336,6 +373,7 @@ def test_completed_cell_validates_child_manifest_and_records_status(
             "page_size": 16,
             "mixed_precision_probes": False,
             "mixed_precision_polish": False,
+            "mixed_precision_polish_iterations": None,
             "max_nodes": 64,
             "probe_iterations": 80,
             "lookahead_groups": 1,

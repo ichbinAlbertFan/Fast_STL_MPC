@@ -31,6 +31,10 @@ from primal_dual_ilqr.stl_theory_solver import (
 )
 
 
+POLISH_ITERATIONS = 900
+LEAF_POLISH_ITERATIONS = 900
+
+
 def _finite_text(value: float, precision: int = 5) -> str:
     return f"{value:.{precision}g}" if np.isfinite(value) else "n/a"
 
@@ -447,6 +451,7 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
         action=argparse.BooleanOptionalAction,
         default=False,
     )
+    parser.add_argument("--mixed-precision-polish-iterations", type=int)
     parser.add_argument("--max-nodes", type=int, default=4096)
     parser.add_argument("--probe-iterations", type=int, default=120)
     parser.add_argument("--lookahead-groups", type=int, default=1)
@@ -475,7 +480,17 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
         type=Path,
         default=ROOT / "example_outputs" / "exact_stl_theory",
     )
-    return parser.parse_args(argv)
+    args = parser.parse_args(argv)
+    if (
+        args.mixed_precision_polish_iterations is not None
+        and args.mixed_precision_polish_iterations
+        > max(POLISH_ITERATIONS, LEAF_POLISH_ITERATIONS)
+    ):
+        parser.error(
+            "--mixed-precision-polish-iterations must not exceed the full "
+            "polish iteration budget"
+        )
+    return args
 
 
 def _filename_float(value: float) -> str:
@@ -502,6 +517,7 @@ def _output_stem(args: argparse.Namespace) -> str:
             ("fw", args.frontier_wave_size),
             ("db", args.device_batch_size),
             ("ca", args.child_admission_budget),
+            ("mi", args.mixed_precision_polish_iterations),
         )
         if value is not None
     )
@@ -516,9 +532,10 @@ def main() -> None:
         args.frontier_wave_size,
         args.device_batch_size,
         args.child_admission_budget,
+        args.mixed_precision_polish_iterations,
     )
     if any(value is not None and value <= 0 for value in optional_capacities):
-        raise ValueError("optional wave, batch, and admission capacities must be positive")
+        raise ValueError("optional capacities and iteration limits must be positive")
     if (
         args.lookahead_groups < 0
         or args.primal_heuristic_attempts < 0
@@ -546,7 +563,7 @@ def main() -> None:
         maps=MapsConfig(
             rho_ladder=(1.0,),
             max_iterations=args.probe_iterations,
-            polish_iterations=900,
+            polish_iterations=POLISH_ITERATIONS,
             eps_abs=1e-6,
             eps_rel=1e-6,
             original_tolerance=1e-5,
@@ -557,6 +574,9 @@ def main() -> None:
         child_admission_budget=args.child_admission_budget,
         mixed_precision_probes=args.mixed_precision_probes,
         mixed_precision_polish=args.mixed_precision_polish,
+        mixed_precision_polish_iterations=(
+            args.mixed_precision_polish_iterations
+        ),
         max_nodes=args.max_nodes,
         probe_iterations=args.probe_iterations,
         objective_tolerance=args.objective_tolerance,
@@ -570,7 +590,7 @@ def main() -> None:
             args.completion_max_unresolved_events
         ),
         use_violation_branching=args.violation_branching,
-        leaf_polish_iterations=900,
+        leaf_polish_iterations=LEAF_POLISH_ITERATIONS,
         require_continuous_obstacle_validation=not args.sampled_only,
     )
     result = solve_event_stl_miqp(base, task, config)
