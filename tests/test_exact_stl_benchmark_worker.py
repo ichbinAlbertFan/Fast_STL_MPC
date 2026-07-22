@@ -6,8 +6,11 @@ from types import SimpleNamespace
 import pytest
 
 from experiments.exact_stl_benchmark_worker import (
+    _anytime_trace_record,
+    _number_record,
     _result_record,
     _task_complexity_record,
+    parse_args,
 )
 
 
@@ -118,3 +121,91 @@ def test_result_record_exposes_synchronized_timing_breakdown():
         "validation_host": pytest.approx(0.007),
     }
     assert record["timing"]["breakdown_sum_seconds"] == pytest.approx(0.028)
+
+
+def test_anytime_trace_record_applies_offset_and_preserves_nonfinite_kind():
+    point = SimpleNamespace(
+        sequence=7,
+        event="wave_end",
+        incumbent_source=None,
+        elapsed_ms=12.5,
+        search_elapsed_ms=10.0,
+        frontier_wave=3,
+        nodes_processed=16,
+        frontier_size=8,
+        incumbent_updates=1,
+        objective=2.0,
+        lower_bound=float("-inf"),
+        relative_gap=float("inf"),
+        wave_page_nodes=8,
+        active_nodes=7,
+        deferred_children=5,
+        admission_budget=4,
+        next_admission_budget=2,
+        numerical_parked_delta=1,
+        numerical_parked_total=3,
+        fp64_recovery_delta=2,
+        fp64_recovery_total=9,
+        unresolved_count=3,
+        closed_count=6,
+    )
+    trace = SimpleNamespace(points=(point,), truncated=True, max_points=32)
+
+    record = _anytime_trace_record(trace, 5.0)
+
+    assert record is not None
+    assert record["schema_version"] == "exact-stl-anytime-trace-v1"
+    assert record["clock"] == "time.perf_counter"
+    assert record["elapsed_origin"] == "solve_event_stl_miqp_entry"
+    assert record["search_elapsed_origin"] == "post_setup_search_start"
+    assert record["time_unit"] == "milliseconds"
+    assert record["max_points"] == 32
+    assert record["truncated"] is True
+    serialized = record["points"][0]
+    assert serialized["sequence"] == 7
+    assert serialized["objective_upper_bound"] == {
+        "value": 7.0,
+        "kind": "finite",
+    }
+    assert serialized["raw_objective_lower_bound"] == {
+        "value": None,
+        "kind": "negative_infinity",
+    }
+    assert serialized["objective_lower_bound"]["kind"] == "negative_infinity"
+    assert serialized["relative_gap"]["kind"] == "positive_infinity"
+    assert serialized["numerical_parked_delta"] == 1
+    assert serialized["fp64_recovery_total"] == 9
+    assert _number_record(float("nan"))["kind"] == "nan"
+
+
+def test_worker_parses_opt_in_anytime_trace(tmp_path):
+    base_arguments = (
+        "--output-json",
+        str(tmp_path / "result.json"),
+        "--suite-id",
+        "suite",
+        "--job-id",
+        "job",
+        "--requested-backend",
+        "cpu",
+        "--timing-mode",
+        "warm",
+        "--scene",
+        "scene",
+    )
+    args = parse_args(
+        base_arguments
+        + (
+            "--record-anytime-trace",
+            "--anytime-trace-max-points",
+            "64",
+        )
+    )
+
+    assert args.record_anytime_trace is True
+    assert args.anytime_trace_max_points == 64
+    with pytest.raises(SystemExit):
+        parse_args(
+            base_arguments
+            + ("--anytime-trace-max-points", "3")
+        )

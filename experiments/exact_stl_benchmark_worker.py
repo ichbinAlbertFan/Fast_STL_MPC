@@ -26,6 +26,7 @@ if str(ROOT) not in sys.path:
 RECORD_SCHEMA_VERSION = "exact-stl-benchmark-record-v1"
 WORKER_OUTPUT_SCHEMA_VERSION = "exact-stl-benchmark-worker-v1"
 SUPPORTED_BACKENDS = ("cpu", "cuda")
+ANYTIME_TRACE_SCHEMA_VERSION = "exact-stl-anytime-trace-v1"
 
 
 class BackendMismatch(RuntimeError):
@@ -295,6 +296,8 @@ def _build_problem(args: argparse.Namespace, runtime: RuntimeModules):
         child_admission_budget=args.child_admission_budget,
         adaptive_child_admission=args.adaptive_child_admission,
         prepared_node_rows=args.prepared_node_rows,
+        record_anytime_trace=args.record_anytime_trace,
+        anytime_trace_max_points=args.anytime_trace_max_points,
         mixed_precision_probes=args.mixed_precision_probes,
         mixed_precision_polish=args.mixed_precision_polish,
         mixed_precision_polish_iterations=(
@@ -338,6 +341,80 @@ def _block_result(runtime: RuntimeModules, result: Any) -> None:
 
 def _full_bound(value: float, offset: float) -> float:
     return value + offset if math.isfinite(value) else value
+
+
+def _number_record(value: float) -> dict[str, float | str | None]:
+    value = float(value)
+    if math.isfinite(value):
+        return {"value": value, "kind": "finite"}
+    if math.isnan(value):
+        kind = "nan"
+    elif value > 0.0:
+        kind = "positive_infinity"
+    else:
+        kind = "negative_infinity"
+    return {"value": None, "kind": kind}
+
+
+def _anytime_trace_record(trace: Any, objective_offset: float) -> dict[str, Any] | None:
+    if trace is None:
+        return None
+    points = []
+    for point in trace.points:
+        raw_upper = float(point.objective)
+        raw_lower = float(point.lower_bound)
+        points.append(
+            {
+                "event": point.event,
+                "sequence": int(point.sequence),
+                "incumbent_source": point.incumbent_source,
+                "elapsed_ms": float(point.elapsed_ms),
+                "search_elapsed_ms": (
+                    None
+                    if point.search_elapsed_ms is None
+                    else float(point.search_elapsed_ms)
+                ),
+                "frontier_wave": int(point.frontier_wave),
+                "nodes_processed": int(point.nodes_processed),
+                "frontier_size": int(point.frontier_size),
+                "incumbent_updates": int(point.incumbent_updates),
+                "raw_objective_upper_bound": _number_record(raw_upper),
+                "raw_objective_lower_bound": _number_record(raw_lower),
+                "objective_upper_bound": _number_record(
+                    _full_bound(raw_upper, objective_offset)
+                ),
+                "objective_lower_bound": _number_record(
+                    _full_bound(raw_lower, objective_offset)
+                ),
+                "relative_gap": _number_record(float(point.relative_gap)),
+                "wave_page_nodes": int(point.wave_page_nodes),
+                "active_nodes": int(point.active_nodes),
+                "deferred_children": int(point.deferred_children),
+                "admission_budget": int(point.admission_budget),
+                "next_admission_budget": int(point.next_admission_budget),
+                "numerical_parked_delta": int(point.numerical_parked_delta),
+                "numerical_parked_total": int(point.numerical_parked_total),
+                "fp64_recovery_delta": int(point.fp64_recovery_delta),
+                "fp64_recovery_total": int(point.fp64_recovery_total),
+                "unresolved_count": int(point.unresolved_count),
+                "closed_count": int(point.closed_count),
+            }
+        )
+    return {
+        "schema_version": ANYTIME_TRACE_SCHEMA_VERSION,
+        "clock": "time.perf_counter",
+        "elapsed_origin": "solve_event_stl_miqp_entry",
+        "search_elapsed_origin": "post_setup_search_start",
+        "time_unit": "milliseconds",
+        "objective_semantics": (
+            "full_quadratic_tracking_objective_including_offset"
+        ),
+        "objective_offset": float(objective_offset),
+        "truncated": bool(trace.truncated),
+        "max_points": int(trace.max_points),
+        "point_count": len(points),
+        "points": points,
+    }
 
 
 def _result_record(
@@ -409,6 +486,10 @@ def _result_record(
         "relative_gap": float(result.relative_gap),
         "objective_semantics": "full_quadratic_tracking_objective_including_offset",
         "stats": asdict(result.stats),
+        "anytime_trace": _anytime_trace_record(
+            getattr(result, "anytime_trace", None),
+            objective_offset,
+        ),
         "validation": validation,
         "validation_accepted": bool(result.validation and result.validation.valid),
         "event_assignments": [asdict(item) for item in result.assignments],
@@ -521,6 +602,12 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
         default=True,
     )
     parser.add_argument(
+        "--record-anytime-trace",
+        action=argparse.BooleanOptionalAction,
+        default=False,
+    )
+    parser.add_argument("--anytime-trace-max-points", type=int, default=8192)
+    parser.add_argument(
         "--mixed-precision-probes",
         action=argparse.BooleanOptionalAction,
         default=False,
@@ -559,6 +646,7 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
         args.probe_iterations,
         args.polish_iterations,
         args.leaf_polish_iterations,
+        args.anytime_trace_max_points,
     )
     nonnegative = (
         args.repetition_offset,
@@ -571,6 +659,8 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
     )
     if any(value <= 0 for value in positive):
         parser.error("repetitions, horizon, capacities, and iterations must be positive")
+    if args.anytime_trace_max_points < 4:
+        parser.error("--anytime-trace-max-points must be at least four")
     optional_capacities = (
         args.frontier_wave_size,
         args.device_batch_size,

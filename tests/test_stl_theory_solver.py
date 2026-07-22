@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-from dataclasses import replace
+from dataclasses import fields, replace
 from itertools import product
 from types import SimpleNamespace
 
@@ -187,6 +187,7 @@ def test_solver_config_rejects_noninteger_capacity_controls(field):
     (
         "adaptive_child_admission",
         "prepared_node_rows",
+        "record_anytime_trace",
         "mixed_precision_probes",
         "mixed_precision_polish",
     ),
@@ -209,6 +210,17 @@ def test_mixed_precision_polish_budget_defaults_to_full_refinement_limit():
         replace(config, mixed_precision_polish_iterations=0)
     with pytest.raises(ValueError, match="cannot exceed full polish limit"):
         replace(config, mixed_precision_polish_iterations=801)
+
+
+def test_anytime_trace_capacity_is_bounded_and_requires_endpoint_slots():
+    config = TheorySolverConfig()
+
+    assert config.record_anytime_trace is False
+    assert config.anytime_trace_max_points == 8192
+    with pytest.raises(ValueError, match="at least four"):
+        replace(config, anytime_trace_max_points=3)
+    with pytest.raises(TypeError, match="must be integers"):
+        replace(config, anytime_trace_max_points=4.5)
 
 
 def test_mixed_precision_setup_failure_falls_back_to_fp64(monkeypatch):
@@ -1186,6 +1198,146 @@ def test_root_domain_conflict_is_counted():
     assert solved.stats.probe_device_ms == 0.0
     assert solved.stats.polish_refinement_ms == 0.0
     assert solved.stats.validation_host_ms == 0.0
+
+    traced = solve_event_stl_miqp(
+        make_base(controllable=True),
+        task,
+        replace(solver_config(), record_anytime_trace=True),
+    )
+    assert traced.anytime_trace is not None
+    assert [point.event for point in traced.anytime_trace.points] == [
+        "solve_start",
+        "solve_end",
+    ]
+    assert all(
+        point.search_elapsed_ms is None for point in traced.anytime_trace.points
+    )
+    assert traced.stats.first_valid_incumbent_ms is None
+    assert traced.stats.first_valid_incumbent_search_ms is None
+    assert traced.stats.first_valid_incumbent_nodes is None
+
+
+def test_anytime_trace_records_host_search_progress_without_changing_solution():
+    task = EventGraphTask(
+        name="anytime-host-trace",
+        horizon=1,
+        state_dim=4,
+        control_dim=2,
+        dt=1.0,
+        events=(),
+    )
+    config = replace(
+        solver_config(),
+        literal_probe_rounds=0,
+        primal_heuristic_attempts=0,
+        primal_heuristic_candidates=0,
+    )
+
+    without_trace = solve_event_stl_miqp(
+        make_base(controllable=True),
+        task,
+        config,
+    )
+    with_trace = solve_event_stl_miqp(
+        make_base(controllable=True),
+        task,
+        replace(config, record_anytime_trace=True),
+    )
+
+    assert with_trace.status == without_trace.status
+    assert with_trace.objective == pytest.approx(without_trace.objective)
+    assert with_trace.lower_bound == pytest.approx(without_trace.lower_bound)
+    assert with_trace.assignments == without_trace.assignments
+    assert with_trace.obstacle_assignments == without_trace.obstacle_assignments
+    trace_or_timing_fields = {
+        "setup_ms",
+        "search_host_ms",
+        "probe_device_ms",
+        "probe_metadata_transfer_ms",
+        "polish_refinement_ms",
+        "validation_host_ms",
+        "elapsed_ms",
+        "first_valid_incumbent_ms",
+        "first_valid_incumbent_search_ms",
+        "anytime_trace_points",
+        "anytime_trace_truncated",
+    }
+    for stats_field in fields(with_trace.stats):
+        if stats_field.name not in trace_or_timing_fields:
+            assert getattr(with_trace.stats, stats_field.name) == getattr(
+                without_trace.stats,
+                stats_field.name,
+            )
+    assert without_trace.anytime_trace is None
+    assert without_trace.stats.anytime_trace_points == 0
+    trace = with_trace.anytime_trace
+    assert trace is not None
+    assert trace.max_points == 8192
+    assert trace.truncated is False
+    assert trace.points[0].event == "solve_start"
+    assert trace.points[0].search_elapsed_ms is None
+    assert trace.points[1].event == "search_start"
+    assert trace.points[1].frontier_size == 1
+    assert trace.points[-1].event == "solve_end"
+    assert [point.sequence for point in trace.points] == list(
+        range(len(trace.points))
+    )
+    assert any(point.event == "wave_end" for point in trace.points)
+    assert any(point.event == "incumbent_update" for point in trace.points)
+    final = trace.points[-1]
+    assert final.objective == pytest.approx(with_trace.objective)
+    assert final.lower_bound == pytest.approx(with_trace.lower_bound)
+    assert final.relative_gap == pytest.approx(with_trace.relative_gap)
+    wave = next(point for point in trace.points if point.event == "wave_end")
+    assert wave.wave_page_nodes == 1
+    assert wave.active_nodes == 1
+    assert wave.admission_budget > 0
+    assert wave.next_admission_budget > 0
+    assert wave.numerical_parked_delta >= 0
+    assert wave.fp64_recovery_delta >= 0
+    wave_points = tuple(point for point in trace.points if point.event == "wave_end")
+    assert sum(point.numerical_parked_delta for point in wave_points) == (
+        with_trace.stats.numerical_nodes_parked
+    )
+    assert sum(point.fp64_recovery_delta for point in wave_points) == (
+        with_trace.stats.fp64_probe_recoveries
+    )
+    assert with_trace.stats.first_valid_incumbent_ms is not None
+    assert with_trace.stats.first_valid_incumbent_search_ms is not None
+    assert with_trace.stats.first_valid_incumbent_nodes == 1
+    assert with_trace.stats.anytime_trace_points == len(trace.points)
+
+
+def test_anytime_trace_truncation_preserves_start_and_final_endpoint():
+    task = EventGraphTask(
+        name="anytime-truncated",
+        horizon=1,
+        state_dim=4,
+        control_dim=2,
+        dt=1.0,
+        events=(),
+    )
+    solved = solve_event_stl_miqp(
+        make_base(controllable=True),
+        task,
+        replace(
+            solver_config(),
+            literal_probe_rounds=0,
+            primal_heuristic_attempts=0,
+            primal_heuristic_candidates=0,
+            record_anytime_trace=True,
+            anytime_trace_max_points=4,
+        ),
+    )
+
+    trace = solved.anytime_trace
+    assert trace is not None
+    assert len(trace.points) == 4
+    assert trace.points[0].event == "solve_start"
+    assert trace.points[-1].event == "solve_end"
+    assert trace.truncated is True
+    assert trace.points[-1].sequence >= len(trace.points)
+    assert solved.stats.anytime_trace_truncated is True
 
 
 def test_exact_solver_rejects_float32_base_qp():

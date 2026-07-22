@@ -102,6 +102,8 @@ class TheorySolverConfig:
     child_admission_budget: int | None = None
     adaptive_child_admission: bool = False
     prepared_node_rows: bool = True
+    record_anytime_trace: bool = False
+    anytime_trace_max_points: int = 8192
     mixed_precision_probes: bool = False
     mixed_precision_polish: bool = False
     mixed_precision_polish_iterations: int | None = None
@@ -141,6 +143,7 @@ class TheorySolverConfig:
             self.relaxation_completion_polish_attempts,
             self.relaxation_completion_max_unresolved_events,
             self.leaf_polish_iterations,
+            self.anytime_trace_max_points,
         )
         if any(
             isinstance(value, (bool, np.bool_))
@@ -165,6 +168,8 @@ class TheorySolverConfig:
             raise TypeError("optional capacity and iteration controls must be integers")
         if self.page_size <= 0 or self.max_nodes <= 0 or self.probe_iterations <= 0:
             raise ValueError("page, node, and iteration limits must be positive")
+        if self.anytime_trace_max_points < 4:
+            raise ValueError("anytime_trace_max_points must be at least four")
         if any(
             value is not None and value <= 0 for value in optional_integer_controls
         ):
@@ -208,6 +213,8 @@ class TheorySolverConfig:
             raise TypeError("prepared_node_rows must be boolean")
         if not isinstance(self.adaptive_child_admission, (bool, np.bool_)):
             raise TypeError("adaptive_child_admission must be boolean")
+        if not isinstance(self.record_anytime_trace, (bool, np.bool_)):
+            raise TypeError("record_anytime_trace must be boolean")
         if (
             self.mixed_precision_polish_iterations is not None
             and self.mixed_precision_polish_iterations
@@ -356,6 +363,46 @@ class TheorySolveStats:
     polish_refinement_ms: float
     validation_host_ms: float
     elapsed_ms: float
+    first_valid_incumbent_ms: float | None = None
+    first_valid_incumbent_search_ms: float | None = None
+    first_valid_incumbent_nodes: int | None = None
+    incumbent_updates: int = 0
+    anytime_trace_points: int = 0
+    anytime_trace_truncated: bool = False
+
+
+@dataclass(frozen=True)
+class TheoryAnytimePoint:
+    sequence: int
+    event: str
+    incumbent_source: str | None
+    elapsed_ms: float
+    search_elapsed_ms: float | None
+    frontier_wave: int
+    nodes_processed: int
+    frontier_size: int
+    incumbent_updates: int
+    objective: float
+    lower_bound: float
+    relative_gap: float
+    wave_page_nodes: int
+    active_nodes: int
+    deferred_children: int
+    admission_budget: int
+    next_admission_budget: int
+    numerical_parked_delta: int
+    numerical_parked_total: int
+    fp64_recovery_delta: int
+    fp64_recovery_total: int
+    unresolved_count: int
+    closed_count: int
+
+
+@dataclass(frozen=True)
+class TheoryAnytimeTrace:
+    points: tuple[TheoryAnytimePoint, ...]
+    truncated: bool
+    max_points: int
 
 
 @dataclass(frozen=True)
@@ -370,6 +417,7 @@ class TheorySolveResult:
     validation: TrajectoryValidation | None
     conflicts: tuple[TheoryConflict, ...]
     stats: TheorySolveStats
+    anytime_trace: TheoryAnytimeTrace | None = None
 
 
 @dataclass(frozen=True)
@@ -2614,6 +2662,136 @@ def _gap_closed(
     return -allowance <= gap <= allowance
 
 
+def _anytime_relative_gap(
+    objective: float,
+    lower_bound: float,
+    objective_offset: float,
+) -> float:
+    if np.isfinite(objective) and np.isfinite(lower_bound):
+        return max(0.0, objective - lower_bound) / max(
+            1.0,
+            abs(objective + objective_offset),
+        )
+    return np.inf
+
+
+def _anytime_partition_lower_bound(
+    frontier: list[tuple[float, int, _FrontierNode | _BranchBundle]],
+    unresolved: list[float],
+    closed_partition_bounds: list[float],
+    incumbent_objective: float,
+) -> float:
+    bounds = [priority for priority, _, _ in frontier]
+    bounds.extend(unresolved)
+    bounds.extend(closed_partition_bounds)
+    lower_bound = min(bounds) if bounds else np.inf
+    if np.isfinite(incumbent_objective):
+        lower_bound = min(lower_bound, incumbent_objective)
+    return float(lower_bound)
+
+
+class _AnytimeTraceRecorder:
+    def __init__(
+        self,
+        *,
+        enabled: bool,
+        max_points: int,
+        started: float,
+        objective_offset: float,
+    ) -> None:
+        self.enabled = enabled
+        self.max_points = max_points
+        self.started = started
+        self.objective_offset = objective_offset
+        self.points: list[TheoryAnytimePoint] = []
+        self.truncated = False
+        self.search_started: float | None = None
+        self.next_sequence = 0
+
+    def mark_search_started(self) -> None:
+        self.search_started = time.perf_counter()
+
+    def record(
+        self,
+        event: str,
+        *,
+        incumbent_source: str | None,
+        frontier_wave: int,
+        nodes_processed: int,
+        frontier_size: int,
+        incumbent_updates: int,
+        objective: float,
+        lower_bound: float,
+        relative_gap: float | None = None,
+        wave_page_nodes: int = 0,
+        active_nodes: int = 0,
+        deferred_children: int = 0,
+        admission_budget: int = 0,
+        next_admission_budget: int = 0,
+        numerical_parked_delta: int = 0,
+        numerical_parked_total: int = 0,
+        fp64_recovery_delta: int = 0,
+        fp64_recovery_total: int = 0,
+        unresolved_count: int = 0,
+        closed_count: int = 0,
+    ) -> None:
+        if not self.enabled:
+            return
+        now = time.perf_counter()
+        point = TheoryAnytimePoint(
+            sequence=self.next_sequence,
+            event=event,
+            incumbent_source=incumbent_source,
+            elapsed_ms=1e3 * (now - self.started),
+            search_elapsed_ms=(
+                None
+                if self.search_started is None
+                else 1e3 * (now - self.search_started)
+            ),
+            frontier_wave=frontier_wave,
+            nodes_processed=nodes_processed,
+            frontier_size=frontier_size,
+            incumbent_updates=incumbent_updates,
+            objective=float(objective),
+            lower_bound=float(lower_bound),
+            relative_gap=(
+                _anytime_relative_gap(
+                    objective,
+                    lower_bound,
+                    self.objective_offset,
+                )
+                if relative_gap is None
+                else float(relative_gap)
+            ),
+            wave_page_nodes=wave_page_nodes,
+            active_nodes=active_nodes,
+            deferred_children=deferred_children,
+            admission_budget=admission_budget,
+            next_admission_budget=next_admission_budget,
+            numerical_parked_delta=numerical_parked_delta,
+            numerical_parked_total=numerical_parked_total,
+            fp64_recovery_delta=fp64_recovery_delta,
+            fp64_recovery_total=fp64_recovery_total,
+            unresolved_count=unresolved_count,
+            closed_count=closed_count,
+        )
+        self.next_sequence += 1
+        if len(self.points) < self.max_points:
+            self.points.append(point)
+        else:
+            self.points[-1] = point
+            self.truncated = True
+
+    def finish(self) -> TheoryAnytimeTrace | None:
+        if not self.enabled:
+            return None
+        return TheoryAnytimeTrace(
+            tuple(self.points),
+            self.truncated,
+            self.max_points,
+        )
+
+
 _FARKAS_VERIFIER_VERSION = "bounded-box-farkas-fp64-v2"
 
 
@@ -3556,6 +3734,12 @@ def solve_event_stl_miqp(
     started = time.perf_counter()
     timings = _TimingAccumulator()
     config = TheorySolverConfig() if config is None else config
+    trace_recorder = _AnytimeTraceRecorder(
+        enabled=config.record_anytime_trace,
+        max_points=config.anytime_trace_max_points,
+        started=started,
+        objective_offset=config.objective_offset,
+    )
     validate_base_qp(base)
     base_arrays = (base.Q, base.q, base.R, base.r, base.M, base.A, base.B, base.c)
     if any(np.dtype(array.dtype) != np.dtype(np.float64) for array in base_arrays):
@@ -3630,7 +3814,23 @@ def solve_event_stl_miqp(
         ),
         "numerical_nodes_parked": 0,
         "numerical_nodes_with_valid_bounds": 0,
+        "first_valid_incumbent_ms": None,
+        "first_valid_incumbent_search_ms": None,
+        "first_valid_incumbent_nodes": None,
+        "incumbent_updates": 0,
+        "anytime_trace_points": 0,
+        "anytime_trace_truncated": False,
     }
+    trace_recorder.record(
+        "solve_start",
+        incumbent_source=None,
+        frontier_wave=0,
+        nodes_processed=0,
+        frontier_size=0,
+        incumbent_updates=0,
+        objective=np.inf,
+        lower_bound=-np.inf,
+    )
     conflicts: list[TheoryConflict] = []
     nogoods: list[tuple[tuple[int, int], ...]] = []
     model = build_event_domain_model(task, base=base)
@@ -3651,6 +3851,24 @@ def solve_event_stl_miqp(
         counters["logical_conflicts"] += 1
         elapsed_seconds = time.perf_counter() - started
         timings.setup_seconds = elapsed_seconds
+        trace_recorder.record(
+            "solve_end",
+            incumbent_source=None,
+            frontier_wave=0,
+            nodes_processed=0,
+            frontier_size=0,
+            incumbent_updates=0,
+            objective=np.inf,
+            lower_bound=np.inf,
+            relative_gap=0.0,
+        )
+        anytime_trace = trace_recorder.finish()
+        counters["anytime_trace_points"] = (
+            0 if anytime_trace is None else len(anytime_trace.points)
+        )
+        counters["anytime_trace_truncated"] = bool(
+            anytime_trace is not None and anytime_trace.truncated
+        )
         stats = TheorySolveStats(
             **counters,
             unresolved_leaves=0,
@@ -3668,6 +3886,7 @@ def solve_event_stl_miqp(
             None,
             (),
             stats,
+            anytime_trace,
         )
 
     basis = compile_witness_probe_basis(base, task)
@@ -3702,6 +3921,33 @@ def solve_event_stl_miqp(
     incumbent_validation: TrajectoryValidation | None = None
     unresolved: list[float] = []
     closed_partition_bounds: list[float] = []
+    current_trace_lower_bound = -np.inf
+
+    def record_incumbent_update(source: str) -> None:
+        counters["incumbent_updates"] += 1
+        if counters["first_valid_incumbent_nodes"] is None:
+            now = time.perf_counter()
+            counters["first_valid_incumbent_ms"] = 1e3 * (now - started)
+            if trace_recorder.search_started is not None:
+                counters["first_valid_incumbent_search_ms"] = 1e3 * (
+                    now - trace_recorder.search_started
+                )
+            counters["first_valid_incumbent_nodes"] = counters["nodes_processed"]
+        trace_recorder.record(
+            "incumbent_update",
+            incumbent_source=source,
+            frontier_wave=counters["frontier_waves"],
+            nodes_processed=counters["nodes_processed"],
+            frontier_size=len(frontier),
+            incumbent_updates=counters["incumbent_updates"],
+            objective=incumbent_objective,
+            lower_bound=current_trace_lower_bound,
+            deferred_children=deferred_children_open,
+            numerical_parked_total=counters["numerical_nodes_parked"],
+            fp64_recovery_total=counters["fp64_probe_recoveries"],
+            unresolved_count=len(unresolved),
+            closed_count=len(closed_partition_bounds),
+        )
     route_primal_seeds = _route_primal_seeds(
         base,
         task,
@@ -3714,6 +3960,20 @@ def solve_event_stl_miqp(
     runtime.synchronize_setup()
     _block_until_ready_tree(tuple(seed.rows for seed in route_primal_seeds))
     timings.setup_seconds = time.perf_counter() - started
+    trace_recorder.mark_search_started()
+    trace_recorder.record(
+        "search_start",
+        incumbent_source=None,
+        frontier_wave=0,
+        nodes_processed=0,
+        frontier_size=len(frontier),
+        incumbent_updates=0,
+        objective=np.inf,
+        lower_bound=-np.inf,
+        deferred_children=deferred_children_open,
+        admission_budget=child_admission_budget,
+        next_admission_budget=child_admission_budget,
+    )
 
     route_primal_seeds = tuple(
         seed
@@ -3823,12 +4083,21 @@ def solve_event_stl_miqp(
                 )
             )
             incumbent_validation = heuristic_validation
+            record_incumbent_update("route_heuristic")
             break
         del screened_routes, route_scores, ranked_routes
     route_primal_seeds = ()
 
     while frontier and counters["nodes_processed"] < config.max_nodes:
+        if config.record_anytime_trace:
+            current_trace_lower_bound = _anytime_partition_lower_bound(
+                frontier,
+                unresolved,
+                closed_partition_bounds,
+                incumbent_objective,
+            )
         parked_before_wave = counters["numerical_nodes_parked"]
+        recoveries_before_wave = counters["fp64_probe_recoveries"]
         counters["frontier_waves"] += 1
         counters["max_frontier_size"] = max(
             counters["max_frontier_size"],
@@ -4300,6 +4569,7 @@ def solve_event_stl_miqp(
                                 )
                             )
                             incumbent_validation = relaxation_candidate.validation
+                            record_incumbent_update("relaxation_completion")
                         allowance = _objective_allowance(
                             objective_upper,
                             config.objective_tolerance,
@@ -4439,6 +4709,7 @@ def solve_event_stl_miqp(
                         )
                     )
                     incumbent_validation = heuristic_validation
+                    record_incumbent_update("primal_heuristic")
                     break
             if leaf:
                 counters["leaf_attempts"] += 1
@@ -4502,6 +4773,7 @@ def solve_event_stl_miqp(
                             )
                         )
                         incumbent_validation = validation
+                        record_incumbent_update("leaf")
                 if (
                     validation is None
                     or not np.isfinite(objective_upper)
@@ -4623,6 +4895,39 @@ def solve_event_stl_miqp(
                 child_admission_budget,
             )
 
+        if config.record_anytime_trace:
+            wave_lower_bound = _anytime_partition_lower_bound(
+                frontier,
+                unresolved,
+                closed_partition_bounds,
+                incumbent_objective,
+            )
+            trace_recorder.record(
+                "wave_end",
+                incumbent_source=None,
+                frontier_wave=counters["frontier_waves"],
+                nodes_processed=counters["nodes_processed"],
+                frontier_size=len(frontier),
+                incumbent_updates=counters["incumbent_updates"],
+                objective=incumbent_objective,
+                lower_bound=wave_lower_bound,
+                wave_page_nodes=len(page),
+                active_nodes=len(active_nodes),
+                deferred_children=deferred_children_open,
+                admission_budget=wave_admission_budget,
+                next_admission_budget=child_admission_budget,
+                numerical_parked_delta=(
+                    counters["numerical_nodes_parked"] - parked_before_wave
+                ),
+                numerical_parked_total=counters["numerical_nodes_parked"],
+                fp64_recovery_delta=(
+                    counters["fp64_probe_recoveries"] - recoveries_before_wave
+                ),
+                fp64_recovery_total=counters["fp64_probe_recoveries"],
+                unresolved_count=len(unresolved),
+                closed_count=len(closed_partition_bounds),
+            )
+
     allowance = (
         _objective_allowance(
             incumbent_objective,
@@ -4685,6 +4990,31 @@ def solve_event_stl_miqp(
     else:
         relative_gap = np.inf
     _block_until_ready_tree(incumbent_result)
+    trace_recorder.record(
+        "solve_end",
+        incumbent_source=None,
+        frontier_wave=counters["frontier_waves"],
+        nodes_processed=counters["nodes_processed"],
+        frontier_size=len(frontier),
+        incumbent_updates=counters["incumbent_updates"],
+        objective=incumbent_objective,
+        lower_bound=global_lower_bound,
+        relative_gap=relative_gap,
+        deferred_children=deferred_children_open,
+        admission_budget=child_admission_budget,
+        next_admission_budget=child_admission_budget,
+        numerical_parked_total=counters["numerical_nodes_parked"],
+        fp64_recovery_total=counters["fp64_probe_recoveries"],
+        unresolved_count=len(unresolved),
+        closed_count=len(closed_partition_bounds),
+    )
+    anytime_trace = trace_recorder.finish()
+    counters["anytime_trace_points"] = (
+        0 if anytime_trace is None else len(anytime_trace.points)
+    )
+    counters["anytime_trace_truncated"] = bool(
+        anytime_trace is not None and anytime_trace.truncated
+    )
     elapsed_seconds = time.perf_counter() - started
     stats = TheorySolveStats(
         **counters,
@@ -4703,4 +5033,5 @@ def solve_event_stl_miqp(
         validation=incumbent_validation,
         conflicts=tuple(conflicts),
         stats=stats,
+        anytime_trace=anytime_trace,
     )
