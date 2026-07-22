@@ -84,6 +84,9 @@ class TheorySolveStatus(IntEnum):
 class TheorySolverConfig:
     maps: MapsConfig = field(default_factory=MapsConfig)
     page_size: int = 32
+    frontier_wave_size: int | None = None
+    device_batch_size: int | None = None
+    child_admission_budget: int | None = None
     max_nodes: int = 10_000
     probe_iterations: int = 160
     certificate_warmup: int = 8
@@ -127,8 +130,26 @@ class TheorySolverConfig:
             for value in integer_controls
         ):
             raise TypeError("solver iteration and capacity controls must be integers")
+        optional_integer_controls = (
+            self.frontier_wave_size,
+            self.device_batch_size,
+            self.child_admission_budget,
+        )
+        if any(
+            value is not None
+            and (
+                isinstance(value, (bool, np.bool_))
+                or not isinstance(value, (int, np.integer))
+            )
+            for value in optional_integer_controls
+        ):
+            raise TypeError("optional wave and batch controls must be integers")
         if self.page_size <= 0 or self.max_nodes <= 0 or self.probe_iterations <= 0:
             raise ValueError("page, node, and iteration limits must be positive")
+        if any(
+            value is not None and value <= 0 for value in optional_integer_controls
+        ):
+            raise ValueError("optional wave and batch controls must be positive")
         if self.certificate_warmup <= 0 or self.certificate_frequency <= 0:
             raise ValueError("certificate check controls must be positive")
         if (
@@ -160,6 +181,37 @@ class TheorySolverConfig:
             raise ValueError("objective_tolerance must be finite and positive")
         if not np.isfinite(self.objective_offset):
             raise ValueError("objective_offset must be finite")
+
+    @property
+    def effective_frontier_wave_size(self) -> int:
+        return (
+            self.page_size
+            if self.frontier_wave_size is None
+            else self.frontier_wave_size
+        )
+
+    @property
+    def effective_device_batch_size(self) -> int:
+        return (
+            self.page_size
+            if self.device_batch_size is None
+            else self.device_batch_size
+        )
+
+    @property
+    def effective_node_batch_size(self) -> int:
+        return min(
+            self.effective_frontier_wave_size,
+            self.effective_device_batch_size,
+        )
+
+    @property
+    def effective_child_admission_budget(self) -> int:
+        return (
+            self.effective_frontier_wave_size
+            if self.child_admission_budget is None
+            else self.child_admission_budget
+        )
 
 
 @dataclass(frozen=True)
@@ -219,6 +271,14 @@ class TheorySolveStats:
     probe_lanes: int
     padded_lanes: int
     materialization_replays: int
+    frontier_waves: int
+    max_frontier_size: int
+    max_wave_nodes: int
+    branch_bundles_created: int
+    deferred_child_admissions: int
+    max_deferred_children: int
+    numerical_nodes_parked: int
+    numerical_nodes_with_valid_bounds: int
     setup_ms: float
     search_host_ms: float
     probe_device_ms: float
@@ -248,6 +308,45 @@ class _FrontierNode:
     depth: int
     state: PartialAssignment
     inherited_lower_bound: float
+
+
+@dataclass(frozen=True)
+class _DeferredBranch:
+    probe: DomainProbe
+    inherited_lower_bound: float
+
+
+@dataclass(frozen=True)
+class _BranchBundle:
+    """Categorical child partitions awaiting controlled frontier admission."""
+
+    parent_node_id: int
+    child_depth: int
+    state: PartialAssignment
+    branches: tuple[_DeferredBranch, ...]
+
+    def __post_init__(self) -> None:
+        if not self.branches:
+            raise ValueError("a branch bundle requires at least one child")
+
+    @property
+    def inherited_lower_bound(self) -> float:
+        return self.branches[0].inherited_lower_bound
+
+    def admit_one(self) -> tuple[_DeferredBranch, _BranchBundle | None]:
+        branch = self.branches[0]
+        remaining = self.branches[1:]
+        continuation = (
+            _BranchBundle(
+                self.parent_node_id,
+                self.child_depth,
+                self.state,
+                remaining,
+            )
+            if remaining
+            else None
+        )
+        return branch, continuation
 
 
 @dataclass(frozen=True)
@@ -532,7 +631,7 @@ class _ProbeRuntime:
         if len(need_full) != len(rows):
             raise ValueError("need_full must match the probe row count")
         output: list[_ProbeEvaluation] = []
-        page_size = self.config.page_size
+        page_size = self.config.effective_node_batch_size
         for start in range(0, len(rows), page_size):
             page = list(rows[start:start + page_size])
             actual = len(page)
@@ -669,7 +768,7 @@ class _ProbeRuntime:
             ),
         )
         indexed: list[MapsResult | None] = [None] * len(candidates)
-        page_size = self.config.page_size
+        page_size = self.config.effective_device_batch_size
         for start in range(0, len(order), page_size):
             indices = order[start:start + page_size]
             actual = len(indices)
@@ -725,7 +824,7 @@ class _ProbeRuntime:
         if not rows:
             return ()
         output: list[_CertificateSummary] = []
-        page_size = self.config.page_size
+        page_size = self.config.effective_device_batch_size
         for start in range(0, len(rows), page_size):
             page = list(rows[start:start + page_size])
             actual = len(page)
@@ -907,7 +1006,44 @@ def _summary_is_certified_infeasible(summary: _CertificateSummary) -> bool:
 
 
 def _valid_lower_bound(evaluation: _ProbeEvaluation) -> float | None:
+    if (
+        evaluation.numerical_conflict
+        or evaluation.status not in (MapsStatus.QP_CONVERGED, MapsStatus.MAX_ITER)
+    ):
+        return None
     return evaluation.lower_bound
+
+
+def _valid_summary_lower_bound(summary: _CertificateSummary) -> float | None:
+    if (
+        summary.numerical_conflict
+        or summary.status not in (MapsStatus.QP_CONVERGED, MapsStatus.MAX_ITER)
+    ):
+        return None
+    return summary.lower_bound
+
+
+_NUMERICAL_PROBE_STATUSES = frozenset(
+    (
+        MapsStatus.MAX_ITER,
+        MapsStatus.UNKNOWN_NUMERICAL,
+        MapsStatus.INVALID_ENVELOPE,
+        MapsStatus.MODEL_INVALID,
+        MapsStatus.UNKNOWN_SCP,
+        MapsStatus.QP_INFEASIBLE,
+    )
+)
+
+
+def _is_unverified_numerical(evaluation: _ProbeEvaluation) -> bool:
+    if evaluation.numerical_conflict:
+        return True
+    if evaluation.status == MapsStatus.QP_CONVERGED:
+        return False
+    return not (
+        evaluation.status == MapsStatus.MAX_ITER
+        and _valid_lower_bound(evaluation) is not None
+    )
 
 
 def _objective_allowance(
@@ -1282,10 +1418,11 @@ def _filter_literal_domains(
                 return
             counters["literal_probes"] += len(records)
             summaries = runtime.solve_certificates(
-                tuple(record.compiled.rows for record in records)
+                tuple(record.compiled.rows for record in records),
             )
             for record, summary in zip(records, summaries):
-                if summary.lower_bound is not None:
+                summary_bound = _valid_summary_lower_bound(summary)
+                if summary_bound is not None:
                     key = (
                         record.parent_node_id,
                         record.event_index,
@@ -1294,7 +1431,7 @@ def _filter_literal_domains(
                     # Later literal rounds only shrink this child domain.
                     option_lower_bounds[key] = max(
                         option_lower_bounds.get(key, -np.inf),
-                        summary.lower_bound,
+                        summary_bound,
                     )
                     counters["strong_branch_bound_probes"] += 1
                 if not _summary_is_certified_infeasible(summary):
@@ -1390,8 +1527,6 @@ def _filter_literal_domains(
                             compiled,
                         )
                     )
-                    if len(records) == config.page_size:
-                        flush_records()
         flush_records()
 
         for parent_index, node in enumerate(nodes):
@@ -1870,6 +2005,14 @@ def solve_event_stl_miqp(
         "probe_lanes": 0,
         "padded_lanes": 0,
         "materialization_replays": 0,
+        "frontier_waves": 0,
+        "max_frontier_size": 1,
+        "max_wave_nodes": 0,
+        "branch_bundles_created": 0,
+        "deferred_child_admissions": 0,
+        "max_deferred_children": 0,
+        "numerical_nodes_parked": 0,
+        "numerical_nodes_with_valid_bounds": 0,
     }
     conflicts: list[TheoryConflict] = []
     nogoods: list[tuple[tuple[int, int], ...]] = []
@@ -1912,11 +2055,12 @@ def solve_event_stl_miqp(
 
     basis = compile_witness_probe_basis(base, task)
     runtime = _ProbeRuntime(base, task, basis, config, counters, timings)
-    frontier: list[tuple[float, int, _FrontierNode]] = []
+    frontier: list[tuple[float, int, _FrontierNode | _BranchBundle]] = []
     serial = 0
     root_node = _FrontierNode(0, 0, root.state, -np.inf)
     heappush(frontier, (-np.inf, serial, root_node))
     next_node_id = 1
+    deferred_children_open = 0
     incumbent_objective = np.inf
     incumbent_assignments: tuple[EventAssignment, ...] = ()
     incumbent_obstacle_assignments: tuple[ObstacleFaceAssignment, ...] = ()
@@ -2047,11 +2191,89 @@ def solve_event_stl_miqp(
     route_primal_seeds = ()
 
     while frontier and counters["nodes_processed"] < config.max_nodes:
+        counters["frontier_waves"] += 1
+        counters["max_frontier_size"] = max(
+            counters["max_frontier_size"],
+            len(frontier),
+        )
         page: list[_FrontierNode | None] = []
         remaining_capacity = config.max_nodes - counters["nodes_processed"]
-        while frontier and len(page) < min(config.page_size, remaining_capacity):
-            _, _, node = heappop(frontier)
-            page.append(node)
+        wave_capacity = min(
+            config.effective_frontier_wave_size,
+            remaining_capacity,
+        )
+        deferred_admission_attempts = 0
+        held_bundles: list[
+            tuple[float, int, _BranchBundle]
+        ] = []
+        while frontier and len(page) < wave_capacity:
+            priority, entry_serial, entry = heappop(frontier)
+            allowance = (
+                _objective_allowance(
+                    incumbent_objective,
+                    config.objective_tolerance,
+                    config.objective_offset,
+                )
+                if np.isfinite(incumbent_objective)
+                else 0.0
+            )
+            if (
+                np.isfinite(incumbent_objective)
+                and priority >= incumbent_objective - allowance
+            ):
+                partition_count = (
+                    len(entry.branches)
+                    if isinstance(entry, _BranchBundle)
+                    else 1
+                )
+                counters["bound_prunes"] += partition_count
+                closed_partition_bounds.append(priority)
+                if isinstance(entry, _BranchBundle):
+                    deferred_children_open -= len(entry.branches)
+                continue
+            if not isinstance(entry, _BranchBundle):
+                page.append(entry)
+                continue
+            if (
+                deferred_admission_attempts
+                >= config.effective_child_admission_budget
+            ):
+                held_bundles.append((priority, entry_serial, entry))
+                continue
+
+            branch, continuation = entry.admit_one()
+            deferred_admission_attempts += 1
+            deferred_children_open -= 1
+            counters["deferred_child_admissions"] += 1
+            if continuation is not None:
+                serial += 1
+                heappush(
+                    frontier,
+                    (continuation.inherited_lower_bound, serial, continuation),
+                )
+            propagation, unit_cuts, clause_conflict = _propagate_nogoods(
+                model,
+                entry.state,
+                nogoods,
+                branch.probe,
+            )
+            counters["nogood_unit_cuts"] += unit_cuts
+            counters["nogood_conflicts"] += int(clause_conflict)
+            if propagation.conflict:
+                counters["logical_conflicts"] += 1
+                continue
+            child = _FrontierNode(
+                next_node_id,
+                entry.child_depth,
+                propagation.state,
+                branch.inherited_lower_bound,
+            )
+            next_node_id += 1
+            counters["nodes_created"] += 1
+            page.append(child)
+        for held in held_bundles:
+            heappush(frontier, held)
+        counters["max_wave_nodes"] = max(counters["max_wave_nodes"], len(page))
 
         for page_index, node in enumerate(page):
             if node is None or not nogoods:
@@ -2171,6 +2393,12 @@ def solve_event_stl_miqp(
                 continue
 
             numerical_bound = _valid_lower_bound(evaluation)
+            expansion_evaluation = evaluation
+            if (
+                evaluation.status in _NUMERICAL_PROBE_STATUSES
+                and numerical_bound is not None
+            ):
+                counters["numerical_nodes_with_valid_bounds"] += 1
             node_lower_bound = node.inherited_lower_bound
             if numerical_bound is not None:
                 node_lower_bound = max(node_lower_bound, numerical_bound)
@@ -2239,6 +2467,8 @@ def solve_event_stl_miqp(
                         candidate_result,
                     )
                     candidate_result = polished_evaluation.probe.result
+                    if _is_unverified_numerical(expansion_evaluation):
+                        expansion_evaluation = polished_evaluation
                     polished_bound = _valid_lower_bound(polished_evaluation)
                     if polished_bound is not None:
                         node_lower_bound = max(node_lower_bound, polished_bound)
@@ -2530,22 +2760,17 @@ def solve_event_stl_miqp(
                         unresolved.append(node_lower_bound)
                 continue
 
+            if _is_unverified_numerical(expansion_evaluation):
+                counters["numerical_nodes_parked"] += 1
+                unresolved.append(node_lower_bound)
+                continue
+
+            deferred_branches: list[_DeferredBranch] = []
             for branch_probe in branch_domain(
                 model,
                 node.state,
                 branch_group,
             ):
-                propagation, unit_cuts, clause_conflict = _propagate_nogoods(
-                    model,
-                    node.state,
-                    nogoods,
-                    branch_probe,
-                )
-                counters["nogood_unit_cuts"] += unit_cuts
-                counters["nogood_conflicts"] += int(clause_conflict)
-                if propagation.conflict:
-                    counters["logical_conflicts"] += 1
-                    continue
                 option_index = branch_probe.keep_mask.bit_length() - 1
                 child_lower_bound = max(
                     node_lower_bound,
@@ -2568,18 +2793,37 @@ def solve_event_stl_miqp(
                     counters["strong_branch_bound_prunes"] += 1
                     closed_partition_bounds.append(child_lower_bound)
                     continue
-                child = _FrontierNode(
-                    next_node_id,
-                    node.depth + 1,
-                    propagation.state,
-                    child_lower_bound,
+                deferred_branches.append(
+                    _DeferredBranch(branch_probe, child_lower_bound)
                 )
-                next_node_id += 1
-                counters["nodes_created"] += 1
+
+            if deferred_branches:
+                ordered_branches = tuple(
+                    sorted(
+                        deferred_branches,
+                        key=lambda branch: (
+                            branch.inherited_lower_bound,
+                            branch.probe.event_index,
+                            branch.probe.keep_mask,
+                        ),
+                    )
+                )
+                bundle = _BranchBundle(
+                    node.node_id,
+                    node.depth + 1,
+                    node.state,
+                    ordered_branches,
+                )
+                counters["branch_bundles_created"] += 1
+                deferred_children_open += len(ordered_branches)
+                counters["max_deferred_children"] = max(
+                    counters["max_deferred_children"],
+                    deferred_children_open,
+                )
                 serial += 1
                 heappush(
                     frontier,
-                    (child.inherited_lower_bound, serial, child),
+                    (bundle.inherited_lower_bound, serial, bundle),
                 )
 
     allowance = (

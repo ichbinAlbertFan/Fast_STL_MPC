@@ -35,17 +35,27 @@ from primal_dual_ilqr.stl_event_graph import (
 from primal_dual_ilqr.stl_theory_solver import (
     TheorySolveStatus,
     TheorySolverConfig,
+    _BranchBundle,
+    _DeferredBranch,
     _FrontierNode,
+    _ProbeEvaluation,
     _ProbeRuntime,
     _cached_route_screen_kernel,
     _complete_satisfied_state,
     _farkas_core_nogood,
     _gap_closed,
+    _is_unverified_numerical,
     _propagate_nogoods,
     _strong_branch_choice,
+    _valid_lower_bound,
     solve_event_stl_miqp,
 )
-from primal_dual_ilqr.stl_theory import build_event_domain_model, root_assignment
+from primal_dual_ilqr.stl_theory import (
+    DomainProbe,
+    PartialAssignment,
+    build_event_domain_model,
+    root_assignment,
+)
 
 
 jax.config.update("jax_enable_x64", True)
@@ -145,6 +155,9 @@ def solver_config() -> TheorySolverConfig:
     "field",
     (
         "page_size",
+        "frontier_wave_size",
+        "device_batch_size",
+        "child_admission_budget",
         "max_nodes",
         "probe_iterations",
         "literal_probe_rounds",
@@ -159,6 +172,75 @@ def solver_config() -> TheorySolverConfig:
 def test_solver_config_rejects_noninteger_capacity_controls(field):
     with pytest.raises(TypeError, match="must be integers"):
         replace(TheorySolverConfig(), **{field: 1.5})
+
+
+def test_legacy_page_size_provides_all_batch_control_defaults():
+    config = TheorySolverConfig(page_size=7)
+
+    assert config.effective_frontier_wave_size == 7
+    assert config.effective_device_batch_size == 7
+    assert config.effective_node_batch_size == 7
+    assert config.effective_child_admission_budget == 7
+
+
+def test_wave_device_and_child_budgets_are_independent():
+    config = TheorySolverConfig(
+        page_size=5,
+        frontier_wave_size=12,
+        device_batch_size=64,
+        child_admission_budget=3,
+    )
+
+    assert config.effective_frontier_wave_size == 12
+    assert config.effective_device_batch_size == 64
+    assert config.effective_node_batch_size == 12
+    assert config.effective_child_admission_budget == 3
+
+
+@pytest.mark.parametrize(
+    ("status", "lower_bound", "numerical_conflict", "must_park"),
+    (
+        (MapsStatus.QP_CONVERGED, None, False, False),
+        (MapsStatus.MAX_ITER, -2.0, False, False),
+        (MapsStatus.MAX_ITER, None, False, True),
+        (MapsStatus.UNKNOWN_NUMERICAL, -3.0, False, True),
+        (MapsStatus.QP_CONVERGED, -4.0, True, True),
+    ),
+)
+def test_numerical_backpressure_requires_a_trusted_expansion_status(
+    status,
+    lower_bound,
+    numerical_conflict,
+    must_park,
+):
+    evaluation = _ProbeEvaluation(
+        probe=None,
+        status=status,
+        certified=False,
+        numerical_conflict=numerical_conflict,
+        lower_bound=lower_bound,
+    )
+
+    assert _is_unverified_numerical(evaluation) is must_park
+    if must_park and status != MapsStatus.MAX_ITER:
+        assert _valid_lower_bound(evaluation) is None
+
+
+def test_branch_bundle_preserves_all_options_and_minimum_safe_bound():
+    state = PartialAssignment((0b111,))
+    branches = tuple(
+        _DeferredBranch(DomainProbe(0, 1 << option), bound)
+        for option, bound in ((1, -2.0), (2, 0.5), (0, 3.0))
+    )
+    bundle = _BranchBundle(7, 2, state, branches)
+    admitted = []
+
+    while bundle is not None:
+        admitted_branch, bundle = bundle.admit_one()
+        admitted.append(admitted_branch)
+
+    assert [branch.probe.keep_mask for branch in admitted] == [2, 4, 1]
+    assert admitted[0].inherited_lower_bound == -2.0
 
 
 def test_runtime_reuses_jitted_callables_across_warm_solver_invocations():
@@ -490,7 +572,9 @@ def test_partial_completion_without_closed_gap_still_partitions_all_children():
     assert solved.trajectory is not None
     assert solved.stats.relaxation_completion_successes == 1
     assert solved.stats.relaxation_completion_closures == 0
-    assert solved.stats.nodes_created == 3
+    assert solved.stats.nodes_created == 1
+    assert solved.stats.branch_bundles_created == 1
+    assert solved.stats.max_deferred_children == 2
 
 
 def test_event_fixed_relaxation_is_polished_before_lazy_obstacle_closure():
@@ -589,9 +673,11 @@ def test_violation_guidance_changes_only_the_complete_branch_partition():
 
     assert guided.status == TheorySolveStatus.NODE_LIMIT
     assert guided.stats.violation_branch_choices == 1
-    assert guided.stats.nodes_created == 3
+    assert guided.stats.nodes_created == 1
+    assert guided.stats.max_deferred_children == 2
     assert default.stats.violation_branch_choices == 0
-    assert default.stats.nodes_created == 4
+    assert default.stats.nodes_created == 1
+    assert default.stats.max_deferred_children == 3
 
 
 def test_satisfied_completion_respects_learned_multiliteral_nogood():
@@ -927,7 +1013,7 @@ def test_materialization_replay_uses_replay_certificate_metadata():
     rows = compile_witness_probe_basis(base, task).mandatory_rows
     runtime = object.__new__(_ProbeRuntime)
     runtime.base = base
-    runtime.config = SimpleNamespace(page_size=1)
+    runtime.config = SimpleNamespace(effective_node_batch_size=1)
     runtime.metric = None
     runtime.factor = SimpleNamespace(rho=1.0)
     runtime.dual_factor = None
