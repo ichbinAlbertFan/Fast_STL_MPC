@@ -294,6 +294,7 @@ def _build_problem(args: argparse.Namespace, runtime: RuntimeModules):
         device_batch_size=args.device_batch_size,
         child_admission_budget=args.child_admission_budget,
         mixed_precision_probes=args.mixed_precision_probes,
+        mixed_precision_polish=args.mixed_precision_polish,
         max_nodes=args.max_nodes,
         probe_iterations=args.probe_iterations,
         objective_tolerance=args.objective_tolerance,
@@ -506,6 +507,11 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
     parser.add_argument("--child-admission-budget", type=int)
     parser.add_argument(
         "--mixed-precision-probes",
+        action=argparse.BooleanOptionalAction,
+        default=False,
+    )
+    parser.add_argument(
+        "--mixed-precision-polish",
         action=argparse.BooleanOptionalAction,
         default=False,
     )

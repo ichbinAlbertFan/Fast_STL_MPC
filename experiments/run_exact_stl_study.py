@@ -233,6 +233,7 @@ def _cell_configuration(
         "device_batch_size": args.device_batch_size,
         "child_admission_budget": args.child_admission_budget,
         "mixed_precision_probes": args.mixed_precision_probes,
+        "mixed_precision_polish": args.mixed_precision_polish,
         "max_nodes": max_nodes,
         "probe_iterations": probe_iterations,
         "backends": list(_ordered(args.backends, BACKENDS)),
@@ -306,6 +307,11 @@ def _suite_command(
             "--mixed-precision-probes"
             if configuration["mixed_precision_probes"]
             else "--no-mixed-precision-probes"
+        ),
+        (
+            "--mixed-precision-polish"
+            if configuration["mixed_precision_polish"]
+            else "--no-mixed-precision-polish"
         ),
     )
     optional_capacities = (
@@ -414,6 +420,8 @@ def _validate_suite_capabilities(
         "--device-batch-size",
         "--child-admission-budget",
         "--mixed-precision-probes",
+        "--mixed-precision-polish",
+        "--no-mixed-precision-polish",
         "--max-nodes",
         "--probe-iterations",
     )
@@ -511,6 +519,7 @@ def _validate_suite_manifest(
         "device_batch_size": configuration["device_batch_size"],
         "child_admission_budget": configuration["child_admission_budget"],
         "mixed_precision_probes": configuration["mixed_precision_probes"],
+        "mixed_precision_polish": configuration["mixed_precision_polish"],
         "max_nodes": configuration["max_nodes"],
         "probe_iterations": configuration["probe_iterations"],
         "lookahead_groups": configuration["lookahead_groups"],
@@ -632,6 +641,11 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
     parser.add_argument("--child-admission-budget", type=int)
     parser.add_argument(
         "--mixed-precision-probes",
+        action=argparse.BooleanOptionalAction,
+        default=False,
+    )
+    parser.add_argument(
+        "--mixed-precision-polish",
         action=argparse.BooleanOptionalAction,
         default=False,
     )

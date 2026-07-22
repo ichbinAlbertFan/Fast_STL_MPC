@@ -176,9 +176,13 @@ def test_solver_config_rejects_noninteger_capacity_controls(field):
         replace(TheorySolverConfig(), **{field: 1.5})
 
 
-def test_solver_config_rejects_nonboolean_mixed_precision_control():
-    with pytest.raises(TypeError, match="mixed_precision_probes"):
-        replace(TheorySolverConfig(), mixed_precision_probes=1)
+@pytest.mark.parametrize(
+    "field",
+    ("mixed_precision_probes", "mixed_precision_polish"),
+)
+def test_solver_config_rejects_nonboolean_mixed_precision_control(field):
+    with pytest.raises(TypeError, match=field):
+        replace(TheorySolverConfig(), **{field: 1})
 
 
 def test_mixed_precision_setup_failure_falls_back_to_fp64(monkeypatch):
@@ -315,7 +319,28 @@ def test_runtime_reuses_jitted_callables_across_warm_solver_invocations():
     ) is _cached_route_screen_kernel(solver_config().maps)
 
 
-def test_heterogeneous_polish_batch_matches_serial_exact_refinement():
+def _polish_counters() -> dict[str, int]:
+    return {
+        "probe_batches": 0,
+        "probe_lanes": 0,
+        "padded_lanes": 0,
+        "materialization_replays": 0,
+        "probe_metadata_transfers": 0,
+        "exact_polish_batches": 0,
+        "exact_polish_lanes": 0,
+        "fp32_polish_batches": 0,
+        "fp32_polish_lanes": 0,
+        "fp32_polish_accepted_lanes": 0,
+        "fp32_polish_factor_failures": 0,
+        "fp32_polish_numerical_rejections": 0,
+        "fp32_polish_primal_rejections": 0,
+        "fp32_polish_bound_rejections": 0,
+        "fp64_polish_recovery_batches": 0,
+        "fp64_polish_recoveries": 0,
+    }
+
+
+def _heterogeneous_polish_problem():
     horizon = 2
     base = make_double_integrator_base(
         horizon,
@@ -339,16 +364,6 @@ def test_heterogeneous_polish_batch_matches_serial_exact_refinement():
         ),
     )
     basis = compile_witness_probe_basis(base, task)
-    counters = {
-        "probe_batches": 0,
-        "probe_lanes": 0,
-        "padded_lanes": 0,
-        "materialization_replays": 0,
-        "probe_metadata_transfers": 0,
-        "exact_polish_batches": 0,
-        "exact_polish_lanes": 0,
-    }
-    runtime = _ProbeRuntime(base, task, basis, solver_config(), counters)
     rows = tuple(
         compile_witness_probe(
             task,
@@ -360,6 +375,13 @@ def test_heterogeneous_polish_batch_matches_serial_exact_refinement():
         for witness in (1, 2)
     )
     assert not np.array_equal(np.asarray(rows[0].C), np.asarray(rows[1].C))
+    return base, task, basis, rows
+
+
+def test_heterogeneous_polish_batch_matches_serial_exact_refinement():
+    base, task, basis, rows = _heterogeneous_polish_problem()
+    counters = _polish_counters()
+    runtime = _ProbeRuntime(base, task, basis, solver_config(), counters)
     probed = runtime.solve(rows)
     warm_starts = tuple(evaluation.probe.result for evaluation in probed)
 
@@ -380,6 +402,229 @@ def test_heterogeneous_polish_batch_matches_serial_exact_refinement():
     )
     assert counters["exact_polish_batches"] == 3
     assert counters["exact_polish_lanes"] == 4
+
+
+def test_mixed_polish_batch_is_fp64_validated_and_preserves_lane_order(
+    monkeypatch,
+):
+    base, task, basis, rows = _heterogeneous_polish_problem()
+    fp64_runtime = _ProbeRuntime(
+        base,
+        task,
+        basis,
+        solver_config(),
+        _polish_counters(),
+    )
+    warm_starts = tuple(
+        evaluation.probe.result for evaluation in fp64_runtime.solve(rows)
+    )
+    fp64_results = fp64_runtime.polish_batch(rows, warm_starts)
+    counters = _polish_counters()
+    mixed_config = replace(solver_config(), mixed_precision_polish=True)
+    mixed_runtime = _ProbeRuntime(
+        base,
+        task,
+        basis,
+        mixed_config,
+        counters,
+    )
+    original_validate = theory_solver_module.validate_qp_result
+    validation_dtypes = []
+    bound_verification_dtypes = []
+
+    def record_validation(base, rows, result, **kwargs):
+        validation_dtypes.append(
+            (
+                np.dtype(base.Q.dtype),
+                np.dtype(rows.C.dtype),
+                np.dtype(result.x.dtype),
+            )
+        )
+        return original_validate(base, rows, result, **kwargs)
+
+    original_bound_verifier = mixed_runtime.fp64_verifier_kernel
+
+    def record_bound_verification(base, rows, dual, *args):
+        bound_verification_dtypes.append(
+            (np.dtype(base.Q.dtype), np.dtype(rows.C.dtype), np.dtype(dual.dtype))
+        )
+        return original_bound_verifier(base, rows, dual, *args)
+
+    monkeypatch.setattr(
+        theory_solver_module,
+        "validate_qp_result",
+        record_validation,
+    )
+    mixed_runtime.fp64_verifier_kernel = record_bound_verification
+
+    mixed_results = mixed_runtime.polish_batch(rows, warm_starts)
+
+    fp64_objectives = np.asarray(
+        [float(evaluation.probe.result.objective) for evaluation in fp64_results]
+    )
+    mixed_objectives = np.asarray(
+        [float(evaluation.probe.result.objective) for evaluation in mixed_results]
+    )
+    np.testing.assert_allclose(
+        mixed_objectives,
+        fp64_objectives,
+        atol=2e-4,
+        rtol=2e-4,
+    )
+    for row, evaluation in zip(rows, mixed_results):
+        result = evaluation.probe.result
+        assert MapsStatus(int(np.asarray(result.status))) == MapsStatus.VALIDATED_FEASIBLE
+        assert validate_qp_result(
+            base,
+            row,
+            result,
+            tolerance=mixed_runtime.config.maps.original_tolerance,
+        ).valid
+        assert evaluation.lower_bound is not None
+        objective = float(result.objective)
+        allowance = mixed_config.objective_tolerance * max(1.0, abs(objective))
+        assert evaluation.lower_bound <= objective + allowance
+        for value in (result.x, result.u, result.w, result.y, result.objective):
+            assert np.dtype(value.dtype) == np.dtype(np.float64)
+    assert counters["fp32_polish_batches"] == 1
+    assert counters["fp32_polish_lanes"] == 2
+    assert counters["fp32_polish_accepted_lanes"] == 2
+    assert counters["fp32_polish_factor_failures"] == 0
+    assert counters["fp32_polish_numerical_rejections"] == 0
+    assert counters["fp32_polish_primal_rejections"] == 0
+    assert counters["fp32_polish_bound_rejections"] == 0
+    assert counters["fp64_polish_recovery_batches"] == 0
+    assert counters["fp64_polish_recoveries"] == 0
+    fp64_dtypes = (np.dtype(np.float64),) * 3
+    assert validation_dtypes == [fp64_dtypes] * len(rows)
+    assert bound_verification_dtypes == [fp64_dtypes]
+
+
+@pytest.mark.parametrize("failed_lanes", (1, 2))
+def test_mixed_polish_factor_failures_recover_only_failed_lanes_in_fp64(
+    monkeypatch,
+    failed_lanes,
+):
+    base, task, basis, rows = _heterogeneous_polish_problem()
+    reference_runtime = _ProbeRuntime(
+        base,
+        task,
+        basis,
+        solver_config(),
+        _polish_counters(),
+    )
+    warm_starts = tuple(
+        evaluation.probe.result for evaluation in reference_runtime.solve(rows)
+    )
+    reference = reference_runtime.polish_batch(rows, warm_starts)
+    counters = _polish_counters()
+    mixed_runtime = _ProbeRuntime(
+        base,
+        task,
+        basis,
+        replace(solver_config(), mixed_precision_polish=True),
+        counters,
+    )
+    original = theory_solver_module.build_metric_factor
+    fp32_attempts = []
+
+    def fail_fp32(base, metric, rho, **kwargs):
+        if np.dtype(base.Q.dtype) == np.dtype(np.float32):
+            fp32_attempts.append(np.dtype(base.Q.dtype))
+            if len(fp32_attempts) <= failed_lanes:
+                raise NumericalFactorError("forced FP32 polish factor failure")
+        return original(base, metric, rho, **kwargs)
+
+    monkeypatch.setattr(theory_solver_module, "build_metric_factor", fail_fp32)
+
+    recovered = mixed_runtime.polish_batch(rows, warm_starts)
+
+    assert fp32_attempts == [np.dtype(np.float32)] * len(rows)
+    np.testing.assert_allclose(
+        [float(evaluation.probe.result.objective) for evaluation in recovered],
+        [float(evaluation.probe.result.objective) for evaluation in reference],
+        atol=1e-10,
+        rtol=0.0,
+    )
+    assert [evaluation.status for evaluation in recovered] == [
+        evaluation.status for evaluation in reference
+    ]
+    accepted_lanes = len(rows) - failed_lanes
+    assert counters["fp32_polish_batches"] == int(accepted_lanes > 0)
+    assert counters["fp32_polish_lanes"] == accepted_lanes
+    assert counters["fp32_polish_accepted_lanes"] == accepted_lanes
+    assert counters["fp32_polish_factor_failures"] == failed_lanes
+    assert counters["fp64_polish_recovery_batches"] == 1
+    assert counters["fp64_polish_recoveries"] == failed_lanes
+    assert counters["exact_polish_batches"] == 1 + int(accepted_lanes > 0)
+    assert counters["exact_polish_lanes"] == len(rows)
+    result_statuses = [
+        MapsStatus(int(np.asarray(evaluation.probe.result.status)))
+        for evaluation in recovered
+    ]
+    assert result_statuses[:failed_lanes] == [
+        MapsStatus.QP_CONVERGED
+    ] * failed_lanes
+    assert result_statuses[failed_lanes:] == [
+        MapsStatus.VALIDATED_FEASIBLE
+    ] * accepted_lanes
+
+
+def test_mixed_polish_primal_rejection_reuses_finite_candidate_for_recovery(
+    monkeypatch,
+):
+    base, task, basis, rows = _heterogeneous_polish_problem()
+    warm_runtime = _ProbeRuntime(
+        base,
+        task,
+        basis,
+        solver_config(),
+        _polish_counters(),
+    )
+    warm_starts = tuple(
+        evaluation.probe.result for evaluation in warm_runtime.solve(rows)
+    )
+    counters = _polish_counters()
+    runtime = _ProbeRuntime(
+        base,
+        task,
+        basis,
+        replace(solver_config(), mixed_precision_polish=True),
+        counters,
+    )
+    original_validate = theory_solver_module.validate_qp_result
+    validation_calls = 0
+
+    def reject_first_candidate(*args, **kwargs):
+        nonlocal validation_calls
+        validation = original_validate(*args, **kwargs)
+        validation_calls += 1
+        return validation._replace(valid=False) if validation_calls == 1 else validation
+
+    recovery_calls = []
+    original_recovery = runtime._polish_batch_fp64
+
+    def record_recovery(recovery_rows, recovery_warm_starts, primal_only):
+        recovery_calls.append((recovery_warm_starts, primal_only))
+        return original_recovery(recovery_rows, recovery_warm_starts, primal_only)
+
+    monkeypatch.setattr(
+        theory_solver_module,
+        "validate_qp_result",
+        reject_first_candidate,
+    )
+    monkeypatch.setattr(runtime, "_polish_batch_fp64", record_recovery)
+
+    results = runtime.polish_batch(rows, warm_starts)
+
+    assert len(results) == len(rows)
+    assert len(recovery_calls) == 1
+    recovered_warm_starts, recovered_primal_only = recovery_calls[0]
+    assert len(recovered_warm_starts) == 1
+    assert recovered_warm_starts[0] is not warm_starts[0]
+    assert recovered_primal_only == (False,)
+    assert counters["fp32_polish_primal_rejections"] == 1
+    assert counters["fp64_polish_recoveries"] == 1
 
 
 def test_gap_tolerance_uses_full_objective_offset():
@@ -658,6 +903,7 @@ def test_exact_event_solver_matches_exhaustive_qp_reference():
         replace(
             solver_config(),
             mixed_precision_probes=True,
+            mixed_precision_polish=True,
             frontier_wave_size=2,
             device_batch_size=2,
             child_admission_budget=1,
@@ -677,6 +923,7 @@ def test_exact_event_solver_matches_exhaustive_qp_reference():
     )
     assert mixed_precision.stats.fp32_candidate_batches > 0
     assert mixed_precision.stats.fp32_candidate_lanes > 0
+    assert mixed_precision.stats.fp32_polish_lanes > 0
     assert (
         mixed_precision.stats.fp64_bound_verifications
         == mixed_precision.stats.fp32_candidate_lanes

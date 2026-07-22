@@ -442,6 +442,11 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
         action=argparse.BooleanOptionalAction,
         default=False,
     )
+    parser.add_argument(
+        "--mixed-precision-polish",
+        action=argparse.BooleanOptionalAction,
+        default=False,
+    )
     parser.add_argument("--max-nodes", type=int, default=4096)
     parser.add_argument("--probe-iterations", type=int, default=120)
     parser.add_argument("--lookahead-groups", type=int, default=1)
@@ -475,6 +480,32 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
 
 def _filename_float(value: float) -> str:
     return format(value, ".4g").replace("-", "m").replace("+", "p").replace(".", "p")
+
+
+def _output_stem(args: argparse.Namespace) -> str:
+    validation_mode = "sampled_gate" if args.sampled_only else "continuous_gate"
+    stem = (
+        f"{args.scene}_T{args.T}_seed{args.seed}_{validation_mode}"
+        f"_p{args.page_size}_n{args.max_nodes}_i{args.probe_iterations}"
+        f"_h{args.primal_heuristic_attempts}_c{args.primal_heuristic_candidates}"
+        f"_sb{args.lookahead_groups}_tol{_filename_float(args.objective_tolerance)}"
+        f"_rc{args.relaxation_completions}"
+        f"_rp{args.completion_polishes}"
+        f"_ru{args.completion_max_unresolved_events}"
+        f"_vb{int(args.violation_branching)}"
+        f"_mp{int(args.mixed_precision_probes)}"
+        f"_mr{int(args.mixed_precision_polish)}"
+    )
+    optional_stem = "".join(
+        f"_{label}{value}"
+        for label, value in (
+            ("fw", args.frontier_wave_size),
+            ("db", args.device_batch_size),
+            ("ca", args.child_admission_budget),
+        )
+        if value is not None
+    )
+    return stem + optional_stem
 
 
 def main() -> None:
@@ -525,6 +556,7 @@ def main() -> None:
         device_batch_size=args.device_batch_size,
         child_admission_budget=args.child_admission_budget,
         mixed_precision_probes=args.mixed_precision_probes,
+        mixed_precision_polish=args.mixed_precision_polish,
         max_nodes=args.max_nodes,
         probe_iterations=args.probe_iterations,
         objective_tolerance=args.objective_tolerance,
@@ -543,28 +575,7 @@ def main() -> None:
     )
     result = solve_event_stl_miqp(base, task, config)
     args.output_dir.mkdir(parents=True, exist_ok=True)
-    validation_mode = "sampled_gate" if args.sampled_only else "continuous_gate"
-    stem = (
-        f"{args.scene}_T{args.T}_seed{args.seed}_{validation_mode}"
-        f"_p{args.page_size}_n{args.max_nodes}_i{args.probe_iterations}"
-        f"_h{args.primal_heuristic_attempts}_c{args.primal_heuristic_candidates}"
-        f"_sb{args.lookahead_groups}_tol{_filename_float(args.objective_tolerance)}"
-        f"_rc{args.relaxation_completions}"
-        f"_rp{args.completion_polishes}"
-        f"_ru{args.completion_max_unresolved_events}"
-        f"_vb{int(args.violation_branching)}"
-        f"_mp{int(args.mixed_precision_probes)}"
-    )
-    optional_stem = "".join(
-        f"_{label}{value}"
-        for label, value in (
-            ("fw", args.frontier_wave_size),
-            ("db", args.device_batch_size),
-            ("ca", args.child_admission_budget),
-        )
-        if value is not None
-    )
-    stem += optional_stem
+    stem = _output_stem(args)
     summary_path = args.output_dir / f"{stem}.json"
     plot_path = args.output_dir / f"{stem}.png"
     summary_path.write_text(

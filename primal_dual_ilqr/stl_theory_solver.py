@@ -33,6 +33,7 @@ from .maps_rss import (
     build_metric_factor,
     conservative_stage_strong_convexity,
     evaluate_dual_lower_bound,
+    exact_gram_metric,
     exact_polish,
     initialize_maps_state,
     original_candidate_scores,
@@ -95,6 +96,7 @@ class TheorySolverConfig:
     device_batch_size: int | None = None
     child_admission_budget: int | None = None
     mixed_precision_probes: bool = False
+    mixed_precision_polish: bool = False
     max_nodes: int = 10_000
     probe_iterations: int = 160
     certificate_warmup: int = 8
@@ -191,6 +193,8 @@ class TheorySolverConfig:
             raise ValueError("objective_offset must be finite")
         if not isinstance(self.mixed_precision_probes, (bool, np.bool_)):
             raise TypeError("mixed_precision_probes must be boolean")
+        if not isinstance(self.mixed_precision_polish, (bool, np.bool_)):
+            raise TypeError("mixed_precision_polish must be boolean")
 
     @property
     def effective_frontier_wave_size(self) -> int:
@@ -289,6 +293,15 @@ class TheorySolveStats:
     fp64_probe_recoveries: int
     exact_polish_batches: int
     exact_polish_lanes: int
+    fp32_polish_batches: int
+    fp32_polish_lanes: int
+    fp32_polish_accepted_lanes: int
+    fp32_polish_factor_failures: int
+    fp32_polish_numerical_rejections: int
+    fp32_polish_primal_rejections: int
+    fp32_polish_bound_rejections: int
+    fp64_polish_recovery_batches: int
+    fp64_polish_recoveries: int
     frontier_waves: int
     max_frontier_size: int
     max_wave_nodes: int
@@ -712,10 +725,14 @@ class _ProbeRuntime:
         self.candidate_kernel = None
         self.candidate_verifier_kernel = None
         self.mixed_precision_available = False
+        self.mixed_precision_polish_available = False
+        if config.mixed_precision_probes or config.mixed_precision_polish:
+            self.candidate_base = _cast_floating_tree(base, jnp.float32)
+            self.mixed_precision_polish_available = config.mixed_precision_polish
         if config.mixed_precision_probes:
             try:
                 candidate_dtype = jnp.float32
-                self.candidate_base = _cast_floating_tree(base, candidate_dtype)
+                assert self.candidate_base is not None
                 candidate_mandatory = _cast_floating_tree(
                     basis.mandatory_rows,
                     candidate_dtype,
@@ -741,7 +758,6 @@ class _ProbeRuntime:
                     candidate_dtype,
                 )
             except (NumericalFactorError, FloatingPointError, OverflowError):
-                self.candidate_base = None
                 self.candidate_metric = None
                 self.candidate_factor = None
             else:
@@ -1411,6 +1427,31 @@ class _ProbeRuntime:
         *,
         primal_only: bool = False,
     ) -> _ProbeEvaluation:
+        if (
+            self.config.mixed_precision_polish
+            and self.mixed_precision_polish_available
+        ):
+            return self._polish_batch_mixed(
+                (rows,),
+                (warm_start,),
+                (primal_only,),
+            )[0]
+        if self.config.mixed_precision_polish:
+            self.counters["fp64_polish_recovery_batches"] += 1
+            self.counters["fp64_polish_recoveries"] += 1
+        return self._polish_fp64(
+            rows,
+            warm_start,
+            primal_only=primal_only,
+        )
+
+    def _polish_fp64(
+        self,
+        rows: NodeRows,
+        warm_start: MapsResult,
+        *,
+        primal_only: bool = False,
+    ) -> _ProbeEvaluation:
         refinement_started = time.perf_counter()
         self.counters["exact_polish_batches"] += 1
         self.counters["exact_polish_lanes"] += 1
@@ -1494,9 +1535,29 @@ class _ProbeRuntime:
             primal_only = (False,) * len(rows)
         if len(primal_only) != len(rows):
             raise ValueError("primal_only must match polish rows")
+        if (
+            self.config.mixed_precision_polish
+            and self.mixed_precision_polish_available
+        ):
+            return self._polish_batch_mixed(
+                rows,
+                warm_starts,
+                primal_only,
+            )
+        if self.config.mixed_precision_polish:
+            self.counters["fp64_polish_recovery_batches"] += 1
+            self.counters["fp64_polish_recoveries"] += len(rows)
+        return self._polish_batch_fp64(rows, warm_starts, primal_only)
+
+    def _polish_batch_fp64(
+        self,
+        rows: tuple[NodeRows, ...],
+        warm_starts: tuple[MapsResult, ...],
+        primal_only: tuple[bool, ...],
+    ) -> tuple[_ProbeEvaluation, ...]:
         if len(rows) == 1:
             return (
-                self.polish(
+                self._polish_fp64(
                     rows[0],
                     warm_starts[0],
                     primal_only=primal_only[0],
@@ -1603,6 +1664,250 @@ class _ProbeRuntime:
                 )
             )
         return tuple(evaluations)
+
+    def _polish_batch_mixed(
+        self,
+        rows: tuple[NodeRows, ...],
+        warm_starts: tuple[MapsResult, ...],
+        primal_only: tuple[bool, ...],
+    ) -> tuple[_ProbeEvaluation, ...]:
+        """Generate FP32 refinements, verify in FP64, and recover bad lanes."""
+        if self.candidate_base is None:
+            self.counters["fp64_polish_recovery_batches"] += 1
+            self.counters["fp64_polish_recoveries"] += len(rows)
+            return self._polish_batch_fp64(rows, warm_starts, primal_only)
+
+        refinement_started = time.perf_counter()
+        candidate_indices = []
+        candidate_rows = []
+        candidate_metrics = []
+        candidate_factors = []
+        candidate_states = []
+        recovery_indices = []
+        recovery_warm_starts: dict[int, MapsResult] = {}
+        for index, (row, warm_start, reset_dual) in enumerate(
+            zip(rows, warm_starts, primal_only)
+        ):
+            row32 = _cast_floating_tree(row, jnp.float32)
+            warm32 = _cast_floating_tree(warm_start, jnp.float32)
+            try:
+                metric32 = exact_gram_metric(row32)
+                factor32 = build_metric_factor(
+                    self.candidate_base,
+                    metric32,
+                    self.config.rho,
+                    jitter_max=self.polish_config.jitter_max,
+                )
+            except (
+                NumericalFactorError,
+                FloatingPointError,
+                OverflowError,
+            ):
+                self.counters["fp32_polish_factor_failures"] += 1
+                recovery_indices.append(index)
+                continue
+            state32 = (
+                initialize_maps_state(
+                    self.candidate_base,
+                    row32,
+                    x=warm32.x,
+                    u=warm32.u,
+                )
+                if reset_dual
+                else MapsState(
+                    warm32.x,
+                    warm32.u,
+                    warm32.w,
+                    warm32.y,
+                )
+            )
+            candidate_indices.append(index)
+            candidate_rows.append(row32)
+            candidate_metrics.append(metric32)
+            candidate_factors.append(factor32)
+            candidate_states.append(state32)
+
+        output: list[_ProbeEvaluation | None] = [None] * len(rows)
+        if candidate_indices:
+            rows32 = stack_nodes(tuple(candidate_rows))
+            metrics32 = jax.tree.map(
+                lambda *values: jnp.stack(values),
+                *candidate_metrics,
+            )
+            factors32 = jax.tree.map(
+                lambda *values: jnp.stack(values),
+                *candidate_factors,
+            )
+            states32 = jax.tree.map(
+                lambda *values: jnp.stack(values),
+                *candidate_states,
+            )
+            polished32 = self.polish_batch_kernel(
+                self.candidate_base,
+                rows32,
+                metrics32,
+                factors32,
+                states32,
+            )
+            polished = _cast_floating_tree(polished32, self.base.Q.dtype)
+            objectives = jax.vmap(
+                lambda x, u: quadratic_objective(self.base, x, u)
+            )(polished.x, polished.u)
+            polished = polished._replace(objective=objectives)
+            candidate_finite = jax.vmap(
+                lambda x, u, w, y, objective: (
+                    jnp.all(jnp.isfinite(x))
+                    & jnp.all(jnp.isfinite(u))
+                    & jnp.all(jnp.isfinite(w))
+                    & jnp.all(jnp.isfinite(y))
+                    & jnp.isfinite(objective)
+                )
+            )(
+                polished.x,
+                polished.u,
+                polished.w,
+                polished.y,
+                polished.objective,
+            )
+            objective_errors = jax.vmap(
+                lambda x, u: quadratic_objective_roundoff_bound(
+                    self.base,
+                    x,
+                    u,
+                )
+            )(polished.x, polished.u)
+            rows64 = stack_nodes(tuple(rows[index] for index in candidate_indices))
+            bounds, certificates = self.fp64_verifier_kernel(
+                self.base,
+                rows64,
+                self.config.rho * polished.y,
+                jnp.zeros_like(rows64.lb),
+                self.dual_factor,
+                self.strong_convexity,
+            )
+            _block_until_ready_tree((polished, bounds, certificates))
+            (
+                status_values,
+                finite_values,
+                objective_values,
+                objective_error_values,
+                bound_valid,
+                bound_values,
+            ) = jax.device_get(
+                (
+                    polished.status,
+                    candidate_finite,
+                    polished.objective,
+                    objective_errors,
+                    bounds.valid,
+                    bounds.value,
+                )
+            )
+            self.counters["exact_polish_batches"] += 1
+            self.counters["exact_polish_lanes"] += len(candidate_indices)
+            self.counters["fp32_polish_batches"] += 1
+            self.counters["fp32_polish_lanes"] += len(candidate_indices)
+
+            for local_index, global_index in enumerate(candidate_indices):
+                candidate_status = MapsStatus(int(status_values[local_index]))
+                result = jax.tree.map(
+                    lambda value: value[local_index],
+                    polished,
+                )
+                validation = validate_qp_result(
+                    self.base,
+                    rows[global_index],
+                    result,
+                    tolerance=self.config.maps.original_tolerance,
+                )
+                objective_upper = float(
+                    objective_values[local_index]
+                    + objective_error_values[local_index]
+                )
+                lower_bound = float(bound_values[local_index])
+                bound_is_valid = bool(bound_valid[local_index]) and np.isfinite(
+                    lower_bound
+                )
+                consistent = (
+                    bound_is_valid
+                    and np.isfinite(objective_upper)
+                    and lower_bound
+                    <= objective_upper
+                    + _objective_allowance(
+                        objective_upper,
+                        self.config.objective_tolerance,
+                        self.config.objective_offset,
+                    )
+                )
+                numerically_usable = (
+                    candidate_status
+                    in (MapsStatus.QP_CONVERGED, MapsStatus.MAX_ITER)
+                    and bool(finite_values[local_index])
+                )
+                if not numerically_usable:
+                    self.counters["fp32_polish_numerical_rejections"] += 1
+                elif not validation.valid:
+                    self.counters["fp32_polish_primal_rejections"] += 1
+                elif not consistent:
+                    self.counters["fp32_polish_bound_rejections"] += 1
+                if (
+                    not numerically_usable
+                    or not validation.valid
+                    or not consistent
+                ):
+                    if bool(finite_values[local_index]):
+                        recovery_warm_starts[global_index] = result
+                    recovery_indices.append(global_index)
+                    continue
+                result = result._replace(
+                    status=jnp.asarray(
+                        MapsStatus.VALIDATED_FEASIBLE,
+                        dtype=jnp.int32,
+                    )
+                )
+                certificate = jax.tree.map(
+                    lambda value: value[local_index],
+                    certificates,
+                )
+                output[global_index] = _ProbeEvaluation(
+                    probe=MapsProbeResult(
+                        result,
+                        certificate,
+                        jnp.asarray(False),
+                    ),
+                    status=candidate_status,
+                    certified=False,
+                    numerical_conflict=False,
+                    lower_bound=lower_bound,
+                )
+                self.counters["fp32_polish_accepted_lanes"] += 1
+
+        self._record_seconds(
+            "polish_refinement_seconds",
+            time.perf_counter() - refinement_started,
+        )
+        if recovery_indices:
+            recovery_indices = sorted(set(recovery_indices))
+            self.counters["fp64_polish_recovery_batches"] += 1
+            recovered = self._polish_batch_fp64(
+                tuple(rows[index] for index in recovery_indices),
+                tuple(
+                    recovery_warm_starts.get(index, warm_starts[index])
+                    for index in recovery_indices
+                ),
+                tuple(
+                    False if index in recovery_warm_starts else primal_only[index]
+                    for index in recovery_indices
+                ),
+            )
+            self.counters["fp64_polish_recoveries"] += len(recovery_indices)
+            for index, evaluation in zip(recovery_indices, recovered):
+                output[index] = evaluation
+        if any(evaluation is None for evaluation in output):
+            raise RuntimeError("mixed-precision polish did not fill every lane")
+        return tuple(
+            evaluation for evaluation in output if evaluation is not None
+        )
 
 
 def _is_certified_infeasible(evaluation: _ProbeEvaluation) -> bool:
@@ -2230,7 +2535,10 @@ def _validate_leaf_candidate(
     tolerance: float,
     require_continuous_obstacles: bool,
 ) -> TrajectoryValidation | None:
-    if _maps_status(result) != MapsStatus.QP_CONVERGED:
+    if _maps_status(result) not in (
+        MapsStatus.QP_CONVERGED,
+        MapsStatus.VALIDATED_FEASIBLE,
+    ):
         return None
     qp_validation = validate_qp_result(base, rows, result, tolerance=tolerance)
     if not qp_validation.valid:
@@ -2629,6 +2937,15 @@ def solve_event_stl_miqp(
         "fp64_probe_recoveries": 0,
         "exact_polish_batches": 0,
         "exact_polish_lanes": 0,
+        "fp32_polish_batches": 0,
+        "fp32_polish_lanes": 0,
+        "fp32_polish_accepted_lanes": 0,
+        "fp32_polish_factor_failures": 0,
+        "fp32_polish_numerical_rejections": 0,
+        "fp32_polish_primal_rejections": 0,
+        "fp32_polish_bound_rejections": 0,
+        "fp64_polish_recovery_batches": 0,
+        "fp64_polish_recoveries": 0,
         "frontier_waves": 0,
         "max_frontier_size": 1,
         "max_wave_nodes": 0,
@@ -2741,7 +3058,10 @@ def solve_event_stl_miqp(
             counters["primal_guide_polishes"] += 1
             guide_evaluation = runtime.polish(seed.rows, screened_lane)
             guide_result = guide_evaluation.probe.result
-            if _maps_status(guide_result) != MapsStatus.QP_CONVERGED:
+            if _maps_status(guide_result) not in (
+                MapsStatus.QP_CONVERGED,
+                MapsStatus.VALIDATED_FEASIBLE,
+            ):
                 continue
             with timings.validation():
                 obstacle_candidate = _rounded_obstacle_completion(

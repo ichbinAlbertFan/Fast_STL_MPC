@@ -24,6 +24,8 @@ def _help_text() -> str:
             "--child-admission-budget",
             "--mixed-precision-probes",
             "--no-mixed-precision-probes",
+            "--mixed-precision-polish",
+            "--no-mixed-precision-polish",
             "--max-nodes",
             "--probe-iterations",
             "--relaxation-completions",
@@ -197,6 +199,7 @@ def test_wave_and_batch_controls_reach_suite_command_and_cell_record(
         "--child-admission-budget",
         "5",
         "--mixed-precision-probes",
+        "--mixed-precision-polish",
     )
 
     cell = study.build_cells(args)[0]
@@ -205,10 +208,23 @@ def test_wave_and_batch_controls_reach_suite_command_and_cell_record(
     assert cell.configuration["device_batch_size"] == 64
     assert cell.configuration["child_admission_budget"] == 5
     assert cell.configuration["mixed_precision_probes"] is True
+    assert cell.configuration["mixed_precision_polish"] is True
     assert cell.command[cell.command.index("--frontier-wave-size") + 1] == "12"
     assert cell.command[cell.command.index("--device-batch-size") + 1] == "64"
     assert cell.command[cell.command.index("--child-admission-budget") + 1] == "5"
     assert "--mixed-precision-probes" in cell.command
+    assert "--mixed-precision-polish" in cell.command
+
+    disabled = study.build_cells(_args(tmp_path / "disabled"))[0]
+    assert disabled.configuration["mixed_precision_polish"] is False
+    assert "--no-mixed-precision-polish" in disabled.command
+
+
+def test_suite_capability_check_requires_both_polish_flags():
+    help_text = _help_text().replace("--no-mixed-precision-polish", "")
+
+    with pytest.raises(RuntimeError, match="no-mixed-precision-polish"):
+        study._validate_suite_capabilities(help_text, ("lazy",))
 
 
 @pytest.mark.parametrize(
@@ -281,7 +297,12 @@ def test_dry_run_writes_atomic_plan_without_launching_suites(
     manifest = json.loads((output / "manifest.json").read_text(encoding="utf-8"))
     assert manifest["schema_version"] == study.STUDY_SCHEMA_VERSION
     assert manifest["status"] == "dry_run"
+    assert manifest["arguments"]["mixed_precision_polish"] is False
     assert manifest["cell_count"] == 4
+    assert all(
+        cell["configuration"]["mixed_precision_polish"] is False
+        for cell in manifest["cells"]
+    )
     assert {cell["status"] for cell in manifest["cells"]} == {"planned"}
     assert all(
         Path(cell["suite_path"]).parent.name == cell["cell_id"]
@@ -314,6 +335,7 @@ def test_completed_cell_validates_child_manifest_and_records_status(
             "T": 20,
             "page_size": 16,
             "mixed_precision_probes": False,
+            "mixed_precision_polish": False,
             "max_nodes": 64,
             "probe_iterations": 80,
             "lookahead_groups": 1,

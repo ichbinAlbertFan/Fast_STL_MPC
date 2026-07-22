@@ -41,6 +41,15 @@ SOLVER_AUDIT_STAT_FIELDS = (
     "fp64_probe_recoveries",
     "exact_polish_batches",
     "exact_polish_lanes",
+    "fp32_polish_batches",
+    "fp32_polish_lanes",
+    "fp32_polish_accepted_lanes",
+    "fp32_polish_factor_failures",
+    "fp32_polish_numerical_rejections",
+    "fp32_polish_primal_rejections",
+    "fp32_polish_bound_rejections",
+    "fp64_polish_recovery_batches",
+    "fp64_polish_recoveries",
 )
 
 

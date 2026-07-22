@@ -13,6 +13,7 @@ import matplotlib.pyplot as plt
 from experiments.exact_stl_theory import (
     _filename_float,
     _json_safe,
+    _output_stem,
     _target_bounds,
     parse_args,
     plot_theory_result,
@@ -132,9 +133,18 @@ def _plot_result() -> tuple[EventGraphTask, TheorySolveResult]:
         probe_metadata_transfers=3,
         fp32_candidate_batches=0,
         fp32_candidate_lanes=0,
+        fp32_polish_batches=0,
+        fp32_polish_lanes=0,
+        fp32_polish_accepted_lanes=0,
+        fp32_polish_factor_failures=0,
+        fp32_polish_numerical_rejections=0,
+        fp32_polish_primal_rejections=0,
+        fp32_polish_bound_rejections=0,
         fp64_bound_verifications=0,
         fp64_certificate_verifications=0,
         fp64_probe_recoveries=0,
+        fp64_polish_recovery_batches=0,
+        fp64_polish_recoveries=0,
         exact_polish_batches=0,
         exact_polish_lanes=0,
         frontier_waves=3,
@@ -242,6 +252,7 @@ def test_theory_cli_parses_independent_wave_and_batch_controls(tmp_path: Path):
             "--child-admission-budget",
             "5",
             "--mixed-precision-probes",
+            "--mixed-precision-polish",
         )
     )
 
@@ -249,6 +260,12 @@ def test_theory_cli_parses_independent_wave_and_batch_controls(tmp_path: Path):
     assert args.device_batch_size == 64
     assert args.child_admission_budget == 5
     assert args.mixed_precision_probes is True
+    assert args.mixed_precision_polish is True
+    assert "_mr1" in _output_stem(args)
+
+    disabled = parse_args(("--no-mixed-precision-polish",))
+    assert disabled.mixed_precision_polish is False
+    assert "_mr0" in _output_stem(disabled)
 
 
 def test_summary_records_configuration_and_objective_semantics():
@@ -261,6 +278,7 @@ def test_summary_records_configuration_and_objective_semantics():
         device_batch_size=32,
         child_admission_budget=4,
         mixed_precision_probes=True,
+        mixed_precision_polish=True,
         max_nodes=23,
         objective_offset=1.5,
     )
@@ -282,6 +300,7 @@ def test_summary_records_configuration_and_objective_semantics():
     assert summary["solver_config"]["device_batch_size"] == 32
     assert summary["solver_config"]["child_admission_budget"] == 4
     assert summary["solver_config"]["mixed_precision_probes"] is True
+    assert summary["solver_config"]["mixed_precision_polish"] is True
     assert summary["solver_config"]["max_nodes"] == 23
     assert summary["raw_trajectory_objective"] == pytest.approx(3.25)
     assert summary["objective_upper_bound"] == pytest.approx(3.250001)

@@ -83,6 +83,7 @@ def test_wave_and_batch_controls_reach_worker_commands(tmp_path: Path):
         "--child-admission-budget",
         "5",
         "--mixed-precision-probes",
+        "--mixed-precision-polish",
     )
 
     for job in suite.build_jobs(args, suite_id="suite-test"):
@@ -90,6 +91,9 @@ def test_wave_and_batch_controls_reach_worker_commands(tmp_path: Path):
         assert job.command[job.command.index("--device-batch-size") + 1] == "64"
         assert job.command[job.command.index("--child-admission-budget") + 1] == "5"
         assert "--mixed-precision-probes" in job.command
+        assert "--mixed-precision-polish" in job.command
+
+    assert suite._argument_record(args)["mixed_precision_polish"] is True
 
 
 def test_wave_and_batch_controls_default_to_legacy_page_size(tmp_path: Path):
@@ -103,6 +107,8 @@ def test_wave_and_batch_controls_default_to_legacy_page_size(tmp_path: Path):
     assert "--device-batch-size" not in command
     assert "--child-admission-budget" not in command
     assert "--no-mixed-precision-probes" in command
+    assert args.mixed_precision_polish is False
+    assert "--no-mixed-precision-polish" in command
 
 
 def test_worker_parses_independent_wave_and_batch_controls(tmp_path: Path):
@@ -127,6 +133,7 @@ def test_worker_parses_independent_wave_and_batch_controls(tmp_path: Path):
             "--child-admission-budget",
             "3",
             "--mixed-precision-probes",
+            "--mixed-precision-polish",
         )
     )
 
@@ -134,6 +141,26 @@ def test_worker_parses_independent_wave_and_batch_controls(tmp_path: Path):
     assert args.device_batch_size == 32
     assert args.child_admission_budget == 3
     assert args.mixed_precision_probes is True
+    assert args.mixed_precision_polish is True
+
+    disabled = worker.parse_args(
+        (
+            "--output-json",
+            str(tmp_path / "disabled.json"),
+            "--suite-id",
+            "suite",
+            "--job-id",
+            "disabled",
+            "--requested-backend",
+            "cpu",
+            "--timing-mode",
+            "cold",
+            "--scene",
+            "warehouse_dag",
+            "--no-mixed-precision-polish",
+        )
+    )
+    assert disabled.mixed_precision_polish is False
 
 
 def test_worker_environment_overrides_backend_before_process_start():

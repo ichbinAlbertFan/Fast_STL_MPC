@@ -63,12 +63,17 @@ the exact fragment.
 11. A bounded exact-Gram refinement is used when the shared-envelope iterate has
     not converged enough to satisfy the fixed event rows. Node-specific exact
     Grams, TVLQR/PAS factors, and warm states remain distinct, but same-shape
-    refinements in one wave are stacked into a heterogeneous batch. Results are
-    still consumed in the original node order. `MAX_ITER` is never promoted:
-    only a converged, original-unit validated refinement can become an incumbent
-    or close a partition. If a trajectory violates an unresolved group, that
-    group may be chosen for the next complete categorical partition, but no
-    option is deleted from the violation alone.
+    refinements in one wave are stacked into a heterogeneous batch. An optional
+    mixed path solves these refinements in FP32, recomputes the objective and
+    validates primal feasibility on the original FP64 QP, and independently
+    verifies the FP64 dual lower bound. It labels an accepted primal only as
+    `VALIDATED_FEASIBLE`, never as FP64 `QP_CONVERGED`; pruning and partition
+    closure still require the verified bound and the ordinary gap test. Invalid
+    lanes are collected into one FP64 recovery batch, reusing a finite FP32 warm
+    state when available. Results are consumed in the original node order. If a
+    trajectory violates an unresolved group, that group may be chosen for the
+    next complete categorical partition, but no option is deleted from the
+    violation alone.
 12. Build a bounded route-guided candidate pool without changing the search
     partition. Route-specific logic-family envelopes batch the guide solves on
     the accelerator, an original-unit residual score selects a small top set,
@@ -283,11 +288,13 @@ a complete paper result. Remaining work is:
    continuously validated incumbent within 64 nodes, but the remaining optimality
    gap is large. Lower-bound/search scaling, rather than incumbent discovery, is
    now the limiting issue on that stress case.
-4. Measure heterogeneous exact-refinement batching by cohort size. The current
-   path stacks lane-specific exact factors and removes launches, but factor
-   construction is still host-orchestrated and repeated common factor leaves
-   are stacked. Further panelization is justified only if the CUDA ablation
-   shows this remains material.
+4. Measure heterogeneous exact-refinement batching and verified mixed
+   refinement by cohort size. FP32 candidate generation, FP64 primal/bound
+   validation, rejection-reason accounting, and lane-local FP64 recovery are
+   implemented. Factor construction remains host-orchestrated, and preliminary
+   CPU runs reject several boundary-active FP32 candidates on primal feasibility;
+   the clean CUDA ablation must determine whether accepted lanes amortize the
+   recovery work before adding a multi-penalty portfolio or deeper panelization.
 5. Decide whether the paper claims sampled-time exactness only or adds a separate
    exact segment-corridor formulation. Continuous validation alone is a safety
    gate, not completeness for all continuous-time collision-free trajectories.

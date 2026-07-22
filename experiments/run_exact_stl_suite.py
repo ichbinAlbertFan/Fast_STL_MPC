@@ -223,6 +223,11 @@ def _configuration_arguments(args: argparse.Namespace) -> tuple[str, ...]:
             if args.mixed_precision_probes
             else "--no-mixed-precision-probes"
         ),
+        (
+            "--mixed-precision-polish"
+            if args.mixed_precision_polish
+            else "--no-mixed-precision-polish"
+        ),
     )
     optional_capacities = (
         ("--frontier-wave-size", args.frontier_wave_size),
@@ -503,6 +508,11 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
     parser.add_argument("--child-admission-budget", type=int)
     parser.add_argument(
         "--mixed-precision-probes",
+        action=argparse.BooleanOptionalAction,
+        default=False,
+    )
+    parser.add_argument(
+        "--mixed-precision-polish",
         action=argparse.BooleanOptionalAction,
         default=False,
     )
