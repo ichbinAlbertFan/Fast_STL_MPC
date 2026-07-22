@@ -7,6 +7,7 @@ import jax
 import jax.numpy as jnp
 import numpy as np
 
+import primal_dual_ilqr.stl_theory as theory_module
 from primal_dual_ilqr.maps_rss import BaseQP
 from primal_dual_ilqr.stl_event_graph import (
     AtomicStrongUntil,
@@ -367,6 +368,88 @@ def test_obstacle_transition_support_removes_unreachable_opposite_face():
     assert not (
         propagated.state.allowed_masks[1] & (1 << int(ObstacleFace.RIGHT))
     )
+
+
+def test_obstacle_option_consistency_is_identity_after_support_fixpoint(
+    monkeypatch,
+):
+    horizon = 1
+    task = EventGraphTask(
+        name="obstacle-option-consistency",
+        horizon=horizon,
+        state_dim=4,
+        control_dim=2,
+        dt=0.2,
+        events=(),
+        obstacles=(
+            static_box_obstacle(
+                "box",
+                (0.0, 0.0),
+                (0.5, 0.5),
+                horizon=horizon,
+                margin=0.1,
+            ),
+        ),
+        control_limit=(0.1, 0.1),
+        velocity_limit=(0.1, 0.1),
+    )
+    base = make_base(horizon, dt=task.dt)
+    model = build_event_domain_model(task, base=base)
+    initial = restrict_initial_obstacle_domains(
+        model,
+        task,
+        root_assignment(model),
+        np.asarray([-2.0, 0.0, 0.0, 0.0]),
+    )
+    original_earliest = theory_module._earliest_completion
+    earliest_calls = 0
+
+    def counted_earliest(model, masks):
+        nonlocal earliest_calls
+        earliest_calls += 1
+        return original_earliest(model, masks)
+
+    monkeypatch.setattr(
+        theory_module,
+        "_earliest_completion",
+        counted_earliest,
+    )
+    propagated = propagate_domains(model, initial)
+
+    legacy_masks = list(initial.allowed_masks)
+    theory_module._arc_fixpoint(model, legacy_masks)
+    if original_earliest(model, legacy_masks) is None:
+        legacy_masks[0] = 0
+    else:
+        for group_index, mask in enumerate(tuple(legacy_masks)):
+            kept = 0
+            for option_index in theory_module._iter_indices(mask):
+                trial = list(legacy_masks)
+                trial[group_index] = 1 << option_index
+                if original_earliest(model, trial) is not None:
+                    kept |= 1 << option_index
+            legacy_masks[group_index] = kept
+    legacy_removed = tuple(
+        (group_index, option_index)
+        for group_index, (old_mask, new_mask) in enumerate(
+            zip(initial.allowed_masks, legacy_masks)
+        )
+        for option_index in theory_module._iter_indices(old_mask & ~new_mask)
+    )
+
+    assert model.event_group_count == 0
+    assert model.edges
+    assert all(
+        edge.before_index >= model.event_group_count
+        and edge.after_index >= model.event_group_count
+        for edge in model.edges
+    )
+    assert legacy_masks[1].bit_count() > 1
+    assert not legacy_masks[1] & (1 << int(ObstacleFace.RIGHT))
+    assert propagated.state.allowed_masks == tuple(legacy_masks)
+    assert propagated.removed == legacy_removed
+    assert propagated.conflict == (not all(legacy_masks))
+    assert earliest_calls == 1
 
 
 def test_obstacle_transition_support_requires_exact_dynamics_match():

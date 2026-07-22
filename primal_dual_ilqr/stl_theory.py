@@ -731,7 +731,9 @@ def propagate_domains(
         if _earliest_completion(model, masks) is None:
             masks[0] = 0
         else:
-            for event_index, mask in enumerate(tuple(masks)):
+            # Arc propagation handles obstacle supports; completion reasons over events.
+            for event_index in range(model.event_group_count):
+                mask = masks[event_index]
                 kept = 0
                 for option_index in _iter_indices(mask):
                     trial = list(masks)
