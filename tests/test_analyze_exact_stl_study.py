@@ -12,6 +12,13 @@ from experiments import analyze_exact_stl_study as analysis
 def _record(*, backend: str, variant: str, repetition: int = 0) -> dict:
     config = {
         "page_size": 16,
+        "frontier_wave_size": 12,
+        "device_batch_size": 32,
+        "child_admission_budget": 5,
+        "adaptive_child_admission": True,
+        "prepared_node_rows": True,
+        "mixed_precision_probes": True,
+        "mixed_precision_polish": False,
         "max_nodes": 64,
         "probe_iterations": 80,
         "mixed_precision_polish_iterations": 240,
@@ -72,8 +79,14 @@ def _record(*, backend: str, variant: str, repetition: int = 0) -> dict:
             "branch_bundles_created": 2,
             "deferred_child_admissions": 5,
             "max_deferred_children": 7,
+            "admission_budget_increases": 2,
+            "admission_budget_decreases": 1,
+            "min_child_admission_budget": 2,
+            "max_child_admission_budget": 5,
             "numerical_nodes_parked": 1,
             "numerical_nodes_with_valid_bounds": 4,
+            "prepared_batches": 9,
+            "prepared_lanes": 27,
             "probe_metadata_transfers": 6,
             "fp32_candidate_batches": 2,
             "fp32_candidate_lanes": 24,
@@ -151,6 +164,13 @@ def _write_study(root: Path, *, missing_variant: str | None = None) -> Path:
                         "T": 20,
                         "seed": 3,
                         "page_size": 16,
+                        "frontier_wave_size": 12,
+                        "device_batch_size": 32,
+                        "child_admission_budget": 5,
+                        "adaptive_child_admission": True,
+                        "prepared_node_rows": True,
+                        "mixed_precision_probes": True,
+                        "mixed_precision_polish": False,
                         "max_nodes": 64,
                         "probe_iterations": 80,
                         "mixed_precision_polish_iterations": 240,
@@ -198,6 +218,15 @@ def test_analyze_writes_strict_paired_tables(tmp_path: Path):
     assert {int(row["frontier_waves"]) for row in run_rows} == {3}
     assert {int(row["deferred_child_admissions"]) for row in run_rows} == {5}
     assert {int(row["probe_metadata_transfers"]) for row in run_rows} == {6}
+    assert {int(row["prepared_batches"]) for row in run_rows} == {9}
+    assert {int(row["prepared_lanes"]) for row in run_rows} == {27}
+    assert {int(row["admission_budget_increases"]) for row in run_rows} == {2}
+    assert {int(row["admission_budget_decreases"]) for row in run_rows} == {1}
+    assert {int(row["min_child_admission_budget"]) for row in run_rows} == {2}
+    assert {int(row["max_child_admission_budget"]) for row in run_rows} == {5}
+    assert {int(row["frontier_wave_size"]) for row in run_rows} == {12}
+    assert {int(row["device_batch_size"]) for row in run_rows} == {32}
+    assert {int(row["child_admission_budget"]) for row in run_rows} == {5}
     assert {
         field: {int(row[field]) for row in run_rows}
         for field in (
@@ -357,6 +386,30 @@ def test_stability_separates_repeat_drift_from_seed_variation():
     )
 
 
+def test_scaling_does_not_pool_distinct_execution_configurations():
+    first_record = _record(backend="cpu", variant="lazy")
+    second_record = _record(backend="cpu", variant="lazy")
+    first_config = {
+        field: first_record["solver_config"].get(field)
+        for field in analysis.EXECUTION_CONFIG_FIELDS
+    }
+    second_config = dict(first_config, device_batch_size=64)
+    second_record["solver_config"]["device_batch_size"] = 64
+    rows = [
+        analysis._base_row(
+            analysis.LoadedRecord("first", "lazy", first_config, first_record)
+        ),
+        analysis._base_row(
+            analysis.LoadedRecord("second", "lazy", second_config, second_record)
+        ),
+    ]
+
+    scaling = analysis.build_scaling_rows(rows)
+
+    assert len(scaling) == 2
+    assert {row["device_batch_size"] for row in scaling} == {32, 64}
+
+
 def test_analysis_allows_scaling_study_without_every_ablation(tmp_path: Path):
     study = _write_study(tmp_path / "study", missing_variant="no-violation")
 
@@ -442,6 +495,32 @@ def test_analysis_rejects_mismatched_polish_cap(tmp_path: Path):
         analysis.AnalysisError,
         match="mixed_precision_polish_iterations",
     ):
+        analysis.load_study(study)
+
+
+@pytest.mark.parametrize(
+    ("field", "value"),
+    (
+        ("frontier_wave_size", 13),
+        ("device_batch_size", 64),
+        ("child_admission_budget", 6),
+        ("adaptive_child_admission", False),
+        ("prepared_node_rows", False),
+        ("mixed_precision_probes", False),
+    ),
+)
+def test_analysis_rejects_mismatched_execution_config(
+    tmp_path: Path,
+    field: str,
+    value,
+):
+    study = _write_study(tmp_path / "study")
+    record_path = next(study.glob("cells/cell-lazy-cpu/suite/records.jsonl"))
+    record = json.loads(record_path.read_text(encoding="utf-8"))
+    record["solver_config"][field] = value
+    record_path.write_text(json.dumps(record) + "\n", encoding="utf-8")
+
+    with pytest.raises(analysis.AnalysisError, match=field):
         analysis.load_study(study)
 
 

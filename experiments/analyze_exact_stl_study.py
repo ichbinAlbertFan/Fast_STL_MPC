@@ -24,6 +24,19 @@ ABLATION_VARIANTS = (
     "no-violation",
     "no-route-screen",
 )
+EXECUTION_CONFIG_FIELDS = (
+    "page_size",
+    "frontier_wave_size",
+    "device_batch_size",
+    "child_admission_budget",
+    "adaptive_child_admission",
+    "prepared_node_rows",
+    "mixed_precision_probes",
+    "mixed_precision_polish",
+    "mixed_precision_polish_iterations",
+    "max_nodes",
+    "probe_iterations",
+)
 SOLVER_AUDIT_STAT_FIELDS = (
     "frontier_waves",
     "max_frontier_size",
@@ -31,8 +44,14 @@ SOLVER_AUDIT_STAT_FIELDS = (
     "branch_bundles_created",
     "deferred_child_admissions",
     "max_deferred_children",
+    "admission_budget_increases",
+    "admission_budget_decreases",
+    "min_child_admission_budget",
+    "max_child_admission_budget",
     "numerical_nodes_parked",
     "numerical_nodes_with_valid_bounds",
+    "prepared_batches",
+    "prepared_lanes",
     "probe_metadata_transfers",
     "fp32_candidate_batches",
     "fp32_candidate_lanes",
@@ -187,6 +206,15 @@ def _validate_cell_record(
         raise AnalysisError(f"{cell_id} record is missing solver_config")
     expected_config = {
         "page_size": configuration.get("page_size"),
+        "frontier_wave_size": configuration.get("frontier_wave_size"),
+        "device_batch_size": configuration.get("device_batch_size"),
+        "child_admission_budget": configuration.get("child_admission_budget"),
+        "adaptive_child_admission": configuration.get(
+            "adaptive_child_admission"
+        ),
+        "prepared_node_rows": configuration.get("prepared_node_rows"),
+        "mixed_precision_probes": configuration.get("mixed_precision_probes"),
+        "mixed_precision_polish": configuration.get("mixed_precision_polish"),
         "max_nodes": configuration.get("max_nodes"),
         "probe_iterations": configuration.get("probe_iterations"),
         "mixed_precision_polish_iterations": configuration.get(
@@ -306,7 +334,6 @@ def _quantile(values: Iterable[float], probability: float) -> float | None:
 
 def _record_key(item: LoadedRecord) -> tuple[Any, ...]:
     record = item.record
-    config = item.cell_configuration
     return (
         record["scene"],
         _int(record["horizon"], field="horizon"),
@@ -314,15 +341,24 @@ def _record_key(item: LoadedRecord) -> tuple[Any, ...]:
         str(record["requested_backend"]),
         str(record["timing_mode"]),
         _int(record["repetition"], field="repetition"),
-        _int(config["page_size"], field="page_size"),
-        _int(config["max_nodes"], field="max_nodes"),
-        _int(config["probe_iterations"], field="probe_iterations"),
+        *(
+            _execution_config_value(item, field)
+            for field in EXECUTION_CONFIG_FIELDS
+        ),
     )
+
+
+def _execution_config_value(item: LoadedRecord, field: str) -> Any:
+    if field in item.cell_configuration:
+        return item.cell_configuration[field]
+    solver_config = item.record.get("solver_config")
+    if isinstance(solver_config, Mapping):
+        return solver_config.get(field)
+    return None
 
 
 def _base_row(item: LoadedRecord) -> dict[str, Any]:
     record = item.record
-    config = item.cell_configuration
     stats = record["stats"]
     if not isinstance(stats, Mapping):
         raise AnalysisError("stats must be an object")
@@ -373,9 +409,10 @@ def _base_row(item: LoadedRecord) -> dict[str, Any]:
         "backend": record["requested_backend"],
         "timing_mode": record["timing_mode"],
         "repetition": record["repetition"],
-        "page_size": config["page_size"],
-        "max_nodes": config["max_nodes"],
-        "probe_iterations": config["probe_iterations"],
+        **{
+            field: _execution_config_value(item, field)
+            for field in EXECUTION_CONFIG_FIELDS
+        },
         "source_revision": git.get("revision"),
         **{
             field: complexity.get(field)
@@ -576,9 +613,7 @@ def build_scaling_rows(run_rows: Sequence[Mapping[str, Any]]) -> list[dict[str, 
         "horizon",
         "backend",
         "timing_mode",
-        "page_size",
-        "max_nodes",
-        "probe_iterations",
+        *EXECUTION_CONFIG_FIELDS,
     )
     for row in run_rows:
         groups.setdefault(tuple(row[field] for field in fields), []).append(row)
@@ -596,9 +631,7 @@ def build_stability_rows(run_rows: Sequence[Mapping[str, Any]]) -> list[dict[str
         "horizon",
         "backend",
         "timing_mode",
-        "page_size",
-        "max_nodes",
-        "probe_iterations",
+        *EXECUTION_CONFIG_FIELDS,
     )
     for row in run_rows:
         groups.setdefault(tuple(row[field] for field in fields), []).append(row)
@@ -710,9 +743,7 @@ def build_ablation_rows(records: Sequence[LoadedRecord]) -> list[dict[str, Any]]
                             "backend",
                             "timing_mode",
                             "repetition",
-                            "page_size",
-                            "max_nodes",
-                            "probe_iterations",
+                            *EXECUTION_CONFIG_FIELDS,
                         )
                     },
                     "lazy_status": lazy["status"],
@@ -773,9 +804,7 @@ def build_backend_rows(records: Sequence[LoadedRecord]) -> list[dict[str, Any]]:
                         "seed",
                         "timing_mode",
                         "repetition",
-                        "page_size",
-                        "max_nodes",
-                        "probe_iterations",
+                        *EXECUTION_CONFIG_FIELDS,
                     )
                 },
                 "cpu_status": cpu["status"],

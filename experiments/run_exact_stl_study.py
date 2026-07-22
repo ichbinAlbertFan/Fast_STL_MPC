@@ -540,6 +540,10 @@ def _validate_suite_manifest(
         "frontier_wave_size": configuration["frontier_wave_size"],
         "device_batch_size": configuration["device_batch_size"],
         "child_admission_budget": configuration["child_admission_budget"],
+        "adaptive_child_admission": configuration[
+            "adaptive_child_admission"
+        ],
+        "prepared_node_rows": configuration["prepared_node_rows"],
         "mixed_precision_probes": configuration["mixed_precision_probes"],
         "mixed_precision_polish": configuration["mixed_precision_polish"],
         "mixed_precision_polish_iterations": configuration[
