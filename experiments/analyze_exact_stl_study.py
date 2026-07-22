@@ -1,0 +1,702 @@
+from __future__ import annotations
+
+import argparse
+import csv
+from dataclasses import dataclass
+import json
+import math
+import os
+from pathlib import Path
+import statistics
+import tempfile
+from typing import Any, Iterable, Mapping, Sequence
+
+
+STUDY_SCHEMA_VERSION = "exact-stl-publication-study-v1"
+RECORD_SCHEMA_VERSION = "exact-stl-benchmark-record-v1"
+ANALYSIS_SCHEMA_VERSION = "exact-stl-publication-analysis-v1"
+SOLVED_STATUSES = frozenset(("OPTIMAL", "OPTIMAL_TOLERANCE"))
+NUMERICAL_STATUSES = frozenset(("NUMERICAL_UNKNOWN",))
+BASELINE_VARIANT = "lazy"
+ABLATION_VARIANTS = (
+    "eager",
+    "no-strong-branch",
+    "no-violation",
+)
+
+
+class AnalysisError(ValueError):
+    """Raised when study artifacts cannot support a valid comparison."""
+
+
+@dataclass(frozen=True)
+class LoadedRecord:
+    cell_id: str
+    variant: str
+    cell_configuration: Mapping[str, Any]
+    record: Mapping[str, Any]
+
+
+def _atomic_write(path: Path, content: str) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    temporary_name: str | None = None
+    try:
+        with tempfile.NamedTemporaryFile(
+            mode="w",
+            encoding="utf-8",
+            dir=path.parent,
+            prefix=f".{path.name}.",
+            suffix=".tmp",
+            delete=False,
+        ) as handle:
+            temporary_name = handle.name
+            handle.write(content)
+            handle.flush()
+            os.fsync(handle.fileno())
+        os.replace(temporary_name, path)
+        temporary_name = None
+    finally:
+        if temporary_name is not None:
+            try:
+                os.unlink(temporary_name)
+            except FileNotFoundError:
+                pass
+
+
+def _load_json(path: Path) -> Mapping[str, Any]:
+    try:
+        value = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError) as error:
+        raise AnalysisError(f"cannot read JSON artifact {path}: {error}") from error
+    if not isinstance(value, dict):
+        raise AnalysisError(f"JSON artifact must contain an object: {path}")
+    return value
+
+
+def _load_jsonl(path: Path) -> list[Mapping[str, Any]]:
+    records: list[Mapping[str, Any]] = []
+    try:
+        lines = path.read_text(encoding="utf-8").splitlines()
+    except OSError as error:
+        raise AnalysisError(f"cannot read JSONL artifact {path}: {error}") from error
+    for line_number, line in enumerate(lines, 1):
+        if not line.strip():
+            continue
+        try:
+            value = json.loads(line)
+        except json.JSONDecodeError as error:
+            raise AnalysisError(
+                f"invalid JSON at {path}:{line_number}: {error}"
+            ) from error
+        if not isinstance(value, dict):
+            raise AnalysisError(f"record at {path}:{line_number} is not an object")
+        records.append(value)
+    if not records:
+        raise AnalysisError(f"study cell has no benchmark records: {path}")
+    return records
+
+
+def _finite_float(value: Any, *, field: str) -> float:
+    try:
+        parsed = float(value)
+    except (TypeError, ValueError) as error:
+        raise AnalysisError(f"{field} must be numeric, got {value!r}") from error
+    if not math.isfinite(parsed):
+        raise AnalysisError(f"{field} must be finite, got {value!r}")
+    return parsed
+
+
+def _int(value: Any, *, field: str) -> int:
+    if isinstance(value, bool):
+        raise AnalysisError(f"{field} must be an integer, got {value!r}")
+    parsed = _finite_float(value, field=field)
+    if not parsed.is_integer():
+        raise AnalysisError(f"{field} must be an integer, got {value!r}")
+    return int(parsed)
+
+
+def _nested(record: Mapping[str, Any], *path: str) -> Any:
+    value: Any = record
+    for name in path:
+        if not isinstance(value, Mapping) or name not in value:
+            raise AnalysisError(f"benchmark record is missing {'.'.join(path)}")
+        value = value[name]
+    return value
+
+
+def _validate_cell_record(
+    cell_id: str,
+    configuration: Mapping[str, Any],
+    record: Mapping[str, Any],
+) -> None:
+    if record.get("schema_version") != RECORD_SCHEMA_VERSION:
+        raise AnalysisError(f"{cell_id} has an unsupported benchmark record schema")
+    expected = {
+        "scene": configuration.get("scene"),
+        "horizon": configuration.get("T"),
+        "seed": configuration.get("seed"),
+    }
+    for field, expected_value in expected.items():
+        if expected_value is None or record.get(field) != expected_value:
+            raise AnalysisError(
+                f"{cell_id} record/config mismatch for {field}: "
+                f"record={record.get(field)!r}, cell={expected_value!r}"
+            )
+    variant = configuration.get("variant")
+    solver_config = record.get("solver_config")
+    if not isinstance(solver_config, Mapping):
+        raise AnalysisError(f"{cell_id} record is missing solver_config")
+    expected_config = {
+        "page_size": configuration.get("page_size"),
+        "max_nodes": configuration.get("max_nodes"),
+        "probe_iterations": configuration.get("probe_iterations"),
+    }
+    for field, expected_value in expected_config.items():
+        if expected_value is not None and solver_config.get(field) != expected_value:
+            raise AnalysisError(
+                f"{cell_id} solver/config mismatch for {field}: "
+                f"record={solver_config.get(field)!r}, cell={expected_value!r}"
+            )
+    if variant == "eager" and (
+        solver_config.get("relaxation_completion_attempts") != 0
+        or solver_config.get("relaxation_completion_polish_attempts") != 0
+    ):
+        raise AnalysisError(f"{cell_id} eager variant still enables lazy completion")
+    if variant == "no-strong-branch" and solver_config.get(
+        "literal_events_per_round"
+    ) != 0:
+        raise AnalysisError(f"{cell_id} no-strong-branch variant is misconfigured")
+    if variant == "no-violation" and solver_config.get("use_violation_branching"):
+        raise AnalysisError(f"{cell_id} no-violation variant is misconfigured")
+    if record.get("objective_semantics") != (
+        "full_quadratic_tracking_objective_including_offset"
+    ):
+        raise AnalysisError(f"{cell_id} uses incompatible objective semantics")
+    _finite_float(_nested(record, "timing", "wall_solver_seconds"), field="wall time")
+    if record.get("validation_accepted") and record.get("validation") is None:
+        raise AnalysisError(f"{cell_id} accepts a missing validation result")
+
+
+def load_study(study_dir: Path) -> tuple[Mapping[str, Any], list[LoadedRecord]]:
+    study_dir = study_dir.resolve()
+    manifest = _load_json(study_dir / "manifest.json")
+    if manifest.get("schema_version") != STUDY_SCHEMA_VERSION:
+        raise AnalysisError("unsupported exact STL publication study schema")
+    if manifest.get("status") != "completed":
+        raise AnalysisError(
+            f"study must be completed before analysis, got {manifest.get('status')!r}"
+        )
+    cells = manifest.get("cells")
+    if not isinstance(cells, list) or not cells:
+        raise AnalysisError("study manifest has no cells")
+
+    loaded: list[LoadedRecord] = []
+    seen_cell_ids: set[str] = set()
+    source_states: set[tuple[Any, Any, Any]] = set()
+    for cell in cells:
+        if not isinstance(cell, Mapping):
+            raise AnalysisError("study manifest contains a non-object cell")
+        cell_id = str(cell.get("cell_id", ""))
+        if not cell_id or cell_id in seen_cell_ids:
+            raise AnalysisError(f"invalid or duplicate study cell id: {cell_id!r}")
+        seen_cell_ids.add(cell_id)
+        if cell.get("status") != "completed":
+            raise AnalysisError(f"study cell {cell_id} is not completed")
+        configuration = cell.get("configuration")
+        if not isinstance(configuration, Mapping):
+            raise AnalysisError(f"study cell {cell_id} has no configuration")
+        variant = str(configuration.get("variant", ""))
+        if variant not in (BASELINE_VARIANT, *ABLATION_VARIANTS):
+            raise AnalysisError(f"study cell {cell_id} has unknown variant {variant!r}")
+        suite_path = Path(str(cell.get("suite_path", "")))
+        if not suite_path.is_absolute():
+            suite_path = study_dir / suite_path
+        suite_manifest = _load_json(suite_path / "manifest.json")
+        if suite_manifest.get("status") != "completed":
+            raise AnalysisError(f"child suite for {cell_id} is not completed")
+        source = suite_manifest.get("source_provenance")
+        if not isinstance(source, Mapping) or source.get("tracked_dirty") is not False:
+            raise AnalysisError(f"child suite for {cell_id} is not from a clean source")
+        source_states.add(
+            (
+                source.get("revision"),
+                source.get("tracked_diff_sha256"),
+                source.get("benchmark_source_sha256"),
+            )
+        )
+        records_path = Path(str(suite_manifest.get("records_jsonl", "records.jsonl")))
+        if not records_path.is_absolute():
+            records_path = suite_path / records_path
+        for record in _load_jsonl(records_path):
+            _validate_cell_record(cell_id, configuration, record)
+            loaded.append(LoadedRecord(cell_id, variant, configuration, record))
+    if len(source_states) != 1:
+        raise AnalysisError("source provenance differs across study cells")
+    return manifest, loaded
+
+
+def _quantile(values: Iterable[float], probability: float) -> float | None:
+    ordered = sorted(values)
+    if not ordered:
+        return None
+    if len(ordered) == 1:
+        return ordered[0]
+    position = probability * (len(ordered) - 1)
+    lower = math.floor(position)
+    upper = math.ceil(position)
+    if lower == upper:
+        return ordered[lower]
+    fraction = position - lower
+    return ordered[lower] * (1.0 - fraction) + ordered[upper] * fraction
+
+
+def _record_key(item: LoadedRecord) -> tuple[Any, ...]:
+    record = item.record
+    config = item.cell_configuration
+    return (
+        record["scene"],
+        _int(record["horizon"], field="horizon"),
+        _int(record["seed"], field="seed"),
+        str(record["requested_backend"]),
+        str(record["timing_mode"]),
+        _int(record["repetition"], field="repetition"),
+        _int(config["page_size"], field="page_size"),
+        _int(config["max_nodes"], field="max_nodes"),
+        _int(config["probe_iterations"], field="probe_iterations"),
+    )
+
+
+def _base_row(item: LoadedRecord) -> dict[str, Any]:
+    record = item.record
+    config = item.cell_configuration
+    stats = record["stats"]
+    timing = record["timing"]
+    complexity = record.get("task_complexity", {})
+    if not isinstance(complexity, Mapping):
+        raise AnalysisError("task_complexity must be an object when present")
+    breakdown = timing.get("breakdown_seconds", {})
+    if not isinstance(breakdown, Mapping):
+        raise AnalysisError("timing.breakdown_seconds must be an object when present")
+    git = record.get("git", {})
+    if not isinstance(git, Mapping):
+        raise AnalysisError("git provenance must be an object when present")
+    wall = _finite_float(timing["wall_solver_seconds"], field="wall time")
+    gap_value = record.get("relative_gap")
+    relative_gap = (
+        float(gap_value)
+        if gap_value is not None and math.isfinite(float(gap_value))
+        else None
+    )
+    return {
+        "cell_id": item.cell_id,
+        "variant": item.variant,
+        "scene": record["scene"],
+        "horizon": record["horizon"],
+        "seed": record["seed"],
+        "backend": record["requested_backend"],
+        "timing_mode": record["timing_mode"],
+        "repetition": record["repetition"],
+        "page_size": config["page_size"],
+        "max_nodes": config["max_nodes"],
+        "probe_iterations": config["probe_iterations"],
+        "source_revision": git.get("revision"),
+        **{
+            field: complexity.get(field)
+            for field in (
+                "event_count",
+                "precedence_count",
+                "always_predicate_count",
+                "strong_until_count",
+                "event_group_count",
+                "event_total_options",
+                "obstacle_count",
+                "obstacle_group_count",
+                "obstacle_total_options",
+                "logical_group_count",
+                "logical_total_options",
+            )
+        },
+        "status": record["status"],
+        "solved": record["status"] in SOLVED_STATUSES,
+        "numerical_unknown": record["status"] in NUMERICAL_STATUSES,
+        "validation_accepted": bool(record["validation_accepted"]),
+        "wall_solver_seconds": wall,
+        **{
+            f"timing_{field}_seconds": breakdown.get(field)
+            for field in (
+                "setup",
+                "search_host",
+                "probe_device",
+                "probe_metadata_transfer",
+                "polish_refinement",
+                "validation_host",
+            )
+        },
+        "objective_upper_bound": record.get("objective_upper_bound"),
+        "objective_lower_bound": record.get("objective_lower_bound"),
+        "relative_gap": relative_gap,
+        "nodes_created": stats["nodes_created"],
+        "nodes_processed": stats["nodes_processed"],
+        "probe_batches": stats["probe_batches"],
+        "probe_lanes": stats["probe_lanes"],
+        "padded_lanes": stats["padded_lanes"],
+        "probe_lanes_per_second": (
+            _finite_float(stats["probe_lanes"], field="probe_lanes") / wall
+            if wall > 0.0
+            else None
+        ),
+        "learned_nogoods": stats["learned_nogoods"],
+        "literal_cuts": stats["literal_cuts"],
+        "bound_prunes": stats["bound_prunes"],
+        "certificate_prunes": stats["certificate_prunes"],
+        "completion_closures": stats["relaxation_completion_closures"],
+    }
+
+
+def build_run_rows(records: Sequence[LoadedRecord]) -> list[dict[str, Any]]:
+    return [_base_row(item) for item in records]
+
+
+def _aggregate_group(items: Sequence[Mapping[str, Any]]) -> dict[str, Any]:
+    wall = [_finite_float(item["wall_solver_seconds"], field="wall time") for item in items]
+    gaps = [
+        _finite_float(item["relative_gap"], field="relative_gap")
+        for item in items
+        if item.get("relative_gap") is not None
+    ]
+    nodes = [_finite_float(item["nodes_processed"], field="nodes") for item in items]
+    lanes = [
+        _finite_float(item["probe_lanes_per_second"], field="throughput")
+        for item in items
+        if item.get("probe_lanes_per_second") is not None
+    ]
+    count = len(items)
+    aggregate = {
+        "runs": count,
+        "solved_rate": sum(bool(item["solved"]) for item in items) / count,
+        "incumbent_rate": sum(bool(item["validation_accepted"]) for item in items)
+        / count,
+        "numerical_unknown_rate": sum(
+            bool(item["numerical_unknown"]) for item in items
+        )
+        / count,
+        "wall_median_seconds": statistics.median(wall),
+        "wall_p95_seconds": _quantile(wall, 0.95),
+        "gap_median": statistics.median(gaps) if gaps else None,
+        "gap_p95": _quantile(gaps, 0.95),
+        "nodes_processed_median": statistics.median(nodes),
+        "probe_lanes_per_second_median": statistics.median(lanes) if lanes else None,
+    }
+    for field in (
+        "event_count",
+        "event_group_count",
+        "event_total_options",
+        "obstacle_count",
+        "obstacle_group_count",
+        "obstacle_total_options",
+        "logical_group_count",
+        "logical_total_options",
+        "timing_setup_seconds",
+        "timing_search_host_seconds",
+        "timing_probe_device_seconds",
+        "timing_probe_metadata_transfer_seconds",
+        "timing_polish_refinement_seconds",
+        "timing_validation_host_seconds",
+    ):
+        values = [
+            _finite_float(item[field], field=field)
+            for item in items
+            if item.get(field) is not None
+        ]
+        aggregate[f"{field}_median"] = (
+            statistics.median(values) if values else None
+        )
+    return aggregate
+
+
+def build_scaling_rows(run_rows: Sequence[Mapping[str, Any]]) -> list[dict[str, Any]]:
+    groups: dict[tuple[Any, ...], list[Mapping[str, Any]]] = {}
+    fields = (
+        "variant",
+        "scene",
+        "horizon",
+        "backend",
+        "timing_mode",
+        "page_size",
+        "max_nodes",
+        "probe_iterations",
+    )
+    for row in run_rows:
+        groups.setdefault(tuple(row[field] for field in fields), []).append(row)
+    output = []
+    for key, items in sorted(groups.items(), key=lambda pair: tuple(map(str, pair[0]))):
+        output.append({**dict(zip(fields, key)), **_aggregate_group(items)})
+    return output
+
+
+def build_stability_rows(run_rows: Sequence[Mapping[str, Any]]) -> list[dict[str, Any]]:
+    groups: dict[tuple[Any, ...], list[Mapping[str, Any]]] = {}
+    fields = (
+        "variant",
+        "scene",
+        "horizon",
+        "backend",
+        "timing_mode",
+        "page_size",
+        "max_nodes",
+        "probe_iterations",
+    )
+    for row in run_rows:
+        groups.setdefault(tuple(row[field] for field in fields), []).append(row)
+    output = []
+    for key, items in sorted(groups.items(), key=lambda pair: tuple(map(str, pair[0]))):
+        seeds = sorted({_int(item["seed"], field="seed") for item in items})
+        aggregate = _aggregate_group(items)
+        aggregate["seed_count"] = len(seeds)
+        aggregate["seeds"] = " ".join(map(str, seeds))
+        output.append({**dict(zip(fields, key)), **aggregate})
+    return output
+
+
+def _index_unique(
+    records: Sequence[LoadedRecord],
+    *,
+    selector,
+) -> dict[tuple[Any, ...], LoadedRecord]:
+    indexed: dict[tuple[Any, ...], LoadedRecord] = {}
+    for item in records:
+        if not selector(item):
+            continue
+        key = _record_key(item)
+        if key in indexed:
+            raise AnalysisError(f"duplicate paired record for key {key!r}")
+        indexed[key] = item
+    return indexed
+
+
+def build_ablation_rows(records: Sequence[LoadedRecord]) -> list[dict[str, Any]]:
+    baseline = _index_unique(records, selector=lambda item: item.variant == BASELINE_VARIANT)
+    present_variants = {item.variant for item in records}
+    if not baseline and present_variants - {BASELINE_VARIANT}:
+        raise AnalysisError("ablation records require a paired lazy baseline")
+    output: list[dict[str, Any]] = []
+    for variant in ABLATION_VARIANTS:
+        if variant not in present_variants:
+            continue
+        compared = _index_unique(records, selector=lambda item, v=variant: item.variant == v)
+        if set(compared) != set(baseline):
+            missing = len(set(baseline) - set(compared))
+            extra = len(set(compared) - set(baseline))
+            raise AnalysisError(
+                f"ablation {variant} is not paired with lazy: missing={missing}, extra={extra}"
+            )
+        for key in sorted(baseline, key=lambda item: tuple(map(str, item))):
+            lazy = _base_row(baseline[key])
+            other = _base_row(compared[key])
+            lazy_wall = _finite_float(lazy["wall_solver_seconds"], field="lazy wall")
+            other_wall = _finite_float(other["wall_solver_seconds"], field="ablation wall")
+            lazy_gap = lazy.get("relative_gap")
+            other_gap = other.get("relative_gap")
+            output.append(
+                {
+                    "ablation": variant,
+                    **{
+                        field: lazy[field]
+                        for field in (
+                            "scene",
+                            "horizon",
+                            "seed",
+                            "backend",
+                            "timing_mode",
+                            "repetition",
+                            "page_size",
+                            "max_nodes",
+                            "probe_iterations",
+                        )
+                    },
+                    "lazy_status": lazy["status"],
+                    "ablation_status": other["status"],
+                    "lazy_solved": lazy["solved"],
+                    "ablation_solved": other["solved"],
+                    "lazy_wall_seconds": lazy_wall,
+                    "ablation_wall_seconds": other_wall,
+                    "speedup_vs_ablation": other_wall / lazy_wall,
+                    "lazy_gap": lazy_gap,
+                    "ablation_gap": other_gap,
+                    "gap_reduction": (
+                        _finite_float(other_gap, field="ablation gap")
+                        - _finite_float(lazy_gap, field="lazy gap")
+                        if lazy_gap is not None and other_gap is not None
+                        else None
+                    ),
+                    "lazy_nodes": lazy["nodes_processed"],
+                    "ablation_nodes": other["nodes_processed"],
+                }
+            )
+    return output
+
+
+def build_backend_rows(records: Sequence[LoadedRecord]) -> list[dict[str, Any]]:
+    def backend_key(item: LoadedRecord) -> tuple[Any, ...]:
+        key = list(_record_key(item))
+        del key[3]
+        return (item.variant, *key)
+
+    indexed: dict[str, dict[tuple[Any, ...], LoadedRecord]] = {"cpu": {}, "cuda": {}}
+    for item in records:
+        backend = str(item.record["requested_backend"])
+        if backend not in indexed:
+            continue
+        key = backend_key(item)
+        if key in indexed[backend]:
+            raise AnalysisError(f"duplicate backend record for key {key!r}")
+        indexed[backend][key] = item
+    if not indexed["cpu"] or not indexed["cuda"]:
+        return []
+    if set(indexed["cpu"]) != set(indexed["cuda"]):
+        raise AnalysisError("CPU and CUDA records are not exactly paired")
+    output = []
+    for key in sorted(indexed["cpu"], key=lambda item: tuple(map(str, item))):
+        cpu = _base_row(indexed["cpu"][key])
+        cuda = _base_row(indexed["cuda"][key])
+        cpu_wall = _finite_float(cpu["wall_solver_seconds"], field="CPU wall")
+        cuda_wall = _finite_float(cuda["wall_solver_seconds"], field="CUDA wall")
+        output.append(
+            {
+                "variant": cpu["variant"],
+                **{
+                    field: cpu[field]
+                    for field in (
+                        "scene",
+                        "horizon",
+                        "seed",
+                        "timing_mode",
+                        "repetition",
+                        "page_size",
+                        "max_nodes",
+                        "probe_iterations",
+                    )
+                },
+                "cpu_status": cpu["status"],
+                "cuda_status": cuda["status"],
+                "cpu_wall_seconds": cpu_wall,
+                "cuda_wall_seconds": cuda_wall,
+                "cpu_over_cuda_speedup": cpu_wall / cuda_wall,
+                "cpu_gap": cpu["relative_gap"],
+                "cuda_gap": cuda["relative_gap"],
+            }
+        )
+    return output
+
+
+def _csv_text(rows: Sequence[Mapping[str, Any]]) -> str:
+    if not rows:
+        return ""
+    fieldnames: list[str] = []
+    for row in rows:
+        for key in row:
+            if key not in fieldnames:
+                fieldnames.append(key)
+    import io
+
+    handle = io.StringIO(newline="")
+    writer = csv.DictWriter(handle, fieldnames=fieldnames, lineterminator="\n")
+    writer.writeheader()
+    writer.writerows(rows)
+    return handle.getvalue()
+
+
+def _markdown_summary(
+    run_rows: Sequence[Mapping[str, Any]],
+    scaling_rows: Sequence[Mapping[str, Any]],
+    ablation_rows: Sequence[Mapping[str, Any]],
+    backend_rows: Sequence[Mapping[str, Any]],
+) -> str:
+    solved = sum(bool(row["solved"]) for row in run_rows)
+    accepted = sum(bool(row["validation_accepted"]) for row in run_rows)
+    unknown = sum(bool(row["numerical_unknown"]) for row in run_rows)
+    lines = [
+        "# Exact STL Publication Study",
+        "",
+        f"- Records: {len(run_rows)}",
+        f"- Solved: {solved}/{len(run_rows)}",
+        f"- Validated incumbents: {accepted}/{len(run_rows)}",
+        f"- Numerical unknown: {unknown}/{len(run_rows)}",
+        f"- Scaling cohorts: {len(scaling_rows)}",
+        f"- Paired ablation records: {len(ablation_rows)}",
+        f"- Paired CPU/CUDA records: {len(backend_rows)}",
+        "",
+        "`runs.csv` contains every repetition; `scaling.csv` and "
+        "`stability.csv` aggregate seeds/repetitions; `ablations.csv` and "
+        "`backends.csv` contain strict paired comparisons.",
+        "",
+        "Warm and cold timing modes are never pooled. Empty `backends.csv` means "
+        "that the study did not include a complete CPU/CUDA pairing.",
+        "",
+    ]
+    return "\n".join(lines)
+
+
+def analyze(study_dir: Path, output_dir: Path) -> Mapping[str, Any]:
+    manifest, records = load_study(study_dir)
+    run_rows = build_run_rows(records)
+    scaling_rows = build_scaling_rows(run_rows)
+    stability_rows = build_stability_rows(run_rows)
+    ablation_rows = build_ablation_rows(records)
+    backend_rows = build_backend_rows(records)
+    output_dir = output_dir.resolve()
+    if output_dir.exists() and any(output_dir.iterdir()):
+        raise FileExistsError(f"refusing to use nonempty output directory: {output_dir}")
+    output_dir.mkdir(parents=True, exist_ok=True)
+    payload = {
+        "schema_version": ANALYSIS_SCHEMA_VERSION,
+        "study_schema_version": manifest["schema_version"],
+        "study_id": manifest.get("study_id"),
+        "record_count": len(run_rows),
+        "variants": sorted({record.variant for record in records}),
+        "backends": sorted(
+            {str(record.record["requested_backend"]) for record in records}
+        ),
+        "scaling_cohort_count": len(scaling_rows),
+        "ablation_pair_count": len(ablation_rows),
+        "backend_pair_count": len(backend_rows),
+    }
+    _atomic_write(output_dir / "runs.csv", _csv_text(run_rows))
+    _atomic_write(output_dir / "scaling.csv", _csv_text(scaling_rows))
+    _atomic_write(output_dir / "stability.csv", _csv_text(stability_rows))
+    _atomic_write(output_dir / "ablations.csv", _csv_text(ablation_rows))
+    _atomic_write(output_dir / "backends.csv", _csv_text(backend_rows))
+    _atomic_write(
+        output_dir / "summary.json",
+        json.dumps(payload, indent=2, sort_keys=True, allow_nan=False) + "\n",
+    )
+    _atomic_write(
+        output_dir / "README.md",
+        _markdown_summary(run_rows, scaling_rows, ablation_rows, backend_rows),
+    )
+    return payload
+
+
+def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
+    parser = argparse.ArgumentParser(
+        description="Validate and aggregate an exact STL publication study"
+    )
+    parser.add_argument("--study-dir", type=Path, required=True)
+    parser.add_argument("--output-dir", type=Path, required=True)
+    return parser.parse_args(argv)
+
+
+def main(argv: Sequence[str] | None = None) -> int:
+    args = parse_args(argv)
+    payload = analyze(args.study_dir, args.output_dir)
+    print(
+        f"analyzed records={payload['record_count']} "
+        f"ablation_pairs={payload['ablation_pair_count']} "
+        f"backend_pairs={payload['backend_pair_count']} output={args.output_dir}",
+        flush=True,
+    )
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

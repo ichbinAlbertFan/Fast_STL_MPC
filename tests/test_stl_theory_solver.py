@@ -179,6 +179,11 @@ def test_root_domain_conflict_is_counted():
     assert solved.status == TheorySolveStatus.INFEASIBLE
     assert solved.stats.logical_conflicts == 1
     assert solved.stats.nodes_processed == 0
+    assert solved.stats.setup_ms == pytest.approx(solved.stats.elapsed_ms)
+    assert solved.stats.search_host_ms == 0.0
+    assert solved.stats.probe_device_ms == 0.0
+    assert solved.stats.polish_refinement_ms == 0.0
+    assert solved.stats.validation_host_ms == 0.0
 
 
 def test_exact_solver_rejects_float32_base_qp():
@@ -295,6 +300,22 @@ def test_exact_event_solver_matches_exhaustive_qp_reference():
     assert solved.relative_gap <= solver_config().objective_tolerance
     assert solved.stats.strong_branch_bound_probes >= 2
     assert solved.stats.strong_branch_groups >= 1
+    timing_total = sum(
+        (
+            solved.stats.setup_ms,
+            solved.stats.search_host_ms,
+            solved.stats.probe_device_ms,
+            solved.stats.probe_metadata_transfer_ms,
+            solved.stats.polish_refinement_ms,
+            solved.stats.validation_host_ms,
+        )
+    )
+    assert timing_total == pytest.approx(solved.stats.elapsed_ms, abs=1e-6)
+    assert solved.stats.setup_ms > 0.0
+    assert solved.stats.probe_device_ms > 0.0
+    assert solved.stats.probe_metadata_transfer_ms >= 0.0
+    assert solved.stats.search_host_ms >= 0.0
+    assert solved.stats.validation_host_ms > 0.0
 
     without_lookahead = solve_event_stl_miqp(
         base,

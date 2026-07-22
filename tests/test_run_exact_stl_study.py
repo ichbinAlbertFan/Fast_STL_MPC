@@ -1,0 +1,346 @@
+from __future__ import annotations
+
+import ast
+import json
+from pathlib import Path
+from types import SimpleNamespace
+
+import pytest
+
+from experiments import run_exact_stl_study as study
+
+
+def _help_text() -> str:
+    return " ".join(
+        (
+            "--output-dir",
+            "--scenes",
+            "--seeds",
+            "--backends",
+            "--T",
+            "--page-size",
+            "--max-nodes",
+            "--probe-iterations",
+            "--relaxation-completions",
+            "--completion-polishes",
+            "--lookahead-groups",
+            "--no-violation-branching",
+        )
+    )
+
+
+def _provenance(suffix: str = "a") -> dict[str, object]:
+    return {
+        "revision": suffix * 40,
+        "tracked_dirty": False,
+        "tracked_diff_sha256": suffix * 64,
+        "study_source_sha256": suffix * 64,
+    }
+
+
+def _args(output: Path, *extra: str):
+    return study.parse_args(
+        (
+            "--output-dir",
+            str(output),
+            "--scenes",
+            "warehouse_dag",
+            "--T",
+            "20",
+            "--seeds",
+            "0",
+            "--page-sizes",
+            "16",
+            "--node-limits",
+            "64",
+            "--probe-iterations",
+            "80",
+            "--backends",
+            "cpu",
+            "--cold-repetitions",
+            "0",
+            "--warm-repetitions",
+            "2",
+            *extra,
+        )
+    )
+
+
+def test_study_coordinator_has_no_jax_or_project_imports():
+    source = Path(study.__file__).read_text(encoding="utf-8")
+    tree = ast.parse(source)
+    imported_roots: set[str] = set()
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Import):
+            imported_roots.update(alias.name.split(".", 1)[0] for alias in node.names)
+        elif isinstance(node, ast.ImportFrom) and node.module:
+            imported_roots.add(node.module.split(".", 1)[0])
+
+    assert "jax" not in imported_roots
+    assert "jaxlib" not in imported_roots
+    assert "numpy" not in imported_roots
+    assert "primal_dual_ilqr" not in imported_roots
+    assert "experiments" not in imported_roots
+
+
+def test_grid_ids_are_stable_and_variants_have_real_overrides(tmp_path: Path):
+    common = (
+        "--scenes",
+        "moving_until",
+        "warehouse_dag",
+        "--T",
+        "24",
+        "20",
+        "--seeds",
+        "2",
+        "1",
+        "--page-sizes",
+        "32",
+        "16",
+        "--node-limits",
+        "128",
+        "--probe-iterations",
+        "90",
+        "--variants",
+        "no-violation",
+        "no-strong-branch",
+        "eager",
+        "lazy",
+        "--backends",
+        "cuda",
+        "cpu",
+        "--cold-repetitions",
+        "0",
+        "--warm-repetitions",
+        "1",
+    )
+    first = study.parse_args(("--output-dir", str(tmp_path / "a"), *common))
+    second = study.parse_args(
+        (
+            "--output-dir",
+            str(tmp_path / "b"),
+            "--scenes",
+            "warehouse_dag",
+            "moving_until",
+            "--T",
+            "20",
+            "24",
+            "--seeds",
+            "1",
+            "2",
+            "--page-sizes",
+            "16",
+            "32",
+            "--node-limits",
+            "128",
+            "--probe-iterations",
+            "90",
+            "--variants",
+            "lazy",
+            "eager",
+            "no-strong-branch",
+            "no-violation",
+            "--backends",
+            "cpu",
+            "cuda",
+            "--cold-repetitions",
+            "0",
+            "--warm-repetitions",
+            "1",
+        )
+    )
+
+    first_cells = study.build_cells(first)
+    second_cells = study.build_cells(second)
+    assert len(first_cells) == 64
+    assert [cell.cell_id for cell in first_cells] == [
+        cell.cell_id for cell in second_cells
+    ]
+    assert [dict(cell.configuration) for cell in first_cells] == [
+        dict(cell.configuration) for cell in second_cells
+    ]
+
+    controls = {
+        cell.configuration["variant"]: cell.configuration
+        for cell in first_cells
+        if cell.configuration["scene"] == "warehouse_dag"
+        and cell.configuration["T"] == 20
+        and cell.configuration["seed"] == 1
+        and cell.configuration["page_size"] == 16
+    }
+    assert controls["lazy"]["relaxation_completions"] == 64
+    assert controls["lazy"]["completion_polishes"] == 8
+    assert controls["eager"]["relaxation_completions"] == 0
+    assert controls["eager"]["completion_polishes"] == 0
+    assert controls["no-strong-branch"]["lookahead_groups"] == 0
+    assert controls["no-violation"]["violation_branching"] is False
+
+
+@pytest.mark.parametrize(
+    ("variant", "missing"),
+    (
+        ("eager", "--completion-polishes"),
+        ("no-strong-branch", "--lookahead-groups"),
+        ("no-violation", "--no-violation-branching"),
+    ),
+)
+def test_unsupported_ablation_fails_explicitly(variant: str, missing: str):
+    help_text = _help_text().replace(missing, "")
+
+    with pytest.raises(RuntimeError, match=variant):
+        study._validate_suite_capabilities(help_text, (variant,))
+
+
+def test_dry_run_writes_atomic_plan_without_launching_suites(
+    tmp_path: Path, monkeypatch, capsys
+):
+    output = tmp_path / "dry-study"
+    monkeypatch.setattr(study, "_suite_help_text", lambda executable: _help_text())
+    monkeypatch.setattr(study, "_git_provenance", _provenance)
+    monkeypatch.setattr(
+        study.subprocess,
+        "run",
+        lambda *args, **kwargs: pytest.fail("dry-run launched a child suite"),
+    )
+
+    code = study.main(
+        (
+            "--output-dir",
+            str(output),
+            "--scenes",
+            "warehouse_dag",
+            "--T",
+            "20",
+            "32",
+            "--seeds",
+            "7",
+            "--page-sizes",
+            "16",
+            "--node-limits",
+            "64",
+            "--probe-iterations",
+            "80",
+            "--variants",
+            "lazy",
+            "eager",
+            "--backends",
+            "cuda",
+            "--dry-run",
+        )
+    )
+
+    assert code == 0
+    manifest = json.loads((output / "manifest.json").read_text(encoding="utf-8"))
+    assert manifest["schema_version"] == study.STUDY_SCHEMA_VERSION
+    assert manifest["status"] == "dry_run"
+    assert manifest["cell_count"] == 4
+    assert {cell["status"] for cell in manifest["cells"]} == {"planned"}
+    assert all(
+        Path(cell["suite_path"]).parent.name == cell["cell_id"]
+        for cell in manifest["cells"]
+    )
+    assert not tuple(output.rglob("*.tmp"))
+    assert "planned cells=4" in capsys.readouterr().out
+
+
+def test_completed_cell_validates_child_manifest_and_records_status(
+    tmp_path: Path, monkeypatch
+):
+    output = tmp_path / "study"
+    provenance = _provenance()
+    monkeypatch.setattr(study, "_suite_help_text", lambda executable: _help_text())
+    monkeypatch.setattr(study, "_git_provenance", lambda: dict(provenance))
+
+    def fake_run(command, *, cwd, stdout, stderr, text, check):
+        del cwd, stderr, text, check
+        output_index = command.index("--output-dir") + 1
+        suite_path = Path(command[output_index])
+        suite_path.mkdir(parents=True)
+        arguments = {
+            "scenes": ["warehouse_dag"],
+            "seeds": [0],
+            "backends": ["cpu"],
+            "cold_repetitions": 0,
+            "warm_repetitions": 2,
+            "order_seed": 20260722,
+            "T": 20,
+            "page_size": 16,
+            "max_nodes": 64,
+            "probe_iterations": 80,
+            "lookahead_groups": 1,
+            "objective_tolerance": 1e-3,
+            "relaxation_completions": 64,
+            "completion_polishes": 8,
+            "completion_max_unresolved_events": 0,
+            "violation_branching": True,
+            "polish_iterations": 900,
+            "leaf_polish_iterations": 900,
+            "sampled_only": False,
+        }
+        payload = {
+            "schema_version": study.SUITE_SCHEMA_VERSION,
+            "suite_id": "suite-test",
+            "status": "completed",
+            "arguments": arguments,
+            "record_count": 2,
+        }
+        (suite_path / "manifest.json").write_text(
+            json.dumps(payload), encoding="utf-8"
+        )
+        (suite_path / "records.jsonl").write_text("{}\n{}\n", encoding="utf-8")
+        stdout.write("completed\n")
+        return SimpleNamespace(returncode=0)
+
+    monkeypatch.setattr(study.subprocess, "run", fake_run)
+
+    assert study.main(tuple(str(value) for value in (
+        "--output-dir", output,
+        "--scenes", "warehouse_dag",
+        "--T", 20,
+        "--seeds", 0,
+        "--page-sizes", 16,
+        "--node-limits", 64,
+        "--probe-iterations", 80,
+        "--backends", "cpu",
+        "--cold-repetitions", 0,
+        "--warm-repetitions", 2,
+    ))) == 0
+
+    manifest = json.loads((output / "manifest.json").read_text(encoding="utf-8"))
+    assert manifest["status"] == "completed"
+    assert manifest["cell_count"] == 1
+    cell = manifest["cells"][0]
+    assert cell["status"] == "completed"
+    assert cell["suite_id"] == "suite-test"
+    assert cell["record_count"] == 2
+    assert cell["suite_manifest_sha256"]
+    assert cell["suite_records_sha256"]
+    assert cell["log_sha256"]
+
+
+def test_nonempty_output_is_never_overwritten(tmp_path: Path, monkeypatch):
+    output = tmp_path / "existing"
+    output.mkdir()
+    marker = output / "keep.txt"
+    marker.write_text("keep", encoding="utf-8")
+
+    with pytest.raises(FileExistsError, match="nonempty"):
+        study.main(("--output-dir", str(output), "--dry-run"))
+
+    assert marker.read_text(encoding="utf-8") == "keep"
+
+
+def test_source_change_invalidates_a_completed_child_process(
+    tmp_path: Path, monkeypatch
+):
+    args = _args(tmp_path / "source-change")
+    cell = study.build_cells(args)[0]
+    monkeypatch.setattr(
+        study.subprocess,
+        "run",
+        lambda *arguments, **keywords: SimpleNamespace(returncode=0),
+    )
+    monkeypatch.setattr(study, "_git_provenance", lambda: _provenance("b"))
+
+    with pytest.raises(RuntimeError, match="source state changed"):
+        study._run_cell(cell, source_provenance=_provenance("a"))

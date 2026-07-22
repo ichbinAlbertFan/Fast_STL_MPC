@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from contextlib import contextmanager
 from dataclasses import dataclass, field, replace
 from enum import IntEnum
 from heapq import heappop, heappush
@@ -207,6 +208,12 @@ class TheorySolveStats:
     probe_lanes: int
     padded_lanes: int
     materialization_replays: int
+    setup_ms: float
+    search_host_ms: float
+    probe_device_ms: float
+    probe_metadata_transfer_ms: float
+    polish_refinement_ms: float
+    validation_host_ms: float
     elapsed_ms: float
 
 
@@ -258,6 +265,67 @@ class _RelaxationCandidate:
     validation: TrajectoryValidation
 
 
+@dataclass
+class _TimingAccumulator:
+    setup_seconds: float = 0.0
+    probe_device_seconds: float = 0.0
+    probe_metadata_transfer_seconds: float = 0.0
+    polish_refinement_seconds: float = 0.0
+    validation_host_seconds: float = 0.0
+
+    @contextmanager
+    def validation(self):
+        started = time.perf_counter()
+        try:
+            yield
+        finally:
+            self.validation_host_seconds += time.perf_counter() - started
+
+
+def _block_until_ready_tree(value) -> None:
+    """Synchronize every JAX array reachable from lightweight containers."""
+    if value is None:
+        return
+    if callable(getattr(value, "block_until_ready", None)):
+        jax.block_until_ready(value)
+        return
+    if isinstance(value, dict):
+        for item in value.values():
+            _block_until_ready_tree(item)
+        return
+    if isinstance(value, (tuple, list)):
+        for item in value:
+            _block_until_ready_tree(item)
+        return
+    attributes = getattr(value, "__dict__", None)
+    if attributes is not None:
+        for item in attributes.values():
+            _block_until_ready_tree(item)
+
+
+def _timing_breakdown_ms(
+    timings: _TimingAccumulator,
+    elapsed_seconds: float,
+) -> dict[str, float]:
+    classified = (
+        timings.setup_seconds
+        + timings.probe_device_seconds
+        + timings.probe_metadata_transfer_seconds
+        + timings.polish_refinement_seconds
+        + timings.validation_host_seconds
+    )
+    return {
+        "setup_ms": 1e3 * timings.setup_seconds,
+        "search_host_ms": 1e3 * max(0.0, elapsed_seconds - classified),
+        "probe_device_ms": 1e3 * timings.probe_device_seconds,
+        "probe_metadata_transfer_ms": (
+            1e3 * timings.probe_metadata_transfer_seconds
+        ),
+        "polish_refinement_ms": 1e3 * timings.polish_refinement_seconds,
+        "validation_host_ms": 1e3 * timings.validation_host_seconds,
+    }
+
+
 @dataclass(frozen=True)
 class _CertificateSummary:
     status: MapsStatus
@@ -303,10 +371,12 @@ class _ProbeRuntime:
         basis: WitnessProbeBasis,
         config: TheorySolverConfig,
         counters: dict[str, int],
+        timings: _TimingAccumulator | None = None,
     ) -> None:
         self.base = base
         self.config = config
         self.counters = counters
+        self.timings = timings
         groups = tuple(
             tuple(choice.rows for choice in group)
             for group in basis.event_groups + basis.obstacle_groups
@@ -371,6 +441,30 @@ class _ProbeRuntime:
 
         self.metadata_kernel = jax.jit(metadata_kernel)
 
+    def synchronize_setup(self) -> None:
+        _block_until_ready_tree(
+            (
+                self.metric,
+                self.factor,
+                self.dual_factor,
+                self.strong_convexity,
+            )
+        )
+
+    def _record_seconds(self, field_name: str, elapsed: float) -> None:
+        timings = getattr(self, "timings", None)
+        if timings is not None:
+            setattr(timings, field_name, getattr(timings, field_name) + elapsed)
+
+    def _device_get_probe(self, value):
+        started = time.perf_counter()
+        result = jax.device_get(value)
+        self._record_seconds(
+            "probe_metadata_transfer_seconds",
+            time.perf_counter() - started,
+        )
+        return result
+
     def solve(
         self,
         rows: tuple[NodeRows, ...],
@@ -389,9 +483,11 @@ class _ProbeRuntime:
             actual = len(page)
             page.extend([page[-1]] * (page_size - actual))
             batched_rows = stack_nodes(page)
+            _block_until_ready_tree(batched_rows)
             page_need_full = need_full[start:start + actual]
             solved = None
             if any(page_need_full):
+                device_started = time.perf_counter()
                 solved = self.probe_kernel(
                     self.base,
                     batched_rows,
@@ -405,7 +501,12 @@ class _ProbeRuntime:
                     self.dual_factor,
                     self.strong_convexity,
                 )
-                metadata = jax.device_get(
+                _block_until_ready_tree((solved, bounds))
+                self._record_seconds(
+                    "probe_device_seconds",
+                    time.perf_counter() - device_started,
+                )
+                metadata = self._device_get_probe(
                     (
                         solved.result.status,
                         solved.certificate.certified,
@@ -415,21 +516,27 @@ class _ProbeRuntime:
                     )
                 )
             else:
-                metadata = jax.device_get(
-                    self.metadata_kernel(
-                        self.base,
-                        batched_rows,
-                        self.metric,
-                        self.factor,
-                        self.dual_factor,
-                        self.strong_convexity,
-                    )
+                device_started = time.perf_counter()
+                metadata_device = self.metadata_kernel(
+                    self.base,
+                    batched_rows,
+                    self.metric,
+                    self.factor,
+                    self.dual_factor,
+                    self.strong_convexity,
                 )
+                _block_until_ready_tree(metadata_device)
+                self._record_seconds(
+                    "probe_device_seconds",
+                    time.perf_counter() - device_started,
+                )
+                metadata = self._device_get_probe(metadata_device)
             self.counters["probe_batches"] += 1
             self.counters["probe_lanes"] += actual
             self.counters["padded_lanes"] += page_size - actual
             initial_certified = np.asarray(metadata[1])
             if solved is None and bool(np.any(initial_certified[:actual])):
+                device_started = time.perf_counter()
                 solved = self.probe_kernel(
                     self.base,
                     batched_rows,
@@ -443,7 +550,12 @@ class _ProbeRuntime:
                     self.dual_factor,
                     self.strong_convexity,
                 )
-                metadata = jax.device_get(
+                _block_until_ready_tree((solved, bounds))
+                self._record_seconds(
+                    "probe_device_seconds",
+                    time.perf_counter() - device_started,
+                )
+                metadata = self._device_get_probe(
                     (
                         solved.result.status,
                         solved.certificate.certified,
@@ -495,6 +607,8 @@ class _ProbeRuntime:
             actual = len(page)
             page.extend([page[-1]] * (page_size - actual))
             batched_rows = stack_nodes(page)
+            _block_until_ready_tree(batched_rows)
+            device_started = time.perf_counter()
             solved = self.probe_kernel(
                 self.base,
                 batched_rows,
@@ -508,7 +622,12 @@ class _ProbeRuntime:
                 self.dual_factor,
                 self.strong_convexity,
             )
-            metadata = jax.device_get(
+            _block_until_ready_tree((solved, bounds))
+            self._record_seconds(
+                "probe_device_seconds",
+                time.perf_counter() - device_started,
+            )
+            metadata = self._device_get_probe(
                 (
                     solved.result.status,
                     solved.certificate.certified,
@@ -581,6 +700,7 @@ class _ProbeRuntime:
         *,
         primal_only: bool = False,
     ) -> _ProbeEvaluation:
+        refinement_started = time.perf_counter()
         transported = (
             initialize_maps_state(
                 self.base,
@@ -591,6 +711,7 @@ class _ProbeRuntime:
             if primal_only
             else warm_start
         )
+        _block_until_ready_tree(transported)
         polished = exact_polish(
             self.polish_config,
             self.base,
@@ -605,7 +726,6 @@ class _ProbeRuntime:
             self.dual_factor,
             self.strong_convexity,
         )
-        jax.block_until_ready(bound.value)
         certificate = verify_box_farkas_ray(
             self.base.A,
             self.base.B,
@@ -618,19 +738,29 @@ class _ProbeRuntime:
             atol=self.config.eps_infeas,
             rtol=self.config.eps_infeas,
         )
+        numerical_conflict = jnp.asarray(False)
+        _block_until_ready_tree(
+            (polished, bound, certificate, numerical_conflict)
+        )
+        status = _maps_status(polished)
+        bound_value = _host_float(bound.value)
+        bound_valid = _host_bool(bound.valid)
+        self._record_seconds(
+            "polish_refinement_seconds",
+            time.perf_counter() - refinement_started,
+        )
         return _ProbeEvaluation(
             probe=MapsProbeResult(
                 polished,
                 certificate,
-                jnp.asarray(False),
+                numerical_conflict,
             ),
-            status=_maps_status(polished),
+            status=status,
             certified=False,
             numerical_conflict=False,
             lower_bound=(
-                _host_float(bound.value)
-                if _host_bool(bound.valid)
-                and np.isfinite(_host_float(bound.value))
+                bound_value
+                if bound_valid and np.isfinite(bound_value)
                 else None
             ),
         )
@@ -1573,12 +1703,13 @@ def solve_event_stl_miqp(
     moving AABB outside-set face disjunctions. Continuous obstacle clearance is
     checked separately before a trajectory is accepted as an incumbent.
     """
+    started = time.perf_counter()
+    timings = _TimingAccumulator()
     config = TheorySolverConfig() if config is None else config
     validate_base_qp(base)
     base_arrays = (base.Q, base.q, base.R, base.r, base.M, base.A, base.B, base.c)
     if any(np.dtype(array.dtype) != np.dtype(np.float64) for array in base_arrays):
         raise TypeError("exact STL theory solving requires a fully float64 BaseQP")
-    started = time.perf_counter()
     counters = {
         "nodes_created": 1,
         "nodes_processed": 0,
@@ -1628,11 +1759,13 @@ def solve_event_stl_miqp(
     root = propagate_domains(model, root_state)
     if root.conflict:
         counters["logical_conflicts"] += 1
-        elapsed_ms = 1e3 * (time.perf_counter() - started)
+        elapsed_seconds = time.perf_counter() - started
+        timings.setup_seconds = elapsed_seconds
         stats = TheorySolveStats(
             **counters,
             unresolved_leaves=0,
-            elapsed_ms=elapsed_ms,
+            **_timing_breakdown_ms(timings, elapsed_seconds),
+            elapsed_ms=1e3 * elapsed_seconds,
         )
         return TheorySolveResult(
             TheorySolveStatus.INFEASIBLE,
@@ -1648,7 +1781,7 @@ def solve_event_stl_miqp(
         )
 
     basis = compile_witness_probe_basis(base, task)
-    runtime = _ProbeRuntime(base, task, basis, config, counters)
+    runtime = _ProbeRuntime(base, task, basis, config, counters, timings)
     frontier: list[tuple[float, int, _FrontierNode]] = []
     serial = 0
     root_node = _FrontierNode(0, 0, root.state, -np.inf)
@@ -1666,6 +1799,9 @@ def solve_event_stl_miqp(
         task,
         config.primal_heuristic_attempts,
     )
+    runtime.synchronize_setup()
+    _block_until_ready_tree(tuple(rows for _, rows in route_primal_seeds))
+    timings.setup_seconds = time.perf_counter() - started
 
     while frontier and counters["nodes_processed"] < config.max_nodes:
         page: list[_FrontierNode | None] = []
@@ -1823,33 +1959,37 @@ def solve_event_stl_miqp(
                 and evaluation.probe is not None
             ):
                 counters["relaxation_completion_attempts"] += 1
-                relaxation_candidate, violation_group = (
-                    _inspect_relaxation_candidate(
-                        task,
-                        base,
-                        model,
-                        basis,
-                        node.state,
-                        nogoods,
-                        evaluation.probe.result,
-                        config.maps.original_tolerance,
-                        config.require_continuous_obstacle_validation,
-                        node.node_id,
+                with timings.validation():
+                    relaxation_candidate, violation_group = (
+                        _inspect_relaxation_candidate(
+                            task,
+                            base,
+                            model,
+                            basis,
+                            node.state,
+                            nogoods,
+                            evaluation.probe.result,
+                            config.maps.original_tolerance,
+                            config.require_continuous_obstacle_validation,
+                            node.node_id,
+                        )
                     )
-                )
                 candidate_result = evaluation.probe.result
+                should_polish_completion = False
                 if (
                     relaxation_candidate is None
                     and violation_group is None
                     and counters["relaxation_completion_polishes"]
                     < config.relaxation_completion_polish_attempts
-                    and not validate_qp_result(
-                        base,
-                        item.rows,
-                        candidate_result,
-                        tolerance=config.maps.original_tolerance,
-                    ).valid
                 ):
+                    with timings.validation():
+                        should_polish_completion = not validate_qp_result(
+                            base,
+                            item.rows,
+                            candidate_result,
+                            tolerance=config.maps.original_tolerance,
+                        ).valid
+                if should_polish_completion:
                     counters["relaxation_completion_polishes"] += 1
                     polished_evaluation = runtime.polish(
                         item.rows,
@@ -1859,20 +1999,21 @@ def solve_event_stl_miqp(
                     polished_bound = _valid_lower_bound(polished_evaluation)
                     if polished_bound is not None:
                         node_lower_bound = max(node_lower_bound, polished_bound)
-                    relaxation_candidate, violation_group = (
-                        _inspect_relaxation_candidate(
-                            task,
-                            base,
-                            model,
-                            basis,
-                            node.state,
-                            nogoods,
-                            candidate_result,
-                            config.maps.original_tolerance,
-                            config.require_continuous_obstacle_validation,
-                            node.node_id,
+                    with timings.validation():
+                        relaxation_candidate, violation_group = (
+                            _inspect_relaxation_candidate(
+                                task,
+                                base,
+                                model,
+                                basis,
+                                node.state,
+                                nogoods,
+                                candidate_result,
+                                config.maps.original_tolerance,
+                                config.require_continuous_obstacle_validation,
+                                node.node_id,
+                            )
                         )
-                    )
                     if (
                         np.isfinite(incumbent_objective)
                         and node_lower_bound
@@ -1893,16 +2034,17 @@ def solve_event_stl_miqp(
                     branch_group = violation_group
                     counters["violation_branch_choices"] += 1
                 if relaxation_candidate is not None:
-                    objective_error = _host_float(
-                        quadratic_objective_roundoff_bound(
-                            base,
-                            candidate_result.x,
-                            candidate_result.u,
+                    with timings.validation():
+                        objective_error = _host_float(
+                            quadratic_objective_roundoff_bound(
+                                base,
+                                candidate_result.x,
+                                candidate_result.u,
+                            )
                         )
-                    )
-                    objective_upper = (
-                        _host_float(candidate_result.objective) + objective_error
-                    )
+                        objective_upper = (
+                            _host_float(candidate_result.objective) + objective_error
+                        )
                     if np.isfinite(objective_upper):
                         counters["relaxation_completion_successes"] += 1
                         if objective_upper < incumbent_objective:
@@ -1964,20 +2106,21 @@ def solve_event_stl_miqp(
                         if task.obstacles
                         else (None,)
                     )
-                    heuristic_specs.extend(
-                        (
-                            event_completion,
-                            _rounded_obstacle_completion(
-                                task,
-                                model,
-                                node.state,
-                                evaluation.probe.result.x,
-                                fallback_face,
-                            ),
-                            None,
+                    with timings.validation():
+                        heuristic_specs.extend(
+                            (
+                                event_completion,
+                                _rounded_obstacle_completion(
+                                    task,
+                                    model,
+                                    node.state,
+                                    evaluation.probe.result.x,
+                                    fallback_face,
+                                ),
+                                None,
+                            )
+                            for fallback_face in modes
                         )
-                        for fallback_face in modes
-                    )
                 tried_completions: set[
                     tuple[
                         tuple[EventAssignment, ...],
@@ -1999,13 +2142,14 @@ def solve_event_stl_miqp(
                             primal_only=True,
                         )
                         warm_start = guide_evaluation.probe.result
-                        obstacle_candidate = _rounded_obstacle_completion(
-                            task,
-                            model,
-                            node.state,
-                            warm_start.x,
-                            None,
-                        )
+                        with timings.validation():
+                            obstacle_candidate = _rounded_obstacle_completion(
+                                task,
+                                model,
+                                node.state,
+                                warm_start.x,
+                                None,
+                            )
                     assert obstacle_candidate is not None
                     completion_key = (event_candidate, obstacle_candidate)
                     if completion_key in tried_completions:
@@ -2025,27 +2169,29 @@ def solve_event_stl_miqp(
                         primal_only=True,
                     )
                     heuristic_candidate = heuristic_evaluation.probe.result
-                    heuristic_validation = _validate_leaf_candidate(
-                        task,
-                        base,
-                        heuristic_rows,
-                        heuristic_candidate,
-                        config.maps.original_tolerance,
-                        config.require_continuous_obstacle_validation,
-                    )
+                    with timings.validation():
+                        heuristic_validation = _validate_leaf_candidate(
+                            task,
+                            base,
+                            heuristic_rows,
+                            heuristic_candidate,
+                            config.maps.original_tolerance,
+                            config.require_continuous_obstacle_validation,
+                        )
                     if heuristic_validation is None:
                         continue
-                    objective_error = _host_float(
-                        quadratic_objective_roundoff_bound(
-                            base,
-                            heuristic_candidate.x,
-                            heuristic_candidate.u,
+                    with timings.validation():
+                        objective_error = _host_float(
+                            quadratic_objective_roundoff_bound(
+                                base,
+                                heuristic_candidate.x,
+                                heuristic_candidate.u,
+                            )
                         )
-                    )
-                    objective_upper = (
-                        _host_float(heuristic_candidate.objective)
-                        + objective_error
-                    )
+                        objective_upper = (
+                            _host_float(heuristic_candidate.objective)
+                            + objective_error
+                        )
                     if not np.isfinite(objective_upper):
                         continue
                     counters["primal_heuristic_successes"] += 1
@@ -2066,18 +2212,7 @@ def solve_event_stl_miqp(
                 if candidate_evaluation.probe is None:
                     raise RuntimeError("leaf probe was not materialized")
                 candidate = candidate_evaluation.probe.result
-                validation = _validate_leaf_candidate(
-                    task,
-                    base,
-                    item.rows,
-                    candidate,
-                    config.maps.original_tolerance,
-                    config.require_continuous_obstacle_validation,
-                )
-                candidate_bound = _valid_lower_bound(candidate_evaluation)
-                if validation is None and config.use_exact_leaf_polish:
-                    candidate_evaluation = runtime.polish(item.rows, candidate)
-                    candidate = candidate_evaluation.probe.result
+                with timings.validation():
                     validation = _validate_leaf_candidate(
                         task,
                         base,
@@ -2086,20 +2221,36 @@ def solve_event_stl_miqp(
                         config.maps.original_tolerance,
                         config.require_continuous_obstacle_validation,
                     )
+                candidate_bound = _valid_lower_bound(candidate_evaluation)
+                if validation is None and config.use_exact_leaf_polish:
+                    candidate_evaluation = runtime.polish(item.rows, candidate)
+                    candidate = candidate_evaluation.probe.result
+                    with timings.validation():
+                        validation = _validate_leaf_candidate(
+                            task,
+                            base,
+                            item.rows,
+                            candidate,
+                            config.maps.original_tolerance,
+                            config.require_continuous_obstacle_validation,
+                        )
                     candidate_bound = _valid_lower_bound(candidate_evaluation)
                 if candidate_bound is not None:
                     node_lower_bound = max(node_lower_bound, candidate_bound)
                 objective_upper = np.inf
                 if validation is not None:
                     counters["validated_leaves"] += 1
-                    objective_error = _host_float(
-                        quadratic_objective_roundoff_bound(
-                            base,
-                            candidate.x,
-                            candidate.u,
+                    with timings.validation():
+                        objective_error = _host_float(
+                            quadratic_objective_roundoff_bound(
+                                base,
+                                candidate.x,
+                                candidate.u,
+                            )
                         )
-                    )
-                    objective_upper = _host_float(candidate.objective) + objective_error
+                        objective_upper = (
+                            _host_float(candidate.objective) + objective_error
+                        )
                     if objective_upper < incumbent_objective:
                         incumbent_objective = objective_upper
                         incumbent_assignments = singleton_assignments(
@@ -2255,11 +2406,13 @@ def solve_event_stl_miqp(
         relative_gap = 0.0
     else:
         relative_gap = np.inf
-    elapsed_ms = 1e3 * (time.perf_counter() - started)
+    _block_until_ready_tree(incumbent_result)
+    elapsed_seconds = time.perf_counter() - started
     stats = TheorySolveStats(
         **counters,
         unresolved_leaves=len(unresolved),
-        elapsed_ms=elapsed_ms,
+        **_timing_breakdown_ms(timings, elapsed_seconds),
+        elapsed_ms=1e3 * elapsed_seconds,
     )
     return TheorySolveResult(
         status=status,

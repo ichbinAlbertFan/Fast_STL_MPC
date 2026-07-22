@@ -125,6 +125,12 @@ def _plot_result() -> tuple[EventGraphTask, TheorySolveResult]:
         probe_lanes=12,
         padded_lanes=0,
         materialization_replays=0,
+        setup_ms=1.5,
+        search_host_ms=2.0,
+        probe_device_ms=5.0,
+        probe_metadata_transfer_ms=0.5,
+        polish_refinement_ms=2.75,
+        validation_host_ms=0.75,
         elapsed_ms=12.5,
     )
     return task, TheorySolveResult(

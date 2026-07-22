@@ -1,0 +1,205 @@
+from __future__ import annotations
+
+import csv
+import json
+from pathlib import Path
+
+import pytest
+
+from experiments import analyze_exact_stl_study as analysis
+
+
+def _record(*, backend: str, variant: str, repetition: int = 0) -> dict:
+    config = {
+        "page_size": 16,
+        "max_nodes": 64,
+        "probe_iterations": 80,
+        "literal_events_per_round": 0 if variant == "no-strong-branch" else 1,
+        "relaxation_completion_attempts": 0 if variant == "eager" else 64,
+        "relaxation_completion_polish_attempts": 0 if variant == "eager" else 8,
+        "use_violation_branching": variant != "no-violation",
+    }
+    return {
+        "schema_version": analysis.RECORD_SCHEMA_VERSION,
+        "scene": "warehouse_dag",
+        "horizon": 20,
+        "seed": 3,
+        "requested_backend": backend,
+        "timing_mode": "warm",
+        "repetition": repetition,
+        "solver_config": config,
+        "objective_semantics": "full_quadratic_tracking_objective_including_offset",
+        "objective_upper_bound": 9.61,
+        "objective_lower_bound": 9.60,
+        "relative_gap": 1e-3,
+        "status": "OPTIMAL_TOLERANCE",
+        "validation_accepted": True,
+        "validation": {"valid": True},
+        "task_complexity": {
+            "event_count": 4,
+            "event_group_count": 4,
+            "event_total_options": 20,
+            "obstacle_count": 3,
+            "obstacle_group_count": 63,
+            "obstacle_total_options": 252,
+            "logical_group_count": 67,
+            "logical_total_options": 272,
+        },
+        "timing": {
+            "wall_solver_seconds": 2.0 if backend == "cpu" else 1.0,
+            "breakdown_seconds": {
+                "setup": 0.1,
+                "search_host": 0.2,
+                "probe_device": 0.5,
+                "probe_metadata_transfer": 0.01,
+                "polish_refinement": 0.15,
+                "validation_host": 0.04,
+            },
+        },
+        "stats": {
+            "nodes_created": 20,
+            "nodes_processed": 16,
+            "probe_batches": 4,
+            "probe_lanes": 32,
+            "padded_lanes": 0,
+            "learned_nogoods": 2,
+            "literal_cuts": 3,
+            "bound_prunes": 4,
+            "certificate_prunes": 1,
+            "relaxation_completion_closures": 1,
+        },
+    }
+
+
+def _write_study(root: Path, *, missing_variant: str | None = None) -> Path:
+    cells = []
+    variants = ("lazy", *analysis.ABLATION_VARIANTS)
+    for variant in variants:
+        if variant == missing_variant:
+            continue
+        for backend in ("cpu", "cuda"):
+            cell_id = f"cell-{variant}-{backend}"
+            suite = root / "cells" / cell_id / "suite"
+            suite.mkdir(parents=True)
+            record = _record(backend=backend, variant=variant)
+            (suite / "records.jsonl").write_text(
+                json.dumps(record) + "\n", encoding="utf-8"
+            )
+            (suite / "manifest.json").write_text(
+                json.dumps(
+                    {
+                        "status": "completed",
+                        "records_jsonl": "records.jsonl",
+                        "source_provenance": {
+                            "revision": "a" * 40,
+                            "tracked_dirty": False,
+                            "tracked_diff_sha256": "b" * 64,
+                            "benchmark_source_sha256": "c" * 64,
+                        },
+                    }
+                ),
+                encoding="utf-8",
+            )
+            cells.append(
+                {
+                    "cell_id": cell_id,
+                    "status": "completed",
+                    "suite_path": str(suite.relative_to(root)),
+                    "configuration": {
+                        "variant": variant,
+                        "scene": "warehouse_dag",
+                        "T": 20,
+                        "seed": 3,
+                        "page_size": 16,
+                        "max_nodes": 64,
+                        "probe_iterations": 80,
+                    },
+                }
+            )
+    (root / "manifest.json").write_text(
+        json.dumps(
+            {
+                "schema_version": analysis.STUDY_SCHEMA_VERSION,
+                "study_id": "study-test",
+                "status": "completed",
+                "cells": cells,
+            }
+        ),
+        encoding="utf-8",
+    )
+    return root
+
+
+def test_analyze_writes_strict_paired_tables(tmp_path: Path):
+    study = _write_study(tmp_path / "study")
+    output = tmp_path / "analysis"
+
+    payload = analysis.analyze(study, output)
+
+    assert payload["record_count"] == 8
+    assert payload["ablation_pair_count"] == 6
+    assert payload["backend_pair_count"] == 4
+    with (output / "backends.csv").open(newline="", encoding="utf-8") as handle:
+        backend_rows = list(csv.DictReader(handle))
+    assert {float(row["cpu_over_cuda_speedup"]) for row in backend_rows} == {2.0}
+    with (output / "ablations.csv").open(newline="", encoding="utf-8") as handle:
+        ablation_rows = list(csv.DictReader(handle))
+    assert {row["ablation"] for row in ablation_rows} == set(
+        analysis.ABLATION_VARIANTS
+    )
+    assert json.loads((output / "summary.json").read_text(encoding="utf-8"))[
+        "schema_version"
+    ] == analysis.ANALYSIS_SCHEMA_VERSION
+    with (output / "scaling.csv").open(newline="", encoding="utf-8") as handle:
+        scaling_rows = list(csv.DictReader(handle))
+    assert {float(row["logical_group_count_median"]) for row in scaling_rows} == {
+        67.0
+    }
+    assert {
+        float(row["timing_probe_device_seconds_median"])
+        for row in scaling_rows
+    } == {0.5}
+
+
+def test_analysis_allows_scaling_study_without_every_ablation(tmp_path: Path):
+    study = _write_study(tmp_path / "study", missing_variant="no-violation")
+
+    payload = analysis.analyze(study, tmp_path / "output")
+
+    assert payload["ablation_pair_count"] == 4
+
+
+def test_analysis_rejects_partially_paired_ablation(tmp_path: Path):
+    study = _write_study(tmp_path / "study")
+    manifest_path = study / "manifest.json"
+    manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+    manifest["cells"] = [
+        cell
+        for cell in manifest["cells"]
+        if cell["cell_id"] != "cell-eager-cuda"
+    ]
+    manifest_path.write_text(json.dumps(manifest), encoding="utf-8")
+
+    with pytest.raises(analysis.AnalysisError, match="eager"):
+        analysis.analyze(study, tmp_path / "output")
+
+
+def test_analysis_rejects_misconfigured_variant(tmp_path: Path):
+    study = _write_study(tmp_path / "study")
+    record_path = next(study.glob("cells/cell-eager-cpu/suite/records.jsonl"))
+    record = json.loads(record_path.read_text(encoding="utf-8"))
+    record["solver_config"]["relaxation_completion_attempts"] = 1
+    record_path.write_text(json.dumps(record) + "\n", encoding="utf-8")
+
+    with pytest.raises(analysis.AnalysisError, match="still enables lazy"):
+        analysis.load_study(study)
+
+
+def test_analysis_refuses_nonempty_output_directory(tmp_path: Path):
+    study = _write_study(tmp_path / "study")
+    output = tmp_path / "output"
+    output.mkdir()
+    (output / "keep.txt").write_text("keep", encoding="utf-8")
+
+    with pytest.raises(FileExistsError):
+        analysis.analyze(study, output)

@@ -233,6 +233,70 @@ The suite refuses a dirty tracked source tree by default and writes an atomic
 manifest plus schema-versioned JSONL records containing device, environment,
 Git/source fingerprints, full-objective bounds, validation, and solver stats.
 
+For the publication experiment grid, use the stdlib-only study coordinator.
+The grid is a Cartesian product, so inspect it with `--dry-run` before launching
+large CPU/CUDA cohorts:
+
+```bash
+conda run -n bnb python experiments/run_exact_stl_study.py \
+  --output-dir /tmp/exact-stl-study-plan \
+  --scenes warehouse_dag moving_until multi_task_merge weaving_patrol \
+  --T 20 24 32 --seeds 0 1 2 --page-sizes 16 32 \
+  --node-limits 64 --probe-iterations 80 \
+  --variants lazy eager no-strong-branch no-violation \
+  --backends cpu cuda --cold-repetitions 0 --warm-repetitions 3 \
+  --dry-run
+```
+
+Each cell is a provenance-checked invocation of `run_exact_stl_suite.py`.
+`lazy` is the complete method; the other variants disable lazy obstacle
+closure, literal lookahead/strong branching, or violation-directed branching.
+The worker records exact event/obstacle domain sizes and a synchronized timing
+breakdown for setup, host search/row compilation, batched probe device work,
+probe metadata transfer, exact refinement, and validation. The phase sum equals
+the solver-internal wall time; cold and warm records remain separate.
+
+Validate and aggregate a completed study, then produce the six-panel diagnostic
+figure:
+
+```bash
+conda run -n bnb python experiments/analyze_exact_stl_study.py \
+  --study-dir /tmp/exact-stl-study \
+  --output-dir /tmp/exact-stl-study-analysis
+conda run -n bnb python experiments/plot_exact_stl_study.py \
+  --input-dir /tmp/exact-stl-study-analysis \
+  --output /tmp/exact-stl-study-analysis/diagnostics.png
+```
+
+The analysis emits per-run, scaling, stability, paired-ablation, and paired
+CPU/CUDA CSVs. It rejects incomplete pairings, mixed source states, incompatible
+objective semantics, and dirty evidence. It never pools cold and warm timing.
+
+Small-instance exactness is checked by a complete event/obstacle enumeration
+using independent sparse OSQP solves. Unknown OSQP leaves make the reference
+inconclusive instead of being counted as infeasible:
+
+```bash
+conda run -n bnb python experiments/exact_stl_exhaustive_reference.py \
+  --scenario compact_precedence \
+  --output /tmp/exact-stl-exhaustive-reference.json
+```
+
+After producing isolated, current-revision `family+polish` CSVs, compare their
+validated candidate-pool incumbents with solved exact lazy cohorts:
+
+```bash
+conda run -n bnb python experiments/compare_exact_stl_heuristic.py \
+  --exact-study-dir /tmp/exact-stl-study \
+  --exact-analysis-dir /tmp/exact-stl-study-analysis \
+  --heuristic-dir /tmp/maps-rss-heuristic/isolated \
+  --output-csv /tmp/exact-stl-study-analysis/exact_vs_heuristic.csv
+```
+
+This comparison reports the two timing scopes side by side and deliberately
+does not call their ratio a speedup. The heuristic searches a finite schedule
+pool; it is not a global exact baseline.
+
 ## Legacy BNB Path
 
 This repository contains a JAX-based branch-and-bound QP solver for STL-style

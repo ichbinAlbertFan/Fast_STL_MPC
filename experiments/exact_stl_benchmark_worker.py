@@ -232,10 +232,34 @@ def _configuration_fingerprint(configuration: Mapping[str, Any]) -> str:
     return hashlib.sha256(encoded).hexdigest()
 
 
+def _task_complexity_record(task: Any, domain_model: Any) -> dict[str, int]:
+    event_group_count = int(domain_model.event_group_count)
+    event_options = tuple(domain_model.options[:event_group_count])
+    obstacle_options = tuple(domain_model.options[event_group_count:])
+    return {
+        "event_count": len(task.events),
+        "precedence_count": len(task.precedence),
+        "always_predicate_count": len(task.always),
+        "strong_until_count": len(task.strong_until),
+        "event_group_count": event_group_count,
+        "event_total_options": sum(len(options) for options in event_options),
+        "obstacle_count": len(task.obstacles),
+        "obstacle_group_count": len(obstacle_options),
+        "obstacle_total_options": sum(
+            len(options) for options in obstacle_options
+        ),
+        "logical_group_count": len(domain_model.options),
+        "logical_total_options": sum(
+            len(options) for options in domain_model.options
+        ),
+    }
+
+
 def _build_problem(args: argparse.Namespace, runtime: RuntimeModules):
     complex_scenes = importlib.import_module("experiments.maps_rss_complex")
     mvp = importlib.import_module("experiments.maps_rss_mvp")
     maps_rss = importlib.import_module("primal_dual_ilqr.maps_rss")
+    stl_theory = importlib.import_module("primal_dual_ilqr.stl_theory")
     theory_solver = importlib.import_module("primal_dual_ilqr.stl_theory_solver")
 
     if args.scene not in complex_scenes.SCENE_BUILDERS:
@@ -280,7 +304,16 @@ def _build_problem(args: argparse.Namespace, runtime: RuntimeModules):
         leaf_polish_iterations=args.leaf_polish_iterations,
         require_continuous_obstacle_validation=not args.sampled_only,
     )
-    return task, base, solver_config, theory_solver, objective_offset
+    domain_model = stl_theory.build_event_domain_model(task, base=base)
+    task_complexity = _task_complexity_record(task, domain_model)
+    return (
+        task,
+        base,
+        solver_config,
+        theory_solver,
+        objective_offset,
+        task_complexity,
+    )
 
 
 def _block_result(runtime: RuntimeModules, result: Any) -> None:
@@ -308,6 +341,7 @@ def _result_record(
     warmup_solver_seconds: float | None,
     environment: Mapping[str, Any],
     git: Mapping[str, Any],
+    task_complexity: Mapping[str, int],
 ) -> dict[str, Any]:
     raw_upper = float(result.objective)
     raw_lower = float(result.lower_bound)
@@ -321,6 +355,18 @@ def _result_record(
     validation = asdict(result.validation) if result.validation is not None else None
     config_record = asdict(solver_config)
     devices = tuple(runtime.jax.devices())
+    breakdown_seconds = {
+        "setup": float(result.stats.setup_ms) / 1e3,
+        "search_host": float(result.stats.search_host_ms) / 1e3,
+        "probe_device": float(result.stats.probe_device_ms) / 1e3,
+        "probe_metadata_transfer": (
+            float(result.stats.probe_metadata_transfer_ms) / 1e3
+        ),
+        "polish_refinement": (
+            float(result.stats.polish_refinement_ms) / 1e3
+        ),
+        "validation_host": float(result.stats.validation_host_ms) / 1e3,
+    }
     return {
         "schema_version": RECORD_SCHEMA_VERSION,
         "suite_id": args.suite_id,
@@ -331,6 +377,7 @@ def _result_record(
         "scene": args.scene,
         "horizon": args.T,
         "seed": args.seed,
+        "task_complexity": dict(task_complexity),
         "requested_backend": args.requested_backend,
         "default_backend": str(runtime.jax.default_backend()),
         "devices": [_device_record(device) for device in devices],
@@ -361,6 +408,9 @@ def _result_record(
             "wall_solver_seconds": wall_solver_seconds,
             "solver_internal_seconds": float(result.stats.elapsed_ms) / 1e3,
             "warmup_solver_seconds": warmup_solver_seconds,
+            "breakdown_seconds": breakdown_seconds,
+            "breakdown_sum_seconds": sum(breakdown_seconds.values()),
+            "device_timings_synchronized": True,
             "scope": (
                 "fresh_process_first_solver_call_including_jax_compilation"
                 if timing_mode == "cold"
@@ -375,9 +425,15 @@ def _result_record(
 def run_worker(args: argparse.Namespace) -> dict[str, Any]:
     runtime = _load_runtime(args.requested_backend)
     setup_started = time.perf_counter()
-    task, base, solver_config, theory_solver, objective_offset = _build_problem(
-        args, runtime
-    )
+    (
+        task,
+        base,
+        solver_config,
+        theory_solver,
+        objective_offset,
+        task_complexity,
+    ) = _build_problem(args, runtime)
+    runtime.jax.block_until_ready(base)
     setup_seconds = time.perf_counter() - setup_started
     environment = _environment_record(runtime)
     git = _git_provenance()
@@ -407,6 +463,7 @@ def run_worker(args: argparse.Namespace) -> dict[str, Any]:
                 warmup_solver_seconds=warmup_seconds,
                 environment=environment,
                 git=git,
+                task_complexity=task_complexity,
             )
         )
     return {

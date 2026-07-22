@@ -162,12 +162,21 @@ def test_warm_worker_runs_one_untimed_warmup_then_all_repetitions(monkeypatch):
         suite_id="suite",
         job_id="job",
     )
-    runtime = object()
+    runtime = SimpleNamespace(
+        jax=SimpleNamespace(block_until_ready=lambda value: value)
+    )
     monkeypatch.setattr(worker, "_load_runtime", lambda backend: runtime)
     monkeypatch.setattr(
         worker,
         "_build_problem",
-        lambda parsed, loaded: ("task", "base", "config", FakeSolver, 1.0),
+        lambda parsed, loaded: (
+            "task",
+            "base",
+            "config",
+            FakeSolver,
+            1.0,
+            {"logical_group_count": 3},
+        ),
     )
     monkeypatch.setattr(worker, "_block_result", lambda loaded, result: None)
     monkeypatch.setattr(worker, "_environment_record", lambda loaded: {"env": 1})
@@ -185,6 +194,10 @@ def test_warm_worker_runs_one_untimed_warmup_then_all_repetitions(monkeypatch):
     assert [record["repetition"] for record in payload["records"]] == [5, 6, 7]
     assert all(item["timing_mode"] == "warm" for item in captured)
     assert all(item["warmup_solver_seconds"] is not None for item in captured)
+    assert all(
+        item["task_complexity"] == {"logical_group_count": 3}
+        for item in captured
+    )
 
 
 def test_atomic_json_and_jsonl_replace_complete_files(tmp_path: Path):

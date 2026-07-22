@@ -142,16 +142,44 @@ configuration, software versions, and Git revision/dirty state. GPU timings
 must be rerun in the user's CUDA-visible terminal before they are publication
 evidence.
 
+## Publication Experiment Infrastructure
+
+The branch now contains the reproducible machinery needed to execute the main
+experimental claims without changing solver semantics:
+
+- `run_exact_stl_study.py` expands scene, horizon, seed, page size, node limit,
+  probe-iteration, backend, and ablation grids into isolated benchmark suites.
+- The benchmark worker records post-domain-filter event/obstacle group and
+  option counts. Its synchronized internal timing separates setup, host
+  search/row compilation, batched probe device work, metadata transfer, exact
+  refinement, and validation; these disjoint phases sum to internal wall time.
+- `analyze_exact_stl_study.py` produces per-run, scaling, multi-seed stability,
+  paired ablation, and paired CPU/CUDA tables with strict source/config checks.
+- `plot_exact_stl_study.py` renders warm scaling, solve/incumbent rate,
+  ablation, and CPU/CUDA panels without pooling cold and warm records.
+- `exact_stl_exhaustive_reference.py` completely enumerates bounded small
+  event/obstacle partitions and solves every leaf with independent sparse
+  OSQP. Any unclassified numerical leaf makes the reference inconclusive.
+- `compare_exact_stl_heuristic.py` compares globally solved lazy results with
+  validated MAPS candidate-pool incumbents at the same scene/seed/horizon and
+  source revision. Different timing scopes are shown but not converted into a
+  misleading speedup.
+
+These tools establish experimental protocol, not publication evidence by
+themselves. Formal tables still require completed clean-revision CPU/CUDA runs.
+
 ## Publication Gaps
 
 The implementation is now a credible exact-solver prototype, but it is not yet
 a complete paper result. Remaining work is:
 
-1. Run clean GPU scaling experiments over horizons, event counts, obstacle
-   counts, and page sizes with repeated seeds and warm/cold timing separated.
-2. Compare against a commercial MIQP solver, CPU OSQP-based enumeration, the
-   heuristic MAPS schedule pool, and ablations for propagation, categorical
-   branching, certificates, no-goods, and shared factors.
+1. Run the clean GPU scaling matrix over horizons, event counts, obstacle
+   counts, and page sizes with repeated seeds. The coordinator and aggregation
+   protocol are implemented; the CUDA evidence is not yet collected.
+2. Run the implemented exhaustive OSQP, MAPS heuristic, eager/lazy,
+   strong-branch, and violation-branch comparisons at publication scale. A
+   commercial MIQP solver and deeper propagation/certificate/no-good/shared-
+   factor ablations remain outstanding.
 3. Scale the solved cases beyond `T=20` and resolve hard cases such as the
    five-event `weaving_patrol`; at `T=20` and 64 nodes that stress scene still
    has no validated incumbent.
@@ -161,5 +189,5 @@ a complete paper result. Remaining work is:
 5. Decide whether the paper claims sampled-time exactness only or adds a separate
    exact segment-corridor formulation. Continuous validation alone is a safety
    gate, not completeness for all continuous-time collision-free trajectories.
-6. Add environment lockfiles, repeated-run aggregation, and statistical
-   analysis around the per-run provenance now written by the exact solver.
+6. Add an environment lockfile. Repeated-run aggregation and provenance-checked
+   statistical tables are implemented, but their final clean evidence is not.
