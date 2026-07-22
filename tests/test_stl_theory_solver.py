@@ -33,6 +33,8 @@ from primal_dual_ilqr.stl_event_graph import (
     compile_witness_probe,
     compile_witness_probe_basis,
     iter_event_assignments,
+    normalize_witness_state_selection,
+    prepare_witness_rows,
     static_box_obstacle,
 )
 from primal_dual_ilqr.stl_theory_solver import (
@@ -180,9 +182,13 @@ def test_solver_config_rejects_noninteger_capacity_controls(field):
 
 @pytest.mark.parametrize(
     "field",
-    ("mixed_precision_probes", "mixed_precision_polish"),
+    (
+        "prepared_node_rows",
+        "mixed_precision_probes",
+        "mixed_precision_polish",
+    ),
 )
-def test_solver_config_rejects_nonboolean_mixed_precision_control(field):
+def test_solver_config_rejects_nonboolean_control(field):
     with pytest.raises(TypeError, match=field):
         replace(TheorySolverConfig(), **{field: 1})
 
@@ -348,6 +354,214 @@ def test_runtime_reuses_jitted_callables_across_warm_solver_invocations():
         _polish_counters(),
     )
     assert capped.candidate_polish_batch_kernel is not capped.polish_batch_kernel
+
+
+def test_prepared_runtime_sends_direct_pages_without_stack_nodes(monkeypatch):
+    base = make_base(controllable=True)
+    task = EventGraphTask(
+        name="prepared-direct-pages",
+        horizon=1,
+        state_dim=4,
+        control_dim=2,
+        dt=1.0,
+        events=(
+            TemporalEvent(
+                "target",
+                (0, 1),
+                1,
+                (box_predicate("target", (0.5, 0.0), (0.2, 0.2)),),
+            ),
+        ),
+    )
+    model = build_event_domain_model(task, base=base)
+    basis = compile_witness_probe_basis(base, task)
+    prepared = prepare_witness_rows(basis, model)
+    counters = _polish_counters()
+    runtime = _ProbeRuntime(
+        base,
+        task,
+        basis,
+        replace(solver_config(), page_size=2),
+        counters,
+        prepared_rows=prepared,
+    )
+    selections = tuple(
+        normalize_witness_state_selection(
+            task,
+            prepared,
+            model,
+            PartialAssignment((1 << option_index,)),
+            probe_id=option_index,
+        )
+        for option_index in range(2)
+    )
+
+    def reject_stack_nodes(*args, **kwargs):
+        raise AssertionError("prepared probe pages must bypass stack_nodes")
+
+    monkeypatch.setattr(theory_solver_module, "stack_nodes", reject_stack_nodes)
+    evaluations, row_refs = runtime.solve_prepared(
+        selections,
+        (False, False),
+    )
+    summaries, certificate_row_refs = runtime.solve_certificates_prepared(
+        selections
+    )
+
+    assert len(evaluations) == len(row_refs) == 2
+    assert len(summaries) == len(certificate_row_refs) == 2
+    assert all(row_ref._materialized is None for row_ref in row_refs)
+    for option_index, row_ref in enumerate(row_refs):
+        actual = row_ref.materialize()
+        expected = compile_witness_probe(
+            task,
+            basis,
+            (model.options[0][option_index],),
+            probe_id=option_index,
+        ).rows
+        for field in ("C", "D", "lb", "ub", "active", "schedule_id"):
+            actual_value = np.ascontiguousarray(np.asarray(getattr(actual, field)))
+            expected_value = np.ascontiguousarray(
+                np.asarray(getattr(expected, field))
+            )
+            assert actual_value.dtype == expected_value.dtype
+            assert actual_value.tobytes() == expected_value.tobytes()
+    assert counters["prepared_batches"] == 2
+    assert counters["prepared_lanes"] == 4
+
+
+def test_prepared_mixed_recovery_assembles_only_recovery_lanes(monkeypatch):
+    base, task, basis, _ = _heterogeneous_polish_problem()
+    model = build_event_domain_model(task, base=base)
+    prepared = prepare_witness_rows(basis, model)
+    counters = _polish_counters()
+    counters.update(
+        fp32_candidate_batches=0,
+        fp32_candidate_lanes=0,
+        fp64_bound_verifications=0,
+        fp64_certificate_verifications=0,
+        fp64_probe_recoveries=0,
+    )
+    runtime = _ProbeRuntime(
+        base,
+        task,
+        basis,
+        replace(
+            solver_config(),
+            page_size=2,
+            mixed_precision_probes=True,
+        ),
+        counters,
+        prepared_rows=prepared,
+    )
+    selections = tuple(
+        normalize_witness_state_selection(
+            task,
+            prepared,
+            model,
+            PartialAssignment((1 << option_index,)),
+            probe_id=option_index,
+        )
+        for option_index in range(2)
+    )
+    page_lane_counts = []
+    original_pages = runtime._prepared_probe_pages
+    original_verifier = runtime.candidate_verifier_kernel
+    assert original_verifier is not None
+
+    def record_pages(page_selections, page_size):
+        page_lane_counts.append(len(page_selections))
+        return original_pages(page_selections, page_size)
+
+    def force_first_lane_recovery(*args):
+        bounds, certificates = original_verifier(*args)
+        valid = jnp.ones_like(bounds.valid).at[0].set(False)
+        values = jnp.zeros_like(bounds.value)
+        certified = jnp.zeros_like(certificates.certified)
+        return (
+            bounds._replace(valid=valid, value=values),
+            certificates._replace(certified=certified),
+        )
+
+    def reject_stack_nodes(*args, **kwargs):
+        raise AssertionError("prepared mixed recovery must bypass stack_nodes")
+
+    monkeypatch.setattr(runtime, "_prepared_probe_pages", record_pages)
+    monkeypatch.setattr(
+        runtime,
+        "candidate_verifier_kernel",
+        force_first_lane_recovery,
+    )
+    monkeypatch.setattr(theory_solver_module, "stack_nodes", reject_stack_nodes)
+
+    evaluations, row_refs = runtime.solve_prepared(
+        selections,
+        (False, False),
+    )
+
+    assert len(evaluations) == len(row_refs) == 2
+    assert page_lane_counts == [2, 1]
+    assert row_refs[0].page.actual == 1
+    assert row_refs[1].page.actual == 2
+    assert counters["prepared_batches"] == 2
+    assert counters["prepared_lanes"] == 3
+    assert counters["fp64_probe_recoveries"] == 1
+
+
+@pytest.mark.parametrize("mixed_precision", (False, True))
+def test_prepared_and_legacy_solver_results_and_counters_match(mixed_precision):
+    task = EventGraphTask(
+        name="prepared-legacy-parity",
+        horizon=1,
+        state_dim=4,
+        control_dim=2,
+        dt=1.0,
+        events=(
+            TemporalEvent(
+                "target",
+                (1, 1),
+                1,
+                (
+                    box_predicate("unreachable", (1.0, 0.0), (0.1, 0.1)),
+                    box_predicate("origin", (0.0, 0.0), (0.1, 0.1)),
+                ),
+            ),
+        ),
+    )
+    config = replace(
+        solver_config(),
+        mixed_precision_probes=mixed_precision,
+        device_batch_size=2,
+    )
+    legacy = solve_event_stl_miqp(
+        make_base(controllable=False),
+        task,
+        replace(config, prepared_node_rows=False),
+    )
+    prepared = solve_event_stl_miqp(
+        make_base(controllable=False),
+        task,
+        replace(config, prepared_node_rows=True),
+    )
+
+    assert prepared.status == legacy.status
+    assert prepared.objective == legacy.objective
+    assert prepared.lower_bound == legacy.lower_bound
+    assert prepared.relative_gap == legacy.relative_gap
+    assert prepared.assignments == legacy.assignments
+    assert prepared.obstacle_assignments == legacy.obstacle_assignments
+    assert [conflict.problem_fingerprint for conflict in prepared.conflicts] == [
+        conflict.problem_fingerprint for conflict in legacy.conflicts
+    ]
+    ignored_stats = {"prepared_batches", "prepared_lanes"}
+    for name, legacy_value in vars(legacy.stats).items():
+        if name in ignored_stats or name.endswith("_ms"):
+            continue
+        assert getattr(prepared.stats, name) == legacy_value, name
+    assert legacy.stats.prepared_batches == 0
+    assert legacy.stats.prepared_lanes == 0
+    assert prepared.stats.prepared_batches > 0
+    assert prepared.stats.prepared_lanes > 0
 
 
 def _polish_counters() -> dict[str, int]:

@@ -50,14 +50,20 @@ from .stl_event_graph import (
     EventGraphTask,
     ObstacleFaceAssignment,
     ObstacleFace,
+    PreparedWitnessRows,
     RouteSeed,
     TrajectoryValidation,
+    WitnessNodeSelection,
     WitnessProbeBasis,
+    assemble_witness_rows_batch,
     build_logic_group_envelope,
     compile_witness_probe,
     compile_witness_probe_basis,
     compile_schedule,
+    normalize_witness_state_selection,
+    prepare_witness_rows,
     produce_schedules,
+    stack_witness_node_selections,
     validate_trajectory,
 )
 from .stl_theory import (
@@ -94,6 +100,7 @@ class TheorySolverConfig:
     frontier_wave_size: int | None = None
     device_batch_size: int | None = None
     child_admission_budget: int | None = None
+    prepared_node_rows: bool = True
     mixed_precision_probes: bool = False
     mixed_precision_polish: bool = False
     mixed_precision_polish_iterations: int | None = None
@@ -196,6 +203,8 @@ class TheorySolverConfig:
             raise TypeError("mixed_precision_probes must be boolean")
         if not isinstance(self.mixed_precision_polish, (bool, np.bool_)):
             raise TypeError("mixed_precision_polish must be boolean")
+        if not isinstance(self.prepared_node_rows, (bool, np.bool_)):
+            raise TypeError("prepared_node_rows must be boolean")
         if (
             self.mixed_precision_polish_iterations is not None
             and self.mixed_precision_polish_iterations
@@ -304,6 +313,8 @@ class TheorySolveStats:
     numerical_conflicts: int
     probe_batches: int
     probe_lanes: int
+    prepared_batches: int
+    prepared_lanes: int
     padded_lanes: int
     materialization_replays: int
     probe_metadata_transfers: int
@@ -411,13 +422,67 @@ class _ProbeEvaluation:
 
 
 @dataclass(frozen=True)
+class _ProbePage:
+    rows: NodeRows
+    actual: int
+
+    def __post_init__(self) -> None:
+        batch_size = int(self.rows.active.shape[0])
+        if self.actual <= 0 or self.actual > batch_size:
+            raise ValueError("probe page has an invalid lane count")
+
+
+@dataclass(frozen=True)
+class _PreparedProbePage(_ProbePage):
+    selections: tuple[WitnessNodeSelection, ...]
+
+    def __post_init__(self) -> None:
+        super().__post_init__()
+        if len(self.selections) != self.actual:
+            raise ValueError("prepared probe page selection count does not match")
+
+
+@dataclass
+class _PreparedProbeRow:
+    page: _PreparedProbePage
+    lane: int
+    _materialized: NodeRows | None = field(default=None, init=False, repr=False)
+
+    @property
+    def selection(self) -> WitnessNodeSelection:
+        return self.page.selections[self.lane]
+
+    def materialize(self) -> NodeRows:
+        if self._materialized is None:
+            self._materialized = jax.tree.map(
+                lambda value: value[self.lane],
+                self.page.rows,
+            )
+        return self._materialized
+
+
+_ProbeRowSource = NodeRows | _PreparedProbeRow
+
+
+def _materialize_probe_rows(source: _ProbeRowSource) -> NodeRows:
+    return source.materialize() if isinstance(source, _PreparedProbeRow) else source
+
+
+def _probe_row_shape(source: _ProbeRowSource) -> tuple[int, ...]:
+    if isinstance(source, _PreparedProbeRow):
+        return tuple(int(value) for value in source.page.rows.lb.shape[1:])
+    return tuple(int(value) for value in source.lb.shape)
+
+
+@dataclass(frozen=True)
 class _LiteralRecord:
     parent_index: int
     parent_node_id: int
     event_index: int
     option_index: int
     state: PartialAssignment
-    compiled: CompiledWitnessProbe
+    compiled: CompiledWitnessProbe | None
+    selection: WitnessNodeSelection | None
 
 
 @dataclass(frozen=True)
@@ -689,11 +754,13 @@ class _ProbeRuntime:
         config: TheorySolverConfig,
         counters: dict[str, int],
         timings: _TimingAccumulator | None = None,
+        prepared_rows: PreparedWitnessRows | None = None,
     ) -> None:
         self.base = base
         self.config = config
         self.counters = counters
         self.timings = timings
+        self.prepared_rows = prepared_rows
         groups = tuple(
             tuple(choice.rows for choice in group)
             for group in basis.event_groups + basis.obstacle_groups
@@ -803,6 +870,62 @@ class _ProbeRuntime:
                 )
                 self.candidate_verifier_kernel = self.fp64_verifier_kernel
 
+    def _legacy_probe_pages(
+        self,
+        rows: tuple[NodeRows, ...],
+        page_size: int,
+    ) -> tuple[_ProbePage, ...]:
+        pages = []
+        for start in range(0, len(rows), page_size):
+            page = list(rows[start:start + page_size])
+            actual = len(page)
+            page.extend([page[-1]] * (page_size - actual))
+            pages.append(_ProbePage(stack_nodes(page), actual))
+        return tuple(pages)
+
+    def _prepared_probe_pages(
+        self,
+        selections: tuple[WitnessNodeSelection, ...],
+        page_size: int,
+    ) -> tuple[_PreparedProbePage, ...]:
+        if self.prepared_rows is None:
+            raise RuntimeError("prepared witness rows were not initialized")
+        pages = []
+        for start in range(0, len(selections), page_size):
+            actual_selections = selections[start:start + page_size]
+            actual = len(actual_selections)
+            padded = actual_selections + (actual_selections[-1],) * (
+                page_size - actual
+            )
+            batched = stack_witness_node_selections(
+                self.prepared_rows,
+                padded,
+            )
+            pages.append(
+                _PreparedProbePage(
+                    assemble_witness_rows_batch(self.prepared_rows, batched),
+                    actual,
+                    actual_selections,
+                )
+            )
+            self.counters["prepared_batches"] = (
+                self.counters.get("prepared_batches", 0) + 1
+            )
+            self.counters["prepared_lanes"] = (
+                self.counters.get("prepared_lanes", 0) + actual
+            )
+        return tuple(pages)
+
+    @staticmethod
+    def _prepared_row_refs(
+        pages: tuple[_PreparedProbePage, ...],
+    ) -> tuple[_PreparedProbeRow, ...]:
+        return tuple(
+            _PreparedProbeRow(page, lane)
+            for page in pages
+            for lane in range(page.actual)
+        )
+
     def synchronize_setup(self) -> None:
         _block_until_ready_tree(
             (
@@ -812,6 +935,7 @@ class _ProbeRuntime:
                 self.strong_convexity,
                 self.candidate_metric,
                 self.candidate_factor,
+                self.prepared_rows,
             )
         )
 
@@ -852,6 +976,48 @@ class _ProbeRuntime:
             self.counters["fp64_probe_recoveries"] += len(rows)
         return self._solve_fp64(rows, need_full)
 
+    def solve_prepared(
+        self,
+        selections: tuple[WitnessNodeSelection, ...],
+        need_full: tuple[bool, ...] | None = None,
+    ) -> tuple[
+        tuple[_ProbeEvaluation, ...],
+        tuple[_PreparedProbeRow, ...],
+    ]:
+        if not selections:
+            return (), ()
+        if need_full is None:
+            need_full = (True,) * len(selections)
+        if len(need_full) != len(selections):
+            raise ValueError("need_full must match the probe row count")
+        device_started = time.perf_counter()
+        pages = self._prepared_probe_pages(
+            selections,
+            self.config.effective_node_batch_size,
+        )
+        if (
+            self.config.mixed_precision_probes
+            and self.mixed_precision_available
+        ):
+            evaluations, rows = self._solve_mixed_pages(
+                pages,
+                len(selections),
+                need_full,
+                device_started=device_started,
+            )
+            if rows is None:
+                raise RuntimeError("prepared mixed solve lost its row references")
+            return evaluations, rows
+        if self.config.mixed_precision_probes:
+            self.counters["fp64_probe_recoveries"] += len(selections)
+        evaluations = self._solve_fp64_pages(
+            pages,
+            len(selections),
+            need_full,
+            device_started=device_started,
+        )
+        return evaluations, self._prepared_row_refs(pages)
+
     def _solve_fp64(
         self,
         rows: tuple[NodeRows, ...],
@@ -859,21 +1025,38 @@ class _ProbeRuntime:
     ) -> tuple[_ProbeEvaluation, ...]:
         if not rows:
             return ()
+        pages = self._legacy_probe_pages(
+            rows,
+            self.config.effective_node_batch_size,
+        )
+        return self._solve_fp64_pages(pages, len(rows), need_full)
+
+    def _solve_fp64_pages(
+        self,
+        pages: tuple[_ProbePage, ...],
+        lane_count: int,
+        need_full: tuple[bool, ...] | None = None,
+        *,
+        device_started: float | None = None,
+    ) -> tuple[_ProbeEvaluation, ...]:
+        if not pages:
+            return ()
         if need_full is None:
-            need_full = (True,) * len(rows)
-        if len(need_full) != len(rows):
+            need_full = (True,) * lane_count
+        if len(need_full) != lane_count:
             raise ValueError("need_full must match the probe row count")
         output: list[_ProbeEvaluation] = []
-        page_size = self.config.effective_node_batch_size
         pending = []
         metadata_devices = []
         waitables = []
-        device_started = time.perf_counter()
-        for start in range(0, len(rows), page_size):
-            page = list(rows[start:start + page_size])
-            actual = len(page)
-            page.extend([page[-1]] * (page_size - actual))
-            batched_rows = stack_nodes(page)
+        device_started = (
+            time.perf_counter() if device_started is None else device_started
+        )
+        start = 0
+        for page in pages:
+            actual = page.actual
+            batched_rows = page.rows
+            page_size = int(batched_rows.active.shape[0])
             page_need_full = need_full[start:start + actual]
             solved = None
             if any(page_need_full):
@@ -914,6 +1097,7 @@ class _ProbeRuntime:
             self.counters["probe_batches"] += 1
             self.counters["probe_lanes"] += actual
             self.counters["padded_lanes"] += page_size - actual
+            start += actual
 
         _block_until_ready_tree(tuple(waitables))
         self._record_seconds(
@@ -962,7 +1146,9 @@ class _ProbeRuntime:
             )
             self.counters["probe_batches"] += 1
             self.counters["probe_lanes"] += actual
-            self.counters["padded_lanes"] += page_size - actual
+            self.counters["padded_lanes"] += (
+                int(batched_rows.active.shape[0]) - actual
+            )
             self.counters["materialization_replays"] += 1
 
         if replay_pending:
@@ -1034,7 +1220,31 @@ class _ProbeRuntime:
         """Generate FP32 candidates and make every exact decision in FP64."""
         if not rows:
             return ()
-        if len(need_full) != len(rows):
+        pages = self._legacy_probe_pages(rows, page_size)
+        evaluations, _ = self._solve_mixed_pages(
+            pages,
+            len(rows),
+            need_full,
+            legacy_rows=rows,
+        )
+        return evaluations
+
+    def _solve_mixed_pages(
+        self,
+        pages: tuple[_ProbePage, ...],
+        lane_count: int,
+        need_full: tuple[bool, ...],
+        *,
+        legacy_rows: tuple[NodeRows, ...] | None = None,
+        device_started: float | None = None,
+    ) -> tuple[
+        tuple[_ProbeEvaluation, ...],
+        tuple[_PreparedProbeRow, ...] | None,
+    ]:
+        if not pages:
+            empty_rows = () if legacy_rows is None else None
+            return (), empty_rows
+        if len(need_full) != lane_count:
             raise ValueError("need_full must match the probe row count")
         if (
             self.candidate_base is None
@@ -1046,12 +1256,14 @@ class _ProbeRuntime:
             raise RuntimeError("mixed-precision runtime was not initialized")
 
         pending = []
-        device_started = time.perf_counter()
-        for start in range(0, len(rows), page_size):
-            page = list(rows[start:start + page_size])
-            actual = len(page)
-            page.extend([page[-1]] * (page_size - actual))
-            batched_rows = stack_nodes(page)
+        device_started = (
+            time.perf_counter() if device_started is None else device_started
+        )
+        start = 0
+        for page in pages:
+            actual = page.actual
+            batched_rows = page.rows
+            page_size = int(batched_rows.active.shape[0])
             candidate_rows = _cast_floating_tree(batched_rows, jnp.float32)
             candidates: MapsProbeCandidate = self.candidate_kernel(
                 self.candidate_base,
@@ -1080,6 +1292,7 @@ class _ProbeRuntime:
             self.counters["fp32_candidate_lanes"] += actual
             self.counters["fp64_bound_verifications"] += actual
             self.counters["fp64_certificate_verifications"] += actual
+            start += actual
 
         _block_until_ready_tree(
             tuple(
@@ -1102,7 +1315,17 @@ class _ProbeRuntime:
             )
         )
 
-        output: list[_ProbeEvaluation | None] = [None] * len(rows)
+        output: list[_ProbeEvaluation | None] = [None] * lane_count
+        prepared_pages = tuple(
+            page for page in pages if isinstance(page, _PreparedProbePage)
+        )
+        if prepared_pages and len(prepared_pages) != len(pages):
+            raise ValueError("probe pages cannot mix prepared and legacy rows")
+        row_refs = (
+            list(self._prepared_row_refs(prepared_pages))
+            if prepared_pages
+            else None
+        )
         recovery_indices: list[int] = []
         for (
             start,
@@ -1166,17 +1389,36 @@ class _ProbeRuntime:
                 )
 
         if recovery_indices:
-            recovered = self._solve_fp64(
-                tuple(rows[index] for index in recovery_indices),
-                tuple(need_full[index] for index in recovery_indices),
-            )
+            if row_refs is not None:
+                recovery_started = time.perf_counter()
+                recovery_pages = self._prepared_probe_pages(
+                    tuple(row_refs[index].selection for index in recovery_indices),
+                    self.config.effective_node_batch_size,
+                )
+                recovered = self._solve_fp64_pages(
+                    recovery_pages,
+                    len(recovery_indices),
+                    tuple(need_full[index] for index in recovery_indices),
+                    device_started=recovery_started,
+                )
+                recovery_refs = self._prepared_row_refs(recovery_pages)
+                for index, row_ref in zip(recovery_indices, recovery_refs):
+                    row_refs[index] = row_ref
+            else:
+                if legacy_rows is None:
+                    raise RuntimeError("legacy mixed recovery rows are unavailable")
+                recovered = self._solve_fp64(
+                    tuple(legacy_rows[index] for index in recovery_indices),
+                    tuple(need_full[index] for index in recovery_indices),
+                )
             self.counters["fp64_probe_recoveries"] += len(recovery_indices)
             for index, evaluation in zip(recovery_indices, recovered):
                 output[index] = evaluation
         if any(evaluation is None for evaluation in output):
             raise RuntimeError("mixed-precision probe did not fill every lane")
-        return tuple(
-            evaluation for evaluation in output if evaluation is not None
+        return (
+            tuple(evaluation for evaluation in output if evaluation is not None),
+            tuple(row_refs) if row_refs is not None else None,
         )
 
     def screen_route_candidates(
@@ -1300,15 +1542,66 @@ class _ProbeRuntime:
             return self._certificate_summaries(rows, evaluations)
         if self.config.mixed_precision_probes:
             self.counters["fp64_probe_recoveries"] += len(rows)
-        output: list[_CertificateSummary] = []
-        page_size = self.config.effective_device_batch_size
-        pending = []
+        pages = self._legacy_probe_pages(
+            rows,
+            self.config.effective_device_batch_size,
+        )
+        return self._solve_certificate_pages(pages)
+
+    def solve_certificates_prepared(
+        self,
+        selections: tuple[WitnessNodeSelection, ...],
+    ) -> tuple[
+        tuple[_CertificateSummary, ...],
+        tuple[_PreparedProbeRow, ...],
+    ]:
+        if not selections:
+            return (), ()
         device_started = time.perf_counter()
-        for start in range(0, len(rows), page_size):
-            page = list(rows[start:start + page_size])
-            actual = len(page)
-            page.extend([page[-1]] * (page_size - actual))
-            batched_rows = stack_nodes(page)
+        pages = self._prepared_probe_pages(
+            selections,
+            self.config.effective_device_batch_size,
+        )
+        if (
+            self.config.mixed_precision_probes
+            and self.mixed_precision_available
+        ):
+            evaluations, rows = self._solve_mixed_pages(
+                pages,
+                len(selections),
+                (False,) * len(selections),
+                device_started=device_started,
+            )
+            if rows is None:
+                raise RuntimeError(
+                    "prepared mixed certificate solve lost its row references"
+                )
+            return self._certificate_summaries(rows, evaluations), rows
+        if self.config.mixed_precision_probes:
+            self.counters["fp64_probe_recoveries"] += len(selections)
+        return (
+            self._solve_certificate_pages(
+                pages,
+                device_started=device_started,
+            ),
+            self._prepared_row_refs(pages),
+        )
+
+    def _solve_certificate_pages(
+        self,
+        pages: tuple[_ProbePage, ...],
+        *,
+        device_started: float | None = None,
+    ) -> tuple[_CertificateSummary, ...]:
+        output: list[_CertificateSummary] = []
+        pending = []
+        device_started = (
+            time.perf_counter() if device_started is None else device_started
+        )
+        for page in pages:
+            actual = page.actual
+            batched_rows = page.rows
+            page_size = int(batched_rows.active.shape[0])
             solved = self.probe_kernel(
                 self.base,
                 batched_rows,
@@ -1430,7 +1723,7 @@ class _ProbeRuntime:
 
     def _certificate_summaries(
         self,
-        rows: tuple[NodeRows, ...],
+        rows: tuple[_ProbeRowSource, ...],
         evaluations: tuple[_ProbeEvaluation, ...],
     ) -> tuple[_CertificateSummary, ...]:
         if len(rows) != len(evaluations):
@@ -1470,7 +1763,7 @@ class _ProbeRuntime:
                         roundoff_bound=0.0,
                         adjoint_residual=0.0,
                         bound_domain_violation=0.0,
-                        ray_shape=tuple(int(value) for value in row.lb.shape),
+                        ray_shape=_probe_row_shape(row),
                         ray_entries=(),
                     )
                 )
@@ -2359,10 +2652,30 @@ def _filter_literal_domains(
             if not records:
                 return
             counters["literal_probes"] += len(records)
-            summaries = runtime.solve_certificates(
-                tuple(record.compiled.rows for record in records),
-            )
-            for record, summary in zip(records, summaries):
+            if runtime.prepared_rows is not None:
+                selections = tuple(record.selection for record in records)
+                if any(selection is None for selection in selections):
+                    raise RuntimeError("prepared literal record lost its selection")
+                summaries, row_sources = runtime.solve_certificates_prepared(
+                    tuple(
+                        selection
+                        for selection in selections
+                        if selection is not None
+                    )
+                )
+            else:
+                compiled = tuple(record.compiled for record in records)
+                if any(item is None for item in compiled):
+                    raise RuntimeError("legacy literal record lost its rows")
+                row_sources = tuple(
+                    item.rows for item in compiled if item is not None
+                )
+                summaries = runtime.solve_certificates(row_sources)
+            for record, summary, row_source in zip(
+                records,
+                summaries,
+                row_sources,
+            ):
                 summary_bound = _valid_summary_lower_bound(summary)
                 if summary_bound is not None:
                     key = (
@@ -2388,12 +2701,13 @@ def _filter_literal_domains(
                 rejected = model.options[record.event_index][record.option_index]
                 assumptions = singleton_literals(model, record.state)
                 original_nogood = _nogood_from_state(record.state)
+                actual_rows = _materialize_probe_rows(row_source)
                 core_nogood = _farkas_core_nogood(
                     model,
                     basis,
                     record.state,
                     summary.ray_entries,
-                    record.compiled.rows,
+                    actual_rows,
                 )
                 counters["farkas_core_literals_removed"] += (
                     len(original_nogood) - len(core_nogood)
@@ -2410,7 +2724,7 @@ def _filter_literal_domains(
                         rejected,
                         summary,
                         runtime.base,
-                        record.compiled.rows,
+                        actual_rows,
                         task,
                         config.eps_infeas,
                         core_nogood,
@@ -2446,18 +2760,32 @@ def _filter_literal_domains(
                         counters["logical_conflicts"] += 1
                         removed_any = True
                         continue
-                    assignments = singleton_assignments(model, propagation.state)
-                    obstacle_assignments = singleton_obstacle_assignments(
-                        model,
-                        propagation.state,
-                    )
-                    compiled = compile_witness_probe(
-                        task,
-                        basis,
-                        assignments,
-                        obstacle_assignments,
-                        probe_id=probe_serial,
-                    )
+                    if runtime.prepared_rows is not None:
+                        compiled = None
+                        selection = normalize_witness_state_selection(
+                            task,
+                            runtime.prepared_rows,
+                            model,
+                            propagation.state,
+                            probe_id=probe_serial,
+                        )
+                    else:
+                        assignments = singleton_assignments(
+                            model,
+                            propagation.state,
+                        )
+                        obstacle_assignments = singleton_obstacle_assignments(
+                            model,
+                            propagation.state,
+                        )
+                        compiled = compile_witness_probe(
+                            task,
+                            basis,
+                            assignments,
+                            obstacle_assignments,
+                            probe_id=probe_serial,
+                        )
+                        selection = None
                     probe_serial += 1
                     records.append(
                         _LiteralRecord(
@@ -2467,6 +2795,7 @@ def _filter_literal_domains(
                             option_index,
                             propagation.state,
                             compiled,
+                            selection,
                         )
                     )
         flush_records()
@@ -2948,6 +3277,8 @@ def solve_event_stl_miqp(
         "numerical_conflicts": 0,
         "probe_batches": 0,
         "probe_lanes": 0,
+        "prepared_batches": 0,
+        "prepared_lanes": 0,
         "padded_lanes": 0,
         "materialization_replays": 0,
         "probe_metadata_transfers": 0,
@@ -3016,7 +3347,20 @@ def solve_event_stl_miqp(
         )
 
     basis = compile_witness_probe_basis(base, task)
-    runtime = _ProbeRuntime(base, task, basis, config, counters, timings)
+    prepared_rows = (
+        prepare_witness_rows(basis, model)
+        if config.prepared_node_rows
+        else None
+    )
+    runtime = _ProbeRuntime(
+        base,
+        task,
+        basis,
+        config,
+        counters,
+        timings,
+        prepared_rows=prepared_rows,
+    )
     frontier: list[tuple[float, int, _FrontierNode | _BranchBundle]] = []
     serial = 0
     root_node = _FrontierNode(0, 0, root.state, -np.inf)
@@ -3273,16 +3617,30 @@ def solve_event_stl_miqp(
             nogoods,
         )
         active_nodes = [node for node in page if node is not None]
-        compiled = tuple(
-            compile_witness_probe(
-                task,
-                basis,
-                singleton_assignments(model, node.state),
-                singleton_obstacle_assignments(model, node.state),
-                probe_id=node.node_id,
+        if runtime.prepared_rows is not None:
+            node_selections = tuple(
+                normalize_witness_state_selection(
+                    task,
+                    runtime.prepared_rows,
+                    model,
+                    node.state,
+                    probe_id=node.node_id,
+                )
+                for node in active_nodes
             )
-            for node in active_nodes
-        )
+            legacy_rows: tuple[NodeRows, ...] = ()
+        else:
+            node_selections = ()
+            legacy_rows = tuple(
+                compile_witness_probe(
+                    task,
+                    basis,
+                    singleton_assignments(model, node.state),
+                    singleton_obstacle_assignments(model, node.state),
+                    probe_id=node.node_id,
+                ).rows
+                for node in active_nodes
+            )
         remaining_primal_lanes = (
             config.primal_heuristic_attempts
             - counters["primal_heuristic_attempts"]
@@ -3316,10 +3674,14 @@ def solve_event_stl_miqp(
             remaining_primal_lanes -= int(need_primal)
             remaining_completion_lanes -= int(need_completion)
         need_full = tuple(need_full_list)
-        evaluations = runtime.solve(
-            tuple(item.rows for item in compiled),
-            need_full,
-        )
+        if runtime.prepared_rows is not None:
+            evaluations, probe_row_sources = runtime.solve_prepared(
+                node_selections,
+                need_full,
+            )
+        else:
+            evaluations = runtime.solve(legacy_rows, need_full)
+            probe_row_sources = legacy_rows
 
         completion_inspections: dict[
             int,
@@ -3336,11 +3698,11 @@ def solve_event_stl_miqp(
         )
         if remaining_completion_polishes > 1:
             polish_specs: list[
-                tuple[_FrontierNode, CompiledWitnessProbe, _ProbeEvaluation]
+                tuple[_FrontierNode, NodeRows, _ProbeEvaluation]
             ] = []
-            for node, item, evaluation in zip(
+            for node, row_source, evaluation in zip(
                 active_nodes,
-                compiled,
+                probe_row_sources,
                 evaluations,
             ):
                 if (
@@ -3385,19 +3747,20 @@ def solve_event_stl_miqp(
                 if candidate is not None or violation_group is not None:
                     continue
                 with timings.validation():
+                    actual_rows = _materialize_probe_rows(row_source)
                     needs_polish = not validate_qp_result(
                         base,
-                        item.rows,
+                        actual_rows,
                         evaluation.probe.result,
                         tolerance=config.maps.original_tolerance,
                     ).valid
                 if needs_polish:
-                    polish_specs.append((node, item, evaluation))
+                    polish_specs.append((node, actual_rows, evaluation))
                 if len(polish_specs) >= remaining_completion_polishes:
                     break
             if len(polish_specs) > 1:
                 polished = runtime.polish_batch(
-                    tuple(item.rows for _, item, _ in polish_specs),
+                    tuple(rows for _, rows, _ in polish_specs),
                     tuple(
                         evaluation.probe.result
                         for _, _, evaluation in polish_specs
@@ -3409,7 +3772,11 @@ def solve_event_stl_miqp(
                     for (node, _, _), evaluation in zip(polish_specs, polished)
                 }
 
-        for node, item, evaluation in zip(active_nodes, compiled, evaluations):
+        for node, row_source, evaluation in zip(
+            active_nodes,
+            probe_row_sources,
+            evaluations,
+        ):
             counters["nodes_processed"] += 1
             assumptions = singleton_literals(model, node.state)
             if _is_certified_infeasible(evaluation):
@@ -3417,12 +3784,13 @@ def solve_event_stl_miqp(
                 assert evaluation.probe is not None
                 ray_entries = _sparse_ray(evaluation.probe.certificate.ray)
                 original_nogood = _nogood_from_state(node.state)
+                actual_rows = _materialize_probe_rows(row_source)
                 core_nogood = _farkas_core_nogood(
                     model,
                     basis,
                     node.state,
                     ray_entries,
-                    item.rows,
+                    actual_rows,
                 )
                 counters["farkas_core_literals_removed"] += (
                     len(original_nogood) - len(core_nogood)
@@ -3437,7 +3805,7 @@ def solve_event_stl_miqp(
                         None,
                         evaluation,
                         base,
-                        item.rows,
+                        actual_rows,
                         task,
                         config.eps_infeas,
                         core_nogood,
@@ -3520,9 +3888,10 @@ def solve_event_stl_miqp(
                     )
                 ):
                     with timings.validation():
+                        actual_rows = _materialize_probe_rows(row_source)
                         should_polish_completion = not validate_qp_result(
                             base,
-                            item.rows,
+                            actual_rows,
                             candidate_result,
                             tolerance=config.maps.original_tolerance,
                         ).valid
@@ -3531,7 +3900,7 @@ def solve_event_stl_miqp(
                     if polished_evaluation is None:
                         counters["relaxation_completion_polishes"] += 1
                         polished_evaluation = runtime.polish(
-                            item.rows,
+                            actual_rows,
                             candidate_result,
                         )
                     candidate_result = polished_evaluation.probe.result
@@ -3747,24 +4116,25 @@ def solve_event_stl_miqp(
                 if candidate_evaluation.probe is None:
                     raise RuntimeError("leaf probe was not materialized")
                 candidate = candidate_evaluation.probe.result
+                actual_rows = _materialize_probe_rows(row_source)
                 with timings.validation():
                     validation = _validate_leaf_candidate(
                         task,
                         base,
-                        item.rows,
+                        actual_rows,
                         candidate,
                         config.maps.original_tolerance,
                         config.require_continuous_obstacle_validation,
                     )
                 candidate_bound = _valid_lower_bound(candidate_evaluation)
                 if validation is None and config.use_exact_leaf_polish:
-                    candidate_evaluation = runtime.polish(item.rows, candidate)
+                    candidate_evaluation = runtime.polish(actual_rows, candidate)
                     candidate = candidate_evaluation.probe.result
                     with timings.validation():
                         validation = _validate_leaf_candidate(
                             task,
                             base,
-                            item.rows,
+                            actual_rows,
                             candidate,
                             config.maps.original_tolerance,
                             config.require_continuous_obstacle_validation,
