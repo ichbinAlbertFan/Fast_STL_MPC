@@ -378,6 +378,32 @@ Raw hashes, exact medians, and revision identifiers for the legacy/prepared and
 generic/specialized cohorts are recorded in
 `exact_gpu_stl_prepared_results_2026-07-22.csv`.
 
+### Work-matched normalized-node replay
+
+Revision `05e3773` adds a separate prepared-kernel replay worker. A CPU process
+creates one hash-locked workload containing the logical masks, normalized option
+indices, `need_full` flags, page boundaries, solver configuration, and prepared
+problem fingerprint. CPU and CUDA then reconstruct and replay exactly those
+pages without entering branch-and-bound. The timed region includes prepared row
+assembly, probe execution, the single aggregated metadata transfer, and Host
+orchestration; workload construction, JAX compilation, fingerprinting, and
+certificate-summary materialization are outside it.
+
+On `multi_task_merge`, `T=32`, a three-repetition warm cohort replayed 64 lanes
+in four 16-lane pages, with 16 full-result lanes. Both backends produced the
+same counter deltas and discrete-output hash: four probe batches, 64 prepared
+and probe lanes, no padding, one metadata transfer, 64 valid lower bounds, and
+no certified lanes. CUDA reduced median replay wall time from `0.504s` to
+`0.319s` (`1.58x`) and median synchronized probe-device time from `0.469s` to
+`0.153s` (`3.06x`). CUDA Host orchestration remained slower (`0.160s` versus
+`0.034s`), which explains the smaller end-to-end replay gain.
+
+This is a work-matched kernel result, not a full-solver speedup claim. It removes
+finite-node-budget search divergence from the hardware comparison while leaving
+the full branch-and-bound experiments responsible for time-to-incumbent, gap,
+and proof progress. Exact hashes and medians are recorded in
+`exact_gpu_stl_replay_results_2026-07-22.csv`.
+
 ### Complex-scene scale crossover
 
 A clean pilot at revision `0a8b250` used the same prepared mixed-probe and FP64
