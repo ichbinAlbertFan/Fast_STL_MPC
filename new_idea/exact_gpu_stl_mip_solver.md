@@ -335,6 +335,49 @@ remaining backend gaps are Host search/row construction, setup, metadata, and
 the residual FP64 refinement cost. The medians and raw hashes are appended to
 `exact_gpu_stl_polish_results_2026-07-22.csv`.
 
+### Prepared rows and specialized certificate batches
+
+Revisions `61be598` through `7f94e64` replace repeated Host witness-row
+construction in the hot search path with a compact prepared basis and normalized
+integer selections. Mandatory rows, literal payloads, row ownership, and option
+offsets are fixed once. A JIT assembler produces fixed-shape node pages from the
+selection masks, while actual `NodeRows` are materialized lazily only for
+certificate-core replay, leaf validation, or exact refinement. The legacy path
+remains available as an ablation.
+
+The mixed literal-certificate path is now separate from the generic primal probe
+path. It consumes the FP32 multiplier/ray candidate and the FP64 verifier output
+directly, transfers accepted certificates in page batches, and performs FP64
+recovery only for lanes with neither a verified certificate nor a valid bound.
+It no longer slices a `MapsResult` per certified lane, casts unused trajectories
+to FP64, or evaluates unused primal objectives. All pruning evidence is still
+produced by the original FP64 verifier.
+
+On the same three-repetition `multi_task_merge`, `T=20`, 64-node configuration,
+the specialized path reduced the CPU median from `7.382s` to `6.442s` and the
+CUDA median from `8.556s` to `6.924s`. Host search fell by 30.4% on CPU and 37.4%
+on CUDA. Status, upper and lower bounds, selected assignment, all 117 certificate
+fingerprints, 64 processed nodes, 18 waves, 67 probe batches, and 751 probe lanes
+were unchanged.
+
+A separate clean five-repetition cohort at revision `7f94e64` measured `6.703s`
+on CPU and `7.225s` on the RTX 4060 Laptop GPU. CUDA is therefore still 7.8%
+slower end to end and no GPU speedup is claimed. The probe phase itself was
+`2.06x` faster on CUDA (`2.306s` versus `4.751s`); CUDA setup, Host search, and
+FP64 exact refinement still erase that advantage. CPU wall times ranged from
+`6.574s` to `6.827s`, while CUDA ranged from `6.931s` to `7.656s`.
+
+The current execution also exposes a conservative adaptive child-admission
+controller. Numerical parking halves the admission budget; an underfilled wave
+with deferred work increases it by one up to the configured hard cap. No branch
+is discarded and the budget never reaches zero. This controller is implemented
+and audited, but the current benchmark produced no parked nodes, so it does not
+yet have a positive performance result.
+
+Raw hashes, exact medians, and revision identifiers for the legacy/prepared and
+generic/specialized cohorts are recorded in
+`exact_gpu_stl_prepared_results_2026-07-22.csv`.
+
 ## Publication Gaps
 
 The implementation is now a credible exact-solver prototype, but it is not yet
@@ -345,9 +388,11 @@ a complete paper result. Remaining work is:
    verified mixed precision, and heterogeneous exact-refinement batches are now
    implemented. The first clean paired study predates these changes and is
    slower on CUDA. Page/wave/admission, precision, and horizon scaling must be
-   rerun on the available consumer GPU and on hardware with stronger FP64.
+   rerun across scenes, seeds, horizons, and node budgets on the available
+   consumer GPU and on hardware with stronger FP64. The current single-scene
+   five-repeat result is close to parity but remains 7.8% slower on CUDA.
    Keeping more frontier selection state on device remains a later option if
-   metadata synchronization is still dominant.
+   Host search is still dominant after the scaling study.
 2. Run the implemented exhaustive OSQP, MAPS heuristic, eager/lazy,
    strong-branch, violation-branch, and route-screen comparisons at publication
    scale. A commercial MIQP solver and deeper propagation/certificate/no-good/
@@ -363,11 +408,14 @@ a complete paper result. Remaining work is:
    implemented. The first clean CUDA ablation shows that four accepted lanes do
    not amortize five recoveries at a 900-iteration FP32 budget, and a 448-step
    cap also failed to improve CUDA time. Device-batched FP64 exact-Gram/factor
-   setup is now the successful default path. The next execution milestone is a
-   compact prepared-row representation that removes repeated Host row assembly;
-   deeper mixed-precision portfolios are not currently justified.
+   setup, compact prepared rows, and specialized certificate batches are now the
+   successful default path. The next Host-side target is certificate-core replay,
+   but it should be changed only after profiling across scenes; deeper
+   mixed-precision portfolios are not currently justified.
 5. Decide whether the paper claims sampled-time exactness only or adds a separate
    exact segment-corridor formulation. Continuous validation alone is a safety
    gate, not completeness for all continuous-time collision-free trajectories.
 6. Add an environment lockfile. Repeated-run aggregation and provenance-checked
-   statistical tables are implemented, but their final clean evidence is not.
+   statistical tables are implemented. Their configuration keys now separate
+   frontier wave, device batch, child admission, prepared rows, and precision
+   modes, but the final multi-scene clean evidence is not yet complete.
