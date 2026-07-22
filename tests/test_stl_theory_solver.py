@@ -46,7 +46,11 @@ from primal_dual_ilqr.stl_theory_solver import (
     _FrontierNode,
     _ProbeEvaluation,
     _ProbeRuntime,
+    _anytime_partition_lower_bound,
+    _bound_order_key,
+    _frontier_heap_item,
     _next_child_admission_budget,
+    _ordered_deferred_branches,
     _cached_route_screen_kernel,
     _complete_satisfied_state,
     _farkas_core_nogood,
@@ -186,6 +190,7 @@ def test_solver_config_rejects_noninteger_capacity_controls(field):
     "field",
     (
         "adaptive_child_admission",
+        "deterministic_bound_ordering",
         "prepared_node_rows",
         "record_anytime_trace",
         "mixed_precision_probes",
@@ -221,6 +226,24 @@ def test_anytime_trace_capacity_is_bounded_and_requires_endpoint_slots():
         replace(config, anytime_trace_max_points=3)
     with pytest.raises(TypeError, match="must be integers"):
         replace(config, anytime_trace_max_points=4.5)
+
+
+def test_deterministic_bound_ordering_is_disabled_by_default_and_validated():
+    config = TheorySolverConfig()
+
+    assert config.deterministic_bound_ordering is False
+    assert config.bound_order_quantum == 1e-4
+    assert config.effective_bound_order_quantum is None
+    assert replace(
+        config,
+        deterministic_bound_ordering=True,
+    ).effective_bound_order_quantum == 1e-4
+    with pytest.raises(ValueError, match="bound_order_quantum"):
+        replace(config, bound_order_quantum=0.0)
+    with pytest.raises(ValueError, match="bound_order_quantum"):
+        replace(config, bound_order_quantum=np.inf)
+    with pytest.raises(TypeError, match="bound_order_quantum"):
+        replace(config, bound_order_quantum=True)
 
 
 def test_mixed_precision_setup_failure_falls_back_to_fp64(monkeypatch):
@@ -336,6 +359,43 @@ def test_branch_bundle_preserves_all_options_and_minimum_safe_bound():
 
     assert [branch.probe.keep_mask for branch in admitted] == [2, 4, 1]
     assert admitted[0].inherited_lower_bound == -2.0
+
+
+def test_bound_bucket_changes_only_order_and_preserves_raw_partition_bound():
+    quantum = 1e-3
+    branches = [
+        _DeferredBranch(DomainProbe(0, 0b01), 1.00008),
+        _DeferredBranch(DomainProbe(0, 0b10), 1.00001),
+    ]
+
+    raw_order = _ordered_deferred_branches(branches, None)
+    bucket_order = _ordered_deferred_branches(branches, quantum)
+    perturbed_order = _ordered_deferred_branches(
+        [
+            replace(branches[0], inherited_lower_bound=1.00002),
+            replace(branches[1], inherited_lower_bound=1.00007),
+        ],
+        quantum,
+    )
+
+    assert [branch.probe.keep_mask for branch in raw_order] == [0b10, 0b01]
+    assert [branch.probe.keep_mask for branch in bucket_order] == [0b01, 0b10]
+    assert [branch.probe.keep_mask for branch in perturbed_order] == [0b01, 0b10]
+    assert _bound_order_key(1.00001, quantum) == _bound_order_key(
+        1.00008,
+        quantum,
+    )
+    assert _bound_order_key(1.00001, None) != _bound_order_key(1.00008, None)
+
+    bundle = _BranchBundle(7, 2, PartialAssignment((0b11,)), bucket_order)
+    frontier = [_frontier_heap_item(bundle, 3, quantum)]
+
+    # The first bucket-ordered child is not the raw minimum. Pruning and bound
+    # reporting must still consume the minimum certified child bound.
+    assert bundle.branches[0].inherited_lower_bound == 1.00008
+    assert bundle.inherited_lower_bound == 1.00001
+    assert frontier[0][0] == _bound_order_key(1.00001, quantum)
+    assert _anytime_partition_lower_bound(frontier, [], [], np.inf) == 1.00001
 
 
 def test_runtime_reuses_jitted_callables_across_warm_solver_invocations():
@@ -743,7 +803,11 @@ def test_specialized_mixed_certificate_path_matches_generic_and_recovers_subset(
 
 
 @pytest.mark.parametrize("mixed_precision", (False, True))
-def test_prepared_and_legacy_solver_results_and_counters_match(mixed_precision):
+@pytest.mark.parametrize("deterministic_ordering", (False, True))
+def test_prepared_and_legacy_solver_results_and_counters_match(
+    mixed_precision,
+    deterministic_ordering,
+):
     task = EventGraphTask(
         name="prepared-legacy-parity",
         horizon=1,
@@ -765,6 +829,7 @@ def test_prepared_and_legacy_solver_results_and_counters_match(mixed_precision):
     config = replace(
         solver_config(),
         mixed_precision_probes=mixed_precision,
+        deterministic_bound_ordering=deterministic_ordering,
         device_batch_size=2,
     )
     legacy = solve_event_stl_miqp(
@@ -1162,6 +1227,70 @@ def test_strong_branch_choice_uses_complete_categorical_minimum():
 
     assert group == 1
     assert parent_bound == 3.0
+
+
+def test_strong_branch_bound_bucket_stabilizes_near_ties_without_rounding_bound():
+    alternatives = tuple(
+        box_predicate(f"target-{index}", (float(index), 0.0), (0.1, 0.1))
+        for index in range(3)
+    )
+    task = EventGraphTask(
+        name="strong-branch-bucket",
+        horizon=1,
+        state_dim=4,
+        control_dim=2,
+        dt=1.0,
+        events=(
+            TemporalEvent("three-way", (1, 1), 1, alternatives),
+            TemporalEvent("two-way", (1, 1), 1, alternatives[:2]),
+        ),
+    )
+    model = build_event_domain_model(task)
+    node = _FrontierNode(7, 0, root_assignment(model), 1.0)
+    probed_groups = {(7, 0), (7, 1)}
+
+    def bounds(group_zero: float, group_one: float):
+        return {
+            (7, 0, option): group_zero for option in range(3)
+        } | {
+            (7, 1, option): group_one for option in range(2)
+        }
+
+    raw_a, raw_bound_a = _strong_branch_choice(
+        model,
+        node,
+        1.0,
+        probed_groups,
+        bounds(2.00004, 2.00003),
+    )
+    raw_b, raw_bound_b = _strong_branch_choice(
+        model,
+        node,
+        1.0,
+        probed_groups,
+        bounds(2.00003, 2.00004),
+    )
+    bucket_a, bucket_bound_a = _strong_branch_choice(
+        model,
+        node,
+        1.0,
+        probed_groups,
+        bounds(2.00004, 2.00003),
+        1e-3,
+    )
+    bucket_b, bucket_bound_b = _strong_branch_choice(
+        model,
+        node,
+        1.0,
+        probed_groups,
+        bounds(2.00003, 2.00004),
+        1e-3,
+    )
+
+    assert (raw_a, raw_b) == (0, 1)
+    assert (bucket_a, bucket_b) == (1, 1)
+    assert raw_bound_a == raw_bound_b == 2.00004
+    assert bucket_bound_a == bucket_bound_b == 2.00004
 
 
 def test_root_domain_conflict_is_counted():

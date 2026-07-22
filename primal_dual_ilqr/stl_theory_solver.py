@@ -102,6 +102,8 @@ class TheorySolverConfig:
     child_admission_budget: int | None = None
     adaptive_child_admission: bool = False
     prepared_node_rows: bool = True
+    deterministic_bound_ordering: bool = False
+    bound_order_quantum: float = 1e-4
     record_anytime_trace: bool = False
     anytime_trace_max_points: int = 8192
     mixed_precision_probes: bool = False
@@ -205,6 +207,19 @@ class TheorySolverConfig:
             raise ValueError("objective_tolerance must be finite and positive")
         if not np.isfinite(self.objective_offset):
             raise ValueError("objective_offset must be finite")
+        if (
+            isinstance(self.bound_order_quantum, (bool, np.bool_))
+            or not isinstance(
+                self.bound_order_quantum,
+                (int, float, np.integer, np.floating),
+            )
+        ):
+            raise TypeError("bound_order_quantum must be numeric")
+        if (
+            not np.isfinite(self.bound_order_quantum)
+            or self.bound_order_quantum <= 0.0
+        ):
+            raise ValueError("bound_order_quantum must be finite and positive")
         if not isinstance(self.mixed_precision_probes, (bool, np.bool_)):
             raise TypeError("mixed_precision_probes must be boolean")
         if not isinstance(self.mixed_precision_polish, (bool, np.bool_)):
@@ -213,6 +228,8 @@ class TheorySolverConfig:
             raise TypeError("prepared_node_rows must be boolean")
         if not isinstance(self.adaptive_child_admission, (bool, np.bool_)):
             raise TypeError("adaptive_child_admission must be boolean")
+        if not isinstance(self.deterministic_bound_ordering, (bool, np.bool_)):
+            raise TypeError("deterministic_bound_ordering must be boolean")
         if not isinstance(self.record_anytime_trace, (bool, np.bool_)):
             raise TypeError("record_anytime_trace must be boolean")
         if (
@@ -265,6 +282,14 @@ class TheorySolverConfig:
             self.effective_frontier_wave_size
             if self.child_admission_budget is None
             else self.child_admission_budget
+        )
+
+    @property
+    def effective_bound_order_quantum(self) -> float | None:
+        return (
+            self.bound_order_quantum
+            if self.deterministic_bound_ordering
+            else None
         )
 
 
@@ -449,7 +474,8 @@ class _BranchBundle:
 
     @property
     def inherited_lower_bound(self) -> float:
-        return self.branches[0].inherited_lower_bound
+        # Bucket ordering may place a nonminimal raw child first.
+        return min(branch.inherited_lower_bound for branch in self.branches)
 
     def admit_one(self) -> tuple[_DeferredBranch, _BranchBundle | None]:
         branch = self.branches[0]
@@ -465,6 +491,55 @@ class _BranchBundle:
             else None
         )
         return branch, continuation
+
+
+_FrontierPayload = _FrontierNode | _BranchBundle
+_BoundOrderKey = tuple[int, float | int]
+_FrontierHeapItem = tuple[_BoundOrderKey, int, _FrontierPayload]
+
+
+def _bound_order_key(
+    lower_bound: float,
+    quantum: float | None,
+) -> _BoundOrderKey:
+    """Return a total ordering key without changing the certified bound."""
+    if np.isnan(lower_bound):
+        return (3, 0)
+    if lower_bound == -np.inf:
+        return (0, 0)
+    if lower_bound == np.inf:
+        return (2, 0)
+    if quantum is None:
+        return (1, lower_bound)
+    return (1, int(np.floor(lower_bound / quantum)))
+
+
+def _frontier_heap_item(
+    entry: _FrontierPayload,
+    serial: int,
+    quantum: float | None,
+) -> _FrontierHeapItem:
+    return (
+        _bound_order_key(entry.inherited_lower_bound, quantum),
+        serial,
+        entry,
+    )
+
+
+def _ordered_deferred_branches(
+    branches: list[_DeferredBranch],
+    quantum: float | None,
+) -> tuple[_DeferredBranch, ...]:
+    return tuple(
+        sorted(
+            branches,
+            key=lambda branch: (
+                _bound_order_key(branch.inherited_lower_bound, quantum),
+                branch.probe.event_index,
+                branch.probe.keep_mask,
+            ),
+        )
+    )
 
 
 def _next_child_admission_budget(
@@ -2676,12 +2751,12 @@ def _anytime_relative_gap(
 
 
 def _anytime_partition_lower_bound(
-    frontier: list[tuple[float, int, _FrontierNode | _BranchBundle]],
+    frontier: list[_FrontierHeapItem],
     unresolved: list[float],
     closed_partition_bounds: list[float],
     incumbent_objective: float,
 ) -> float:
-    bounds = [priority for priority, _, _ in frontier]
+    bounds = [entry.inherited_lower_bound for _, _, entry in frontier]
     bounds.extend(unresolved)
     bounds.extend(closed_partition_bounds)
     lower_bound = min(bounds) if bounds else np.inf
@@ -3327,9 +3402,10 @@ def _strong_branch_choice(
     parent_lower_bound: float,
     probed_groups: set[tuple[int, int]],
     option_lower_bounds: dict[tuple[int, int, int], float],
+    order_quantum: float | None = None,
 ) -> tuple[int | None, float]:
     """Choose the probed partition with the strongest disjunctive bound."""
-    candidates: list[tuple[float, int, int, int]] = []
+    candidates: list[tuple[_BoundOrderKey, int, int, int]] = []
     strongest_parent_bound = parent_lower_bound
     for node_id, group_index in probed_groups:
         if node_id != node.node_id:
@@ -3355,7 +3431,7 @@ def _strong_branch_choice(
         event_priority = int(group_index < model.event_group_count)
         candidates.append(
             (
-                aggregate,
+                _bound_order_key(aggregate, order_quantum),
                 event_priority,
                 -mask.bit_count(),
                 -group_index,
@@ -3364,7 +3440,7 @@ def _strong_branch_choice(
     if not candidates:
         return None, strongest_parent_bound
     best = max(candidates)
-    if best[0] <= parent_lower_bound:
+    if strongest_parent_bound <= parent_lower_bound:
         return None, strongest_parent_bound
     return -best[3], strongest_parent_bound
 
@@ -3904,10 +3980,11 @@ def solve_event_stl_miqp(
         timings,
         prepared_rows=prepared_rows,
     )
-    frontier: list[tuple[float, int, _FrontierNode | _BranchBundle]] = []
+    order_quantum = config.effective_bound_order_quantum
+    frontier: list[_FrontierHeapItem] = []
     serial = 0
     root_node = _FrontierNode(0, 0, root.state, -np.inf)
-    heappush(frontier, (-np.inf, serial, root_node))
+    heappush(frontier, _frontier_heap_item(root_node, serial, order_quantum))
     next_node_id = 1
     deferred_children_open = 0
     child_admission_budget = min(
@@ -4111,11 +4188,10 @@ def solve_event_stl_miqp(
         )
         wave_admission_budget = min(child_admission_budget, wave_capacity)
         deferred_admission_attempts = 0
-        held_bundles: list[
-            tuple[float, int, _BranchBundle]
-        ] = []
+        held_bundles: list[_FrontierHeapItem] = []
         while frontier and len(page) < wave_capacity:
-            priority, entry_serial, entry = heappop(frontier)
+            priority_key, entry_serial, entry = heappop(frontier)
+            priority = entry.inherited_lower_bound
             allowance = (
                 _objective_allowance(
                     incumbent_objective,
@@ -4146,7 +4222,7 @@ def solve_event_stl_miqp(
                 deferred_admission_attempts
                 >= wave_admission_budget
             ):
-                held_bundles.append((priority, entry_serial, entry))
+                held_bundles.append((priority_key, entry_serial, entry))
                 continue
 
             branch, continuation = entry.admit_one()
@@ -4157,7 +4233,7 @@ def solve_event_stl_miqp(
                 serial += 1
                 heappush(
                     frontier,
-                    (continuation.inherited_lower_bound, serial, continuation),
+                    _frontier_heap_item(continuation, serial, order_quantum),
                 )
             propagation, unit_cuts, clause_conflict = _propagate_nogoods(
                 model,
@@ -4428,6 +4504,7 @@ def solve_event_stl_miqp(
                 node_lower_bound,
                 probed_groups,
                 strong_option_bounds,
+                order_quantum,
             )
             if (
                 np.isfinite(incumbent_objective)
@@ -4838,15 +4915,9 @@ def solve_event_stl_miqp(
                 )
 
             if deferred_branches:
-                ordered_branches = tuple(
-                    sorted(
-                        deferred_branches,
-                        key=lambda branch: (
-                            branch.inherited_lower_bound,
-                            branch.probe.event_index,
-                            branch.probe.keep_mask,
-                        ),
-                    )
+                ordered_branches = _ordered_deferred_branches(
+                    deferred_branches,
+                    order_quantum,
                 )
                 bundle = _BranchBundle(
                     node.node_id,
@@ -4863,7 +4934,7 @@ def solve_event_stl_miqp(
                 serial += 1
                 heappush(
                     frontier,
-                    (bundle.inherited_lower_bound, serial, bundle),
+                    _frontier_heap_item(bundle, serial, order_quantum),
                 )
 
         if (
