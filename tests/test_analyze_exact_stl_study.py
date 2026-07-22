@@ -65,6 +65,15 @@ def _record(*, backend: str, variant: str, repetition: int = 0) -> dict:
         "stats": {
             "nodes_created": 20,
             "nodes_processed": 16,
+            "frontier_waves": 3,
+            "max_frontier_size": 12,
+            "max_wave_nodes": 8,
+            "branch_bundles_created": 2,
+            "deferred_child_admissions": 5,
+            "max_deferred_children": 7,
+            "numerical_nodes_parked": 1,
+            "numerical_nodes_with_valid_bounds": 4,
+            "probe_metadata_transfers": 6,
             "probe_batches": 4,
             "probe_lanes": 32,
             "padded_lanes": 0,
@@ -168,6 +177,9 @@ def test_analyze_writes_strict_paired_tables(tmp_path: Path):
         for row in run_rows
         if row["backend"] == "cpu"
     }["lazy"] == 8
+    assert {int(row["frontier_waves"]) for row in run_rows} == {3}
+    assert {int(row["deferred_child_admissions"]) for row in run_rows} == {5}
+    assert {int(row["probe_metadata_transfers"]) for row in run_rows} == {6}
     with (output / "ablations.csv").open(newline="", encoding="utf-8") as handle:
         ablation_rows = list(csv.DictReader(handle))
     assert {row["ablation"] for row in ablation_rows} == set(
@@ -185,6 +197,16 @@ def test_analyze_writes_strict_paired_tables(tmp_path: Path):
         float(row["timing_probe_device_seconds_median"])
         for row in scaling_rows
     } == {0.5}
+    assert {float(row["max_frontier_size_median"]) for row in scaling_rows} == {
+        12.0
+    }
+    assert {
+        float(row["numerical_nodes_with_valid_bounds_median"])
+        for row in scaling_rows
+    } == {4.0}
+    assert {float(row["probe_metadata_transfers_median"]) for row in scaling_rows} == {
+        6.0
+    }
     with (output / "stability.csv").open(newline="", encoding="utf-8") as handle:
         stability_rows = list(csv.DictReader(handle))
     assert {float(row["minimum_stl_robustness_min"]) for row in stability_rows} == {
@@ -247,6 +269,46 @@ def test_analysis_allows_scaling_study_without_every_ablation(tmp_path: Path):
     payload = analysis.analyze(study, tmp_path / "output")
 
     assert payload["ablation_pair_count"] == 6
+
+
+def test_base_row_defaults_missing_solver_audit_stats_for_old_records():
+    record = _record(backend="cpu", variant="lazy")
+    for field in analysis.SOLVER_AUDIT_STAT_FIELDS:
+        del record["stats"][field]
+
+    row = analysis._base_row(
+        analysis.LoadedRecord(
+            cell_id="old-record",
+            variant="lazy",
+            cell_configuration={
+                "page_size": 16,
+                "max_nodes": 64,
+                "probe_iterations": 80,
+            },
+            record=record,
+        )
+    )
+
+    assert {row[field] for field in analysis.SOLVER_AUDIT_STAT_FIELDS} == {0}
+
+
+def test_base_row_rejects_invalid_solver_audit_stat_type():
+    record = _record(backend="cpu", variant="lazy")
+    record["stats"]["frontier_waves"] = "3"
+
+    with pytest.raises(analysis.AnalysisError, match=r"stats\.frontier_waves"):
+        analysis._base_row(
+            analysis.LoadedRecord(
+                cell_id="bad-record",
+                variant="lazy",
+                cell_configuration={
+                    "page_size": 16,
+                    "max_nodes": 64,
+                    "probe_iterations": 80,
+                },
+                record=record,
+            )
+        )
 
 
 def test_analysis_rejects_partially_paired_ablation(tmp_path: Path):

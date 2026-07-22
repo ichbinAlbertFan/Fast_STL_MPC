@@ -229,6 +229,9 @@ def _cell_configuration(
         "T": horizon,
         "seed": seed,
         "page_size": page_size,
+        "frontier_wave_size": args.frontier_wave_size,
+        "device_batch_size": args.device_batch_size,
+        "child_admission_budget": args.child_admission_budget,
         "max_nodes": max_nodes,
         "probe_iterations": probe_iterations,
         "backends": list(_ordered(args.backends, BACKENDS)),
@@ -299,6 +302,17 @@ def _suite_command(
             else "--no-violation-branching"
         ),
     )
+    optional_capacities = (
+        ("--frontier-wave-size", configuration["frontier_wave_size"]),
+        ("--device-batch-size", configuration["device_batch_size"]),
+        (
+            "--child-admission-budget",
+            configuration["child_admission_budget"],
+        ),
+    )
+    for option, value in optional_capacities:
+        if value is not None:
+            command = (*command, option, str(value))
     if configuration["sampled_only"]:
         command = (*command, "--sampled-only")
     if args.allow_dirty:
@@ -390,6 +404,9 @@ def _validate_suite_capabilities(
         "--backends",
         "--T",
         "--page-size",
+        "--frontier-wave-size",
+        "--device-batch-size",
+        "--child-admission-budget",
         "--max-nodes",
         "--probe-iterations",
     )
@@ -483,6 +500,9 @@ def _validate_suite_manifest(
         "order_seed": configuration["order_seed"],
         "T": configuration["T"],
         "page_size": configuration["page_size"],
+        "frontier_wave_size": configuration["frontier_wave_size"],
+        "device_batch_size": configuration["device_batch_size"],
+        "child_admission_budget": configuration["child_admission_budget"],
         "max_nodes": configuration["max_nodes"],
         "probe_iterations": configuration["probe_iterations"],
         "lookahead_groups": configuration["lookahead_groups"],
@@ -599,6 +619,9 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
     parser.add_argument("--T", nargs="+", type=int, default=(20,))
     parser.add_argument("--seeds", nargs="+", type=int, default=(0, 1, 2))
     parser.add_argument("--page-sizes", nargs="+", type=int, default=(32,))
+    parser.add_argument("--frontier-wave-size", type=int)
+    parser.add_argument("--device-batch-size", type=int)
+    parser.add_argument("--child-admission-budget", type=int)
     parser.add_argument("--node-limits", nargs="+", type=int, default=(4096,))
     parser.add_argument(
         "--probe-iterations", nargs="+", type=int, default=(120,)
@@ -665,6 +688,13 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
     )
     if any(value <= 0 for value in positive):
         parser.error("horizons, capacities, and iterations must be positive")
+    optional_capacities = (
+        args.frontier_wave_size,
+        args.device_batch_size,
+        args.child_admission_budget,
+    )
+    if any(value is not None and value <= 0 for value in optional_capacities):
+        parser.error("optional wave, batch, and admission capacities must be positive")
     if any(value < 0 for value in nonnegative):
         parser.error("repetition and branching controls must be nonnegative")
     if args.cold_repetitions == 0 and args.warm_repetitions == 0:

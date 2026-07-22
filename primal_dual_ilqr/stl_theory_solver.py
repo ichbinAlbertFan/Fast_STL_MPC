@@ -271,6 +271,7 @@ class TheorySolveStats:
     probe_lanes: int
     padded_lanes: int
     materialization_replays: int
+    probe_metadata_transfers: int
     frontier_waves: int
     max_frontier_size: int
     max_wave_nodes: int
@@ -466,7 +467,11 @@ def _maps_status(result: MapsResult) -> MapsStatus:
 
 
 def _sparse_ray(ray) -> tuple[tuple[int, int, float], ...]:
-    value = np.asarray(jax.device_get(ray), dtype=np.float64)
+    return _sparse_ray_array(jax.device_get(ray))
+
+
+def _sparse_ray_array(ray) -> tuple[tuple[int, int, float], ...]:
+    value = np.asarray(ray, dtype=np.float64)
     return tuple(
         (int(stage), int(row), float(value[stage, row]))
         for stage, row in np.argwhere(value != 0.0)
@@ -613,6 +618,9 @@ class _ProbeRuntime:
     def _device_get_probe(self, value):
         started = time.perf_counter()
         result = jax.device_get(value)
+        self.counters["probe_metadata_transfers"] = (
+            self.counters.get("probe_metadata_transfers", 0) + 1
+        )
         self._record_seconds(
             "probe_metadata_transfer_seconds",
             time.perf_counter() - started,
@@ -637,7 +645,6 @@ class _ProbeRuntime:
             actual = len(page)
             page.extend([page[-1]] * (page_size - actual))
             batched_rows = stack_nodes(page)
-            _block_until_ready_tree(batched_rows)
             page_need_full = need_full[start:start + actual]
             solved = None
             if any(page_need_full):
@@ -787,7 +794,6 @@ class _ProbeRuntime:
             page = list(family)
             page.extend([page[-1]] * (page_size - actual))
             batched_rows = stack_nodes(tuple(item.rows for item in page))
-            _block_until_ready_tree((metric, factor, batched_rows))
             solved = kernel(self.base, batched_rows, metric, factor)
             _block_until_ready_tree(solved)
             self._record_seconds(
@@ -825,13 +831,13 @@ class _ProbeRuntime:
             return ()
         output: list[_CertificateSummary] = []
         page_size = self.config.effective_device_batch_size
+        pending = []
+        device_started = time.perf_counter()
         for start in range(0, len(rows), page_size):
             page = list(rows[start:start + page_size])
             actual = len(page)
             page.extend([page[-1]] * (page_size - actual))
             batched_rows = stack_nodes(page)
-            _block_until_ready_tree(batched_rows)
-            device_started = time.perf_counter()
             solved = self.probe_kernel(
                 self.base,
                 batched_rows,
@@ -845,12 +851,20 @@ class _ProbeRuntime:
                 self.dual_factor,
                 self.strong_convexity,
             )
-            _block_until_ready_tree((solved, bounds))
-            self._record_seconds(
-                "probe_device_seconds",
-                time.perf_counter() - device_started,
-            )
-            metadata = self._device_get_probe(
+            pending.append((actual, solved, bounds))
+            self.counters["probe_batches"] += 1
+            self.counters["probe_lanes"] += actual
+            self.counters["padded_lanes"] += page_size - actual
+
+        _block_until_ready_tree(
+            tuple((solved, bounds) for _, solved, bounds in pending)
+        )
+        self._record_seconds(
+            "probe_device_seconds",
+            time.perf_counter() - device_started,
+        )
+        metadata_pages = self._device_get_probe(
+            tuple(
                 (
                     solved.result.status,
                     solved.certificate.certified,
@@ -865,7 +879,39 @@ class _ProbeRuntime:
                     solved.certificate.adjoint_residual_inf,
                     solved.certificate.bound_domain_violation,
                 )
+                for _, solved, bounds in pending
             )
+        )
+        certified_ray_keys: list[tuple[int, int]] = []
+        certified_ray_devices = []
+        converted_metadata = []
+        for page_index, ((actual, solved, _), metadata) in enumerate(
+            zip(pending, metadata_pages)
+        ):
+            converted = tuple(np.asarray(value) for value in metadata)
+            converted_metadata.append(converted)
+            certified = converted[1]
+            for lane_index in range(actual):
+                if bool(certified[lane_index]):
+                    certified_ray_keys.append((page_index, lane_index))
+                    certified_ray_devices.append(
+                        solved.certificate.ray[lane_index]
+                    )
+        ray_entries = {
+            key: _sparse_ray_array(ray)
+            for key, ray in zip(
+                certified_ray_keys,
+                (
+                    self._device_get_probe(tuple(certified_ray_devices))
+                    if certified_ray_devices
+                    else ()
+                ),
+            )
+        }
+
+        for page_index, ((actual, solved, _), metadata) in enumerate(
+            zip(pending, converted_metadata)
+        ):
             (
                 status,
                 certified,
@@ -879,12 +925,7 @@ class _ProbeRuntime:
                 roundoff_bound,
                 adjoint,
                 bound_violation,
-            ) = (
-                np.asarray(value) for value in metadata
-            )
-            self.counters["probe_batches"] += 1
-            self.counters["probe_lanes"] += actual
-            self.counters["padded_lanes"] += page_size - actual
+            ) = metadata
             output.extend(
                 _CertificateSummary(
                     status=MapsStatus(int(status[index])),
@@ -907,7 +948,7 @@ class _ProbeRuntime:
                         int(item) for item in solved.certificate.ray.shape[-2:]
                     ),
                     ray_entries=(
-                        _sparse_ray(solved.certificate.ray[index])
+                        ray_entries[(page_index, index)]
                         if bool(certified[index])
                         else ()
                     ),
@@ -2005,6 +2046,7 @@ def solve_event_stl_miqp(
         "probe_lanes": 0,
         "padded_lanes": 0,
         "materialization_replays": 0,
+        "probe_metadata_transfers": 0,
         "frontier_waves": 0,
         "max_frontier_size": 1,
         "max_wave_nodes": 0,

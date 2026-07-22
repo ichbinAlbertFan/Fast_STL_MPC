@@ -7,6 +7,7 @@ from pathlib import Path
 import platform
 import subprocess
 import sys
+from typing import Sequence
 
 import jax
 import jaxlib
@@ -425,7 +426,7 @@ def result_summary(
     }
 
 
-def parse_args() -> argparse.Namespace:
+def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
     parser = argparse.ArgumentParser(
         description="Run exact event/obstacle STL branch-and-bound and plot the incumbent"
     )
@@ -433,6 +434,9 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--T", type=int, default=20)
     parser.add_argument("--seed", type=int, default=0)
     parser.add_argument("--page-size", type=int, default=32)
+    parser.add_argument("--frontier-wave-size", type=int)
+    parser.add_argument("--device-batch-size", type=int)
+    parser.add_argument("--child-admission-budget", type=int)
     parser.add_argument("--max-nodes", type=int, default=4096)
     parser.add_argument("--probe-iterations", type=int, default=120)
     parser.add_argument("--lookahead-groups", type=int, default=1)
@@ -461,7 +465,7 @@ def parse_args() -> argparse.Namespace:
         type=Path,
         default=ROOT / "example_outputs" / "exact_stl_theory",
     )
-    return parser.parse_args()
+    return parser.parse_args(argv)
 
 
 def _filename_float(value: float) -> str:
@@ -472,6 +476,13 @@ def main() -> None:
     args = parse_args()
     if args.T <= 0 or args.page_size <= 0 or args.max_nodes <= 0:
         raise ValueError("T, page-size, and max-nodes must be positive")
+    optional_capacities = (
+        args.frontier_wave_size,
+        args.device_batch_size,
+        args.child_admission_budget,
+    )
+    if any(value is not None and value <= 0 for value in optional_capacities):
+        raise ValueError("optional wave, batch, and admission capacities must be positive")
     if (
         args.lookahead_groups < 0
         or args.primal_heuristic_attempts < 0
@@ -505,6 +516,9 @@ def main() -> None:
             original_tolerance=1e-5,
         ),
         page_size=args.page_size,
+        frontier_wave_size=args.frontier_wave_size,
+        device_batch_size=args.device_batch_size,
+        child_admission_budget=args.child_admission_budget,
         max_nodes=args.max_nodes,
         probe_iterations=args.probe_iterations,
         objective_tolerance=args.objective_tolerance,
@@ -534,6 +548,16 @@ def main() -> None:
         f"_ru{args.completion_max_unresolved_events}"
         f"_vb{int(args.violation_branching)}"
     )
+    optional_stem = "".join(
+        f"_{label}{value}"
+        for label, value in (
+            ("fw", args.frontier_wave_size),
+            ("db", args.device_batch_size),
+            ("ca", args.child_admission_budget),
+        )
+        if value is not None
+    )
+    stem += optional_stem
     summary_path = args.output_dir / f"{stem}.json"
     plot_path = args.output_dir / f"{stem}.png"
     summary_path.write_text(

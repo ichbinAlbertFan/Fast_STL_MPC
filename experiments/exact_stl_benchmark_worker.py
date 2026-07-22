@@ -290,6 +290,9 @@ def _build_problem(args: argparse.Namespace, runtime: RuntimeModules):
     solver_config = theory_solver.TheorySolverConfig(
         maps=maps_config,
         page_size=args.page_size,
+        frontier_wave_size=args.frontier_wave_size,
+        device_batch_size=args.device_batch_size,
+        child_admission_budget=args.child_admission_budget,
         max_nodes=args.max_nodes,
         probe_iterations=args.probe_iterations,
         objective_tolerance=args.objective_tolerance,
@@ -497,6 +500,9 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
     parser.add_argument("--T", type=int, default=20)
     parser.add_argument("--seed", type=int, default=0)
     parser.add_argument("--page-size", type=int, default=32)
+    parser.add_argument("--frontier-wave-size", type=int)
+    parser.add_argument("--device-batch-size", type=int)
+    parser.add_argument("--child-admission-budget", type=int)
     parser.add_argument("--max-nodes", type=int, default=4096)
     parser.add_argument("--probe-iterations", type=int, default=120)
     parser.add_argument("--lookahead-groups", type=int, default=1)
@@ -537,6 +543,13 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
     )
     if any(value <= 0 for value in positive):
         parser.error("repetitions, horizon, capacities, and iterations must be positive")
+    optional_capacities = (
+        args.frontier_wave_size,
+        args.device_batch_size,
+        args.child_admission_budget,
+    )
+    if any(value is not None and value <= 0 for value in optional_capacities):
+        parser.error("optional wave, batch, and admission capacities must be positive")
     if any(value < 0 for value in nonnegative):
         parser.error("repetition offsets and branching controls must be nonnegative")
     if not math.isfinite(args.objective_tolerance) or args.objective_tolerance <= 0:

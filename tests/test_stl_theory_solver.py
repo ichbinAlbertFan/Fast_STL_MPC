@@ -496,6 +496,33 @@ def test_exact_event_solver_matches_exhaustive_qp_reference():
     assert without_lookahead.lower_bound <= min(reference_objectives) + 2e-5
     assert without_lookahead.stats.strong_branch_groups == 0
 
+    narrow_device = solve_event_stl_miqp(
+        base,
+        task,
+        replace(
+            solver_config(),
+            frontier_wave_size=2,
+            device_batch_size=1,
+            child_admission_budget=1,
+            primal_heuristic_attempts=0,
+            primal_heuristic_candidates=0,
+        ),
+    )
+    assert narrow_device.status in (
+        TheorySolveStatus.OPTIMAL,
+        TheorySolveStatus.OPTIMAL_TOLERANCE,
+    )
+    np.testing.assert_allclose(
+        narrow_device.objective,
+        min(reference_objectives),
+        atol=2e-5,
+        rtol=0.0,
+    )
+    assert narrow_device.stats.max_wave_nodes <= 2
+    assert narrow_device.stats.branch_bundles_created >= 1
+    assert narrow_device.stats.max_deferred_children >= 2
+    assert narrow_device.stats.deferred_child_admissions >= 1
+
 
 def test_partial_relaxation_completion_closes_exact_root_union():
     task = EventGraphTask(

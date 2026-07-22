@@ -186,7 +186,7 @@ def _write_jsonl(path: Path, records: Sequence[Mapping[str, Any]]) -> None:
 
 
 def _configuration_arguments(args: argparse.Namespace) -> tuple[str, ...]:
-    values = (
+    values: tuple[str, ...] = (
         "--T",
         str(args.T),
         "--page-size",
@@ -219,6 +219,14 @@ def _configuration_arguments(args: argparse.Namespace) -> tuple[str, ...]:
             else "--no-violation-branching"
         ),
     )
+    optional_capacities = (
+        ("--frontier-wave-size", args.frontier_wave_size),
+        ("--device-batch-size", args.device_batch_size),
+        ("--child-admission-budget", args.child_admission_budget),
+    )
+    for option, value in optional_capacities:
+        if value is not None:
+            values = (*values, option, str(value))
     if args.sampled_only:
         return (*values, "--sampled-only")
     return values
@@ -485,6 +493,9 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
     parser.add_argument("--python-executable", type=Path, default=Path(sys.executable))
     parser.add_argument("--T", type=int, default=20)
     parser.add_argument("--page-size", type=int, default=32)
+    parser.add_argument("--frontier-wave-size", type=int)
+    parser.add_argument("--device-batch-size", type=int)
+    parser.add_argument("--child-admission-budget", type=int)
     parser.add_argument("--max-nodes", type=int, default=4096)
     parser.add_argument("--probe-iterations", type=int, default=120)
     parser.add_argument("--lookahead-groups", type=int, default=1)
@@ -526,6 +537,13 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
     )
     if any(value <= 0 for value in positive):
         parser.error("horizon, capacities, and iterations must be positive")
+    optional_capacities = (
+        args.frontier_wave_size,
+        args.device_batch_size,
+        args.child_admission_budget,
+    )
+    if any(value is not None and value <= 0 for value in optional_capacities):
+        parser.error("optional wave, batch, and admission capacities must be positive")
     if any(value < 0 for value in nonnegative):
         parser.error("repetition and branching controls must be nonnegative")
     if args.cold_repetitions == 0 and args.warm_repetitions == 0:

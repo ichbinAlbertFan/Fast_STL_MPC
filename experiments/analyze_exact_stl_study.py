@@ -24,6 +24,17 @@ ABLATION_VARIANTS = (
     "no-violation",
     "no-route-screen",
 )
+SOLVER_AUDIT_STAT_FIELDS = (
+    "frontier_waves",
+    "max_frontier_size",
+    "max_wave_nodes",
+    "branch_bundles_created",
+    "deferred_child_admissions",
+    "max_deferred_children",
+    "numerical_nodes_parked",
+    "numerical_nodes_with_valid_bounds",
+    "probe_metadata_transfers",
+)
 
 
 class AnalysisError(ValueError):
@@ -122,6 +133,17 @@ def _nested(record: Mapping[str, Any], *path: str) -> Any:
         if not isinstance(value, Mapping) or name not in value:
             raise AnalysisError(f"benchmark record is missing {'.'.join(path)}")
         value = value[name]
+    return value
+
+
+def _optional_nonnegative_stat(stats: Mapping[str, Any], field: str) -> int:
+    if field not in stats:
+        return 0
+    value = stats[field]
+    if isinstance(value, bool) or not isinstance(value, int) or value < 0:
+        raise AnalysisError(
+            f"stats.{field} must be a nonnegative integer, got {value!r}"
+        )
     return value
 
 
@@ -281,6 +303,8 @@ def _base_row(item: LoadedRecord) -> dict[str, Any]:
     record = item.record
     config = item.cell_configuration
     stats = record["stats"]
+    if not isinstance(stats, Mapping):
+        raise AnalysisError("stats must be an object")
     timing = record["timing"]
     complexity = record.get("task_complexity", {})
     if not isinstance(complexity, Mapping):
@@ -315,6 +339,10 @@ def _base_row(item: LoadedRecord) -> dict[str, Any]:
     search_probe_batches = probe_batches - primal_screen_batches
     if search_probe_lanes < 0 or search_probe_batches < 0:
         raise AnalysisError("primal screen work exceeds total probe work")
+    adaptive_wave_stats = {
+        field: _optional_nonnegative_stat(stats, field)
+        for field in SOLVER_AUDIT_STAT_FIELDS
+    }
     return {
         "cell_id": item.cell_id,
         "variant": item.variant,
@@ -375,6 +403,7 @@ def _base_row(item: LoadedRecord) -> dict[str, Any]:
         "relative_gap": relative_gap,
         "nodes_created": stats["nodes_created"],
         "nodes_processed": stats["nodes_processed"],
+        **adaptive_wave_stats,
         "probe_batches": probe_batches,
         "probe_lanes": probe_lanes,
         "padded_lanes": stats["padded_lanes"],
@@ -505,6 +534,7 @@ def _aggregate_group(items: Sequence[Mapping[str, Any]]) -> dict[str, Any]:
         "primal_heuristic_successes",
         "primal_guide_polishes",
         "primal_leaf_polishes",
+        *SOLVER_AUDIT_STAT_FIELDS,
     ):
         values = [
             _finite_float(item[field], field=field)

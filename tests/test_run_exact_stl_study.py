@@ -19,6 +19,9 @@ def _help_text() -> str:
             "--backends",
             "--T",
             "--page-size",
+            "--frontier-wave-size",
+            "--device-batch-size",
+            "--child-admission-budget",
             "--max-nodes",
             "--probe-iterations",
             "--relaxation-completions",
@@ -178,6 +181,29 @@ def test_grid_ids_are_stable_and_variants_have_real_overrides(tmp_path: Path):
     assert controls["no-strong-branch"]["lookahead_groups"] == 0
     assert controls["no-violation"]["violation_branching"] is False
     assert controls["no-route-screen"]["primal_heuristic_candidates"] == 0
+
+
+def test_wave_and_batch_controls_reach_suite_command_and_cell_record(
+    tmp_path: Path,
+):
+    args = _args(
+        tmp_path / "study",
+        "--frontier-wave-size",
+        "12",
+        "--device-batch-size",
+        "64",
+        "--child-admission-budget",
+        "5",
+    )
+
+    cell = study.build_cells(args)[0]
+
+    assert cell.configuration["frontier_wave_size"] == 12
+    assert cell.configuration["device_batch_size"] == 64
+    assert cell.configuration["child_admission_budget"] == 5
+    assert cell.command[cell.command.index("--frontier-wave-size") + 1] == "12"
+    assert cell.command[cell.command.index("--device-batch-size") + 1] == "64"
+    assert cell.command[cell.command.index("--child-admission-budget") + 1] == "5"
 
 
 @pytest.mark.parametrize(

@@ -73,6 +73,64 @@ def test_build_jobs_uses_fresh_cold_workers_and_one_warm_worker_per_cell(
         assert job.command[job.command.index("--timing-mode") + 1] == job.timing_mode
 
 
+def test_wave_and_batch_controls_reach_worker_commands(tmp_path: Path):
+    args = _suite_args(
+        tmp_path,
+        "--frontier-wave-size",
+        "12",
+        "--device-batch-size",
+        "64",
+        "--child-admission-budget",
+        "5",
+    )
+
+    for job in suite.build_jobs(args, suite_id="suite-test"):
+        assert job.command[job.command.index("--frontier-wave-size") + 1] == "12"
+        assert job.command[job.command.index("--device-batch-size") + 1] == "64"
+        assert job.command[job.command.index("--child-admission-budget") + 1] == "5"
+
+
+def test_wave_and_batch_controls_default_to_legacy_page_size(tmp_path: Path):
+    args = _suite_args(tmp_path)
+    command = suite.build_jobs(args, suite_id="suite-test")[0].command
+
+    assert args.frontier_wave_size is None
+    assert args.device_batch_size is None
+    assert args.child_admission_budget is None
+    assert "--frontier-wave-size" not in command
+    assert "--device-batch-size" not in command
+    assert "--child-admission-budget" not in command
+
+
+def test_worker_parses_independent_wave_and_batch_controls(tmp_path: Path):
+    args = worker.parse_args(
+        (
+            "--output-json",
+            str(tmp_path / "out.json"),
+            "--suite-id",
+            "suite",
+            "--job-id",
+            "job",
+            "--requested-backend",
+            "cpu",
+            "--timing-mode",
+            "cold",
+            "--scene",
+            "warehouse_dag",
+            "--frontier-wave-size",
+            "8",
+            "--device-batch-size",
+            "32",
+            "--child-admission-budget",
+            "3",
+        )
+    )
+
+    assert args.frontier_wave_size == 8
+    assert args.device_batch_size == 32
+    assert args.child_admission_budget == 3
+
+
 def test_worker_environment_overrides_backend_before_process_start():
     environment = suite._worker_environment(
         "cuda",
