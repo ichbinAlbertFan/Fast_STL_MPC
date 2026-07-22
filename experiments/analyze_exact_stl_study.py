@@ -22,6 +22,7 @@ ABLATION_VARIANTS = (
     "eager",
     "no-strong-branch",
     "no-violation",
+    "no-route-screen",
 )
 
 
@@ -168,6 +169,16 @@ def _validate_cell_record(
         raise AnalysisError(f"{cell_id} no-strong-branch variant is misconfigured")
     if variant == "no-violation" and solver_config.get("use_violation_branching"):
         raise AnalysisError(f"{cell_id} no-violation variant is misconfigured")
+    if variant == "no-route-screen":
+        attempts = _int(
+            solver_config.get("primal_heuristic_attempts"),
+            field="primal_heuristic_attempts",
+        )
+        if (
+            solver_config.get("primal_heuristic_candidates") != 0
+            or attempts <= 0
+        ):
+            raise AnalysisError(f"{cell_id} no-route-screen variant is misconfigured")
     if record.get("objective_semantics") != (
         "full_quadratic_tracking_objective_including_offset"
     ):
@@ -287,6 +298,20 @@ def _base_row(item: LoadedRecord) -> dict[str, Any]:
         if gap_value is not None and math.isfinite(float(gap_value))
         else None
     )
+    probe_lanes = _int(stats["probe_lanes"], field="probe_lanes")
+    primal_screen_candidates = _int(
+        stats["primal_screen_candidates"],
+        field="primal_screen_candidates",
+    )
+    probe_batches = _int(stats["probe_batches"], field="probe_batches")
+    primal_screen_batches = _int(
+        stats["primal_screen_batches"],
+        field="primal_screen_batches",
+    )
+    search_probe_lanes = probe_lanes - primal_screen_candidates
+    search_probe_batches = probe_batches - primal_screen_batches
+    if search_probe_lanes < 0 or search_probe_batches < 0:
+        raise AnalysisError("primal screen work exceeds total probe work")
     return {
         "cell_id": item.cell_id,
         "variant": item.variant,
@@ -337,14 +362,25 @@ def _base_row(item: LoadedRecord) -> dict[str, Any]:
         "relative_gap": relative_gap,
         "nodes_created": stats["nodes_created"],
         "nodes_processed": stats["nodes_processed"],
-        "probe_batches": stats["probe_batches"],
-        "probe_lanes": stats["probe_lanes"],
+        "probe_batches": probe_batches,
+        "probe_lanes": probe_lanes,
         "padded_lanes": stats["padded_lanes"],
         "probe_lanes_per_second": (
-            _finite_float(stats["probe_lanes"], field="probe_lanes") / wall
+            probe_lanes / wall
             if wall > 0.0
             else None
         ),
+        "search_probe_lanes": search_probe_lanes,
+        "search_probe_batches": search_probe_batches,
+        "search_probe_lanes_per_second": (
+            search_probe_lanes / wall if wall > 0.0 else None
+        ),
+        "primal_screen_candidates": primal_screen_candidates,
+        "primal_screen_batches": primal_screen_batches,
+        "primal_heuristic_attempts": stats["primal_heuristic_attempts"],
+        "primal_heuristic_successes": stats["primal_heuristic_successes"],
+        "primal_guide_polishes": stats["primal_guide_polishes"],
+        "primal_leaf_polishes": stats["primal_leaf_polishes"],
         "learned_nogoods": stats["learned_nogoods"],
         "literal_cuts": stats["literal_cuts"],
         "bound_prunes": stats["bound_prunes"],
@@ -370,6 +406,14 @@ def _aggregate_group(items: Sequence[Mapping[str, Any]]) -> dict[str, Any]:
         for item in items
         if item.get("probe_lanes_per_second") is not None
     ]
+    search_lanes = [
+        _finite_float(
+            item["search_probe_lanes_per_second"],
+            field="search throughput",
+        )
+        for item in items
+        if item.get("search_probe_lanes_per_second") is not None
+    ]
     count = len(items)
     aggregate = {
         "runs": count,
@@ -386,6 +430,9 @@ def _aggregate_group(items: Sequence[Mapping[str, Any]]) -> dict[str, Any]:
         "gap_p95": _quantile(gaps, 0.95),
         "nodes_processed_median": statistics.median(nodes),
         "probe_lanes_per_second_median": statistics.median(lanes) if lanes else None,
+        "search_probe_lanes_per_second_median": (
+            statistics.median(search_lanes) if search_lanes else None
+        ),
     }
     for field in (
         "event_count",
@@ -402,6 +449,12 @@ def _aggregate_group(items: Sequence[Mapping[str, Any]]) -> dict[str, Any]:
         "timing_probe_metadata_transfer_seconds",
         "timing_polish_refinement_seconds",
         "timing_validation_host_seconds",
+        "primal_screen_candidates",
+        "primal_screen_batches",
+        "primal_heuristic_attempts",
+        "primal_heuristic_successes",
+        "primal_guide_polishes",
+        "primal_leaf_polishes",
     ):
         values = [
             _finite_float(item[field], field=field)

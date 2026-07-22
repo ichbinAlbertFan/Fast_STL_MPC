@@ -3,6 +3,7 @@ from __future__ import annotations
 from contextlib import contextmanager
 from dataclasses import dataclass, field, replace
 from enum import IntEnum
+from functools import lru_cache
 from heapq import heappop, heappush
 import hashlib
 import time
@@ -21,12 +22,14 @@ from .maps_rss import (
     NodeRows,
     build_dual_bound_batch_kernel,
     build_group_gershgorin_envelope,
+    build_maps_batch_kernel,
     build_maps_probe_batch_kernel,
     build_metric_factor,
     conservative_stage_strong_convexity,
     evaluate_dual_lower_bound,
     exact_polish,
     initialize_maps_state,
+    original_candidate_scores,
     quadratic_objective_roundoff_bound,
     stack_nodes,
     validate_base_qp,
@@ -34,6 +37,7 @@ from .maps_rss import (
     zero_metric,
 )
 from .stl_event_graph import (
+    CompiledSchedule,
     CompiledWitnessProbe,
     EventAssignment,
     EventGraphTask,
@@ -42,6 +46,7 @@ from .stl_event_graph import (
     RouteSeed,
     TrajectoryValidation,
     WitnessProbeBasis,
+    build_logic_group_envelope,
     compile_witness_probe,
     compile_witness_probe_basis,
     compile_schedule,
@@ -91,7 +96,8 @@ class TheorySolverConfig:
     objective_offset: float = 0.0
     use_exact_leaf_polish: bool = True
     require_continuous_obstacle_validation: bool = True
-    primal_heuristic_attempts: int = 3
+    primal_heuristic_attempts: int = 4
+    primal_heuristic_candidates: int = 64
     relaxation_completion_attempts: int = 64
     relaxation_completion_polish_attempts: int = 8
     relaxation_completion_max_unresolved_events: int = 0
@@ -109,6 +115,7 @@ class TheorySolverConfig:
             self.literal_probe_rounds,
             self.literal_events_per_round,
             self.primal_heuristic_attempts,
+            self.primal_heuristic_candidates,
             self.relaxation_completion_attempts,
             self.relaxation_completion_polish_attempts,
             self.relaxation_completion_max_unresolved_events,
@@ -135,6 +142,7 @@ class TheorySolverConfig:
             raise ValueError("literal probe limits must be nonnegative")
         if (
             self.primal_heuristic_attempts < 0
+            or self.primal_heuristic_candidates < 0
             or self.relaxation_completion_attempts < 0
             or self.relaxation_completion_polish_attempts < 0
             or self.relaxation_completion_max_unresolved_events < 0
@@ -195,6 +203,9 @@ class TheorySolveStats:
     primal_heuristic_attempts: int
     primal_heuristic_successes: int
     primal_guide_polishes: int
+    primal_leaf_polishes: int
+    primal_screen_candidates: int
+    primal_screen_batches: int
     relaxation_completion_attempts: int
     relaxation_completion_polishes: int
     relaxation_completion_successes: int
@@ -363,6 +374,71 @@ def _sparse_ray(ray) -> tuple[tuple[int, int, float], ...]:
     )
 
 
+@lru_cache(maxsize=32)
+def _cached_probe_kernel(
+    maps_config: MapsConfig,
+    iteration_limit: int,
+    certificate_warmup: int,
+    certificate_frequency: int,
+    eps_infeas: float,
+    control_limit: tuple[float, ...],
+    horizon: int,
+    dtype_name: str,
+):
+    if control_limit:
+        limit = jnp.asarray(control_limit, dtype=np.dtype(dtype_name))
+        control_lower = -jnp.tile(limit[None], (horizon, 1))
+        control_upper = jnp.tile(limit[None], (horizon, 1))
+    else:
+        control_lower = None
+        control_upper = None
+    return build_maps_probe_batch_kernel(
+        maps_config,
+        iteration_limit=iteration_limit,
+        certificate_warmup=certificate_warmup,
+        certificate_frequency=certificate_frequency,
+        eps_infeas=eps_infeas,
+        control_lower=control_lower,
+        control_upper=control_upper,
+    )
+
+
+@lru_cache(maxsize=1)
+def _cached_bound_kernel():
+    return build_dual_bound_batch_kernel()
+
+
+@lru_cache(maxsize=32)
+def _cached_metadata_kernel(probe_kernel, bound_kernel):
+    def metadata_kernel(base, rows, metric, factor, dual_factor, strong_convexity):
+        solved = probe_kernel(base, rows, metric, factor)
+        bounds = bound_kernel(
+            base,
+            rows,
+            factor.rho * solved.result.y,
+            dual_factor,
+            strong_convexity,
+        )
+        return (
+            solved.result.status,
+            solved.certificate.certified,
+            solved.numerical_conflict,
+            bounds.valid,
+            bounds.value,
+        )
+
+    return jax.jit(metadata_kernel)
+
+
+@lru_cache(maxsize=32)
+def _cached_route_screen_kernel(maps_config: MapsConfig):
+    return build_maps_batch_kernel(
+        maps_config,
+        iteration_limit=maps_config.screen_iterations,
+        screened=True,
+    )
+
+
 class _ProbeRuntime:
     def __init__(
         self,
@@ -404,42 +480,21 @@ class _ProbeRuntime:
                 config.leaf_polish_iterations,
             ),
         )
-        if task.control_limit:
-            limit = jnp.asarray(task.control_limit, dtype=base.Q.dtype)
-            control_lower = -jnp.tile(limit[None], (task.horizon, 1))
-            control_upper = jnp.tile(limit[None], (task.horizon, 1))
-        else:
-            control_lower = None
-            control_upper = None
-        self.probe_kernel = build_maps_probe_batch_kernel(
+        self.probe_kernel = _cached_probe_kernel(
             config.maps,
-            iteration_limit=config.probe_iterations,
-            certificate_warmup=config.certificate_warmup,
-            certificate_frequency=config.certificate_frequency,
-            eps_infeas=config.eps_infeas,
-            control_lower=control_lower,
-            control_upper=control_upper,
+            config.probe_iterations,
+            config.certificate_warmup,
+            config.certificate_frequency,
+            config.eps_infeas,
+            tuple(float(value) for value in task.control_limit),
+            task.horizon,
+            np.dtype(base.Q.dtype).name,
         )
-        self.bound_kernel = build_dual_bound_batch_kernel()
-
-        def metadata_kernel(base, rows, metric, factor, dual_factor, strong_convexity):
-            solved = self.probe_kernel(base, rows, metric, factor)
-            bounds = self.bound_kernel(
-                base,
-                rows,
-                factor.rho * solved.result.y,
-                dual_factor,
-                strong_convexity,
-            )
-            return (
-                solved.result.status,
-                solved.certificate.certified,
-                solved.numerical_conflict,
-                bounds.valid,
-                bounds.value,
-            )
-
-        self.metadata_kernel = jax.jit(metadata_kernel)
+        self.bound_kernel = _cached_bound_kernel()
+        self.metadata_kernel = _cached_metadata_kernel(
+            self.probe_kernel,
+            self.bound_kernel,
+        )
 
     def synchronize_setup(self) -> None:
         _block_until_ready_tree(
@@ -592,6 +647,75 @@ class _ProbeRuntime:
                     )
                 )
         return tuple(output)
+
+    def screen_route_candidates(
+        self,
+        candidates: tuple[CompiledSchedule, ...],
+    ) -> MapsResult:
+        """Batch route guides with a metric that covers their corridor rows."""
+        if not candidates:
+            raise ValueError("route candidate screening requires candidates")
+        kernel = _cached_route_screen_kernel(self.config.maps)
+        active_counts = tuple(
+            int(np.sum(np.asarray(candidate.rows.active)))
+            for candidate in candidates
+        )
+        order = sorted(
+            range(len(candidates)),
+            key=lambda index: (
+                candidates[index].family_signature,
+                active_counts[index],
+                index,
+            ),
+        )
+        indexed: list[MapsResult | None] = [None] * len(candidates)
+        page_size = self.config.page_size
+        for start in range(0, len(order), page_size):
+            indices = order[start:start + page_size]
+            actual = len(indices)
+            family = tuple(candidates[index] for index in indices)
+            metric = build_logic_group_envelope(
+                family,
+                psd_tol=self.config.maps.psd_tol,
+            )
+            device_started = time.perf_counter()
+            factor = build_metric_factor(
+                self.base,
+                metric,
+                rho=self.config.rho,
+                jitter_max=self.config.maps.jitter_max,
+            )
+            page = list(family)
+            page.extend([page[-1]] * (page_size - actual))
+            batched_rows = stack_nodes(tuple(item.rows for item in page))
+            _block_until_ready_tree((metric, factor, batched_rows))
+            solved = kernel(self.base, batched_rows, metric, factor)
+            _block_until_ready_tree(solved)
+            self._record_seconds(
+                "probe_device_seconds",
+                time.perf_counter() - device_started,
+            )
+            self.counters["probe_batches"] += 1
+            self.counters["probe_lanes"] += actual
+            self.counters["padded_lanes"] += page_size - actual
+            self.counters["primal_screen_candidates"] += actual
+            self.counters["primal_screen_batches"] += 1
+            for local_index, candidate_index in enumerate(indices):
+                indexed[candidate_index] = jax.tree.map(
+                    lambda value: value[local_index],
+                    solved,
+                )
+        if any(result is None for result in indexed):
+            raise RuntimeError("route candidate screen did not fill every result lane")
+        complete = tuple(result for result in indexed if result is not None)
+        device_started = time.perf_counter()
+        batched = jax.tree.map(lambda *values: jnp.stack(values), *complete)
+        _block_until_ready_tree(batched)
+        self._record_seconds(
+            "probe_device_seconds",
+            time.perf_counter() - device_started,
+        )
+        return batched
 
     def solve_certificates(
         self,
@@ -1646,7 +1770,7 @@ def _route_primal_seeds(
     base: BaseQP,
     task: EventGraphTask,
     limit: int,
-) -> tuple[tuple[tuple[EventAssignment, ...], NodeRows], ...]:
+) -> tuple[CompiledSchedule, ...]:
     """Build heuristic complete leaves; these seeds never remove a domain value."""
     if not task.obstacles or limit <= 0:
         return ()
@@ -1654,10 +1778,13 @@ def _route_primal_seeds(
         obstacle.half_extent[1] + obstacle.margin
         for obstacle in task.obstacles
     )
+    wide_bias = maximum_half_height + 0.25
     routes = (
         RouteSeed("theory-direct", 0.0),
-        RouteSeed("theory-upper", maximum_half_height + 0.25),
-        RouteSeed("theory-lower", -(maximum_half_height + 0.25)),
+        RouteSeed("theory-soft-upper", 0.5 * wide_bias),
+        RouteSeed("theory-soft-lower", -0.5 * wide_bias),
+        RouteSeed("theory-wide-upper", wide_bias),
+        RouteSeed("theory-wide-lower", -wide_bias),
     )
     Q_terminal = np.asarray(jax.device_get(base.Q[-1]), dtype=np.float64)
     q_terminal = np.asarray(jax.device_get(base.q[-1]), dtype=np.float64)
@@ -1681,13 +1808,13 @@ def _route_primal_seeds(
         ).schedules
     except ValueError:
         return ()
-    seeds: list[tuple[tuple[EventAssignment, ...], NodeRows]] = []
+    seeds: list[CompiledSchedule] = []
     for schedule in schedules:
         try:
-            guide_rows = compile_schedule(base, task, schedule).rows
+            compiled = compile_schedule(base, task, schedule)
         except ValueError:
             continue
-        seeds.append((schedule.assignments, guide_rows))
+        seeds.append(compiled)
     return tuple(seeds)
 
 
@@ -1728,6 +1855,9 @@ def solve_event_stl_miqp(
         "primal_heuristic_attempts": 0,
         "primal_heuristic_successes": 0,
         "primal_guide_polishes": 0,
+        "primal_leaf_polishes": 0,
+        "primal_screen_candidates": 0,
+        "primal_screen_batches": 0,
         "relaxation_completion_attempts": 0,
         "relaxation_completion_polishes": 0,
         "relaxation_completion_successes": 0,
@@ -1797,11 +1927,124 @@ def solve_event_stl_miqp(
     route_primal_seeds = _route_primal_seeds(
         base,
         task,
-        config.primal_heuristic_attempts,
+        (
+            config.primal_heuristic_candidates
+            if config.primal_heuristic_attempts > 0
+            else 0
+        ),
     )
     runtime.synchronize_setup()
-    _block_until_ready_tree(tuple(rows for _, rows in route_primal_seeds))
+    _block_until_ready_tree(tuple(seed.rows for seed in route_primal_seeds))
     timings.setup_seconds = time.perf_counter() - started
+
+    route_primal_seeds = tuple(
+        seed
+        for seed in route_primal_seeds
+        if all(
+            _literal_allowed(model, root.state, assignment)
+            for assignment in seed.schedule.assignments
+        )
+    )
+    if route_primal_seeds and config.primal_heuristic_attempts > 0:
+        screened_routes = runtime.screen_route_candidates(route_primal_seeds)
+        route_scores = original_candidate_scores(
+            base,
+            tuple(seed.rows for seed in route_primal_seeds),
+            screened_routes,
+            residual_weight=config.maps.screen_residual_weight,
+        )
+        ranked_routes = tuple(
+            int(index)
+            for index in np.argsort(route_scores, kind="stable")
+            if np.isfinite(route_scores[index])
+        )
+        for route_index in ranked_routes:
+            if (
+                counters["primal_heuristic_attempts"]
+                >= config.primal_heuristic_attempts
+            ):
+                break
+            seed = route_primal_seeds[route_index]
+            screened_lane = jax.tree.map(
+                lambda value: value[route_index],
+                screened_routes,
+            )
+            counters["primal_heuristic_attempts"] += 1
+            counters["primal_guide_polishes"] += 1
+            guide_evaluation = runtime.polish(seed.rows, screened_lane)
+            guide_result = guide_evaluation.probe.result
+            if _maps_status(guide_result) != MapsStatus.QP_CONVERGED:
+                continue
+            with timings.validation():
+                obstacle_candidate = _rounded_obstacle_completion(
+                    task,
+                    model,
+                    root.state,
+                    guide_result.x,
+                    None,
+                )
+                exact_rows = compile_witness_probe(
+                    task,
+                    basis,
+                    seed.schedule.assignments,
+                    obstacle_candidate,
+                    probe_id=-(counters["primal_heuristic_attempts"] + 1),
+                ).rows
+                heuristic_validation = _validate_leaf_candidate(
+                    task,
+                    base,
+                    exact_rows,
+                    guide_result,
+                    config.maps.original_tolerance,
+                    config.require_continuous_obstacle_validation,
+                )
+            heuristic_result = guide_result
+            if heuristic_validation is None and config.use_exact_leaf_polish:
+                counters["primal_leaf_polishes"] += 1
+                leaf_evaluation = runtime.polish(
+                    exact_rows,
+                    guide_result,
+                    primal_only=True,
+                )
+                heuristic_result = leaf_evaluation.probe.result
+                with timings.validation():
+                    heuristic_validation = _validate_leaf_candidate(
+                        task,
+                        base,
+                        exact_rows,
+                        heuristic_result,
+                        config.maps.original_tolerance,
+                        config.require_continuous_obstacle_validation,
+                    )
+            if heuristic_validation is None:
+                continue
+            with timings.validation():
+                objective_error = _host_float(
+                    quadratic_objective_roundoff_bound(
+                        base,
+                        heuristic_result.x,
+                        heuristic_result.u,
+                    )
+                )
+                objective_upper = (
+                    _host_float(heuristic_result.objective) + objective_error
+                )
+            if not np.isfinite(objective_upper):
+                continue
+            counters["primal_heuristic_successes"] += 1
+            incumbent_objective = objective_upper
+            incumbent_assignments = seed.schedule.assignments
+            incumbent_obstacle_assignments = obstacle_candidate
+            incumbent_result = heuristic_result._replace(
+                status=jnp.asarray(
+                    MapsStatus.VALIDATED_FEASIBLE,
+                    dtype=jnp.int32,
+                )
+            )
+            incumbent_validation = heuristic_validation
+            break
+        del screened_routes, route_scores, ranked_routes
+    route_primal_seeds = ()
 
     while frontier and counters["nodes_processed"] < config.max_nodes:
         page: list[_FrontierNode | None] = []
@@ -2092,14 +2335,7 @@ def solve_event_stl_miqp(
                         tuple[ObstacleFaceAssignment, ...] | None,
                         NodeRows | None,
                     ]
-                ] = [
-                    (events, None, guide_rows)
-                    for events, guide_rows in route_primal_seeds
-                    if all(
-                        _literal_allowed(model, node.state, literal)
-                        for literal in events
-                    )
-                ]
+                ] = []
                 if event_completion is not None:
                     modes: tuple[ObstacleFace | None, ...] = (
                         (None, ObstacleFace.ABOVE, ObstacleFace.BELOW)
@@ -2163,6 +2399,7 @@ def solve_event_stl_miqp(
                         probe_id=-(counters["primal_heuristic_attempts"] + 1),
                     ).rows
                     counters["primal_heuristic_attempts"] += 1
+                    counters["primal_leaf_polishes"] += 1
                     heuristic_evaluation = runtime.polish(
                         heuristic_rows,
                         warm_start,

@@ -9,7 +9,12 @@ import jax.numpy as jnp
 import numpy as np
 import pytest
 
-from primal_dual_ilqr.maps_rss import BaseQP, MapsConfig, MapsStatus
+from primal_dual_ilqr.maps_rss import (
+    BaseQP,
+    MapsConfig,
+    MapsStatus,
+    validate_qp_result,
+)
 from primal_dual_ilqr.osqp_reference import solve_osqp_node
 from primal_dual_ilqr.stl_event_graph import (
     AtomicStrongUntil,
@@ -32,6 +37,7 @@ from primal_dual_ilqr.stl_theory_solver import (
     TheorySolverConfig,
     _FrontierNode,
     _ProbeRuntime,
+    _cached_route_screen_kernel,
     _complete_satisfied_state,
     _farkas_core_nogood,
     _gap_closed,
@@ -61,6 +67,54 @@ def make_base(*, controllable: bool) -> BaseQP:
         A=jnp.asarray(A),
         B=jnp.asarray(B),
         c=jnp.zeros((horizon + 1, 4), dtype=jnp.float64),
+    )
+
+
+def make_double_integrator_base(
+    horizon: int,
+    dt: float,
+    *,
+    initial: tuple[float, ...],
+    goal: tuple[float, ...],
+) -> BaseQP:
+    A_stage = jnp.asarray(
+        (
+            (1.0, 0.0, dt, 0.0),
+            (0.0, 1.0, 0.0, dt),
+            (0.0, 0.0, 1.0, 0.0),
+            (0.0, 0.0, 0.0, 1.0),
+        ),
+        dtype=jnp.float64,
+    )
+    B_stage = jnp.asarray(
+        (
+            (0.5 * dt * dt, 0.0),
+            (0.0, 0.5 * dt * dt),
+            (dt, 0.0),
+            (0.0, dt),
+        ),
+        dtype=jnp.float64,
+    )
+    Q_stage = jnp.diag(jnp.asarray((0.05, 0.05, 0.03, 0.03)))
+    Q_terminal = jnp.diag(jnp.asarray((60.0, 60.0, 8.0, 8.0)))
+    Q = jnp.tile(Q_stage[None], (horizon + 1, 1, 1)).at[-1].set(
+        Q_terminal
+    )
+    goal_value = jnp.asarray(goal, dtype=jnp.float64)
+    return BaseQP(
+        Q=Q,
+        q=-jnp.einsum("tij,j->ti", Q, goal_value),
+        R=jnp.tile(
+            (0.08 * jnp.eye(2, dtype=jnp.float64))[None],
+            (horizon, 1, 1),
+        ),
+        r=jnp.zeros((horizon, 2), dtype=jnp.float64),
+        M=jnp.zeros((horizon, 4, 2), dtype=jnp.float64),
+        A=jnp.tile(A_stage[None], (horizon, 1, 1)),
+        B=jnp.tile(B_stage[None], (horizon, 1, 1)),
+        c=jnp.zeros((horizon + 1, 4), dtype=jnp.float64).at[0].set(
+            jnp.asarray(initial, dtype=jnp.float64)
+        ),
     )
 
 
@@ -95,6 +149,7 @@ def solver_config() -> TheorySolverConfig:
         "probe_iterations",
         "literal_probe_rounds",
         "primal_heuristic_attempts",
+        "primal_heuristic_candidates",
         "relaxation_completion_attempts",
         "relaxation_completion_polish_attempts",
         "relaxation_completion_max_unresolved_events",
@@ -104,6 +159,34 @@ def solver_config() -> TheorySolverConfig:
 def test_solver_config_rejects_noninteger_capacity_controls(field):
     with pytest.raises(TypeError, match="must be integers"):
         replace(TheorySolverConfig(), **{field: 1.5})
+
+
+def test_runtime_reuses_jitted_callables_across_warm_solver_invocations():
+    base = make_base(controllable=True)
+    task = EventGraphTask(
+        name="jit-cache",
+        horizon=1,
+        state_dim=4,
+        control_dim=2,
+        dt=1.0,
+        events=(),
+    )
+    basis = compile_witness_probe_basis(base, task)
+    counters = {
+        "probe_batches": 0,
+        "probe_lanes": 0,
+        "padded_lanes": 0,
+        "materialization_replays": 0,
+    }
+    first = _ProbeRuntime(base, task, basis, solver_config(), counters)
+    second = _ProbeRuntime(base, task, basis, solver_config(), counters)
+
+    assert first.probe_kernel is second.probe_kernel
+    assert first.bound_kernel is second.bound_kernel
+    assert first.metadata_kernel is second.metadata_kernel
+    assert _cached_route_screen_kernel(
+        solver_config().maps
+    ) is _cached_route_screen_kernel(solver_config().maps)
 
 
 def test_gap_tolerance_uses_full_objective_offset():
@@ -914,6 +997,87 @@ def test_nonfinite_objective_upper_bound_cannot_close_a_feasible_leaf(monkeypatc
     assert solved.status == TheorySolveStatus.NUMERICAL_UNKNOWN
     assert solved.trajectory is None
     assert solved.stats.unresolved_leaves == 1
+
+
+def test_batched_route_screen_builds_a_strictly_validated_root_incumbent():
+    horizon = 8
+    task = EventGraphTask(
+        name="route-screen-root-incumbent",
+        horizon=horizon,
+        state_dim=4,
+        control_dim=2,
+        dt=0.5,
+        events=(
+            TemporalEvent(
+                "goal",
+                (horizon, horizon),
+                1,
+                (box_predicate("goal-box", (2.0, 0.0), (0.15, 0.15)),),
+            ),
+        ),
+        obstacles=(
+            static_box_obstacle(
+                "box",
+                (0.0, 0.0),
+                (0.2, 0.2),
+                horizon=horizon,
+                margin=0.0,
+            ),
+        ),
+        control_limit=(4.0, 4.0),
+        velocity_limit=(4.0, 4.0),
+    )
+    base = make_double_integrator_base(
+        horizon,
+        task.dt,
+        initial=(-2.0, 0.0, 0.0, 0.0),
+        goal=(2.0, 0.0, 0.0, 0.0),
+    )
+    config = TheorySolverConfig(
+        maps=MapsConfig(
+            rho_ladder=(1.0,),
+            max_iterations=160,
+            screen_iterations=16,
+            polish_iterations=500,
+            eps_abs=1e-7,
+            eps_rel=1e-7,
+            original_tolerance=1e-5,
+        ),
+        page_size=4,
+        max_nodes=1,
+        probe_iterations=160,
+        literal_probe_rounds=0,
+        primal_heuristic_attempts=3,
+        primal_heuristic_candidates=3,
+        relaxation_completion_attempts=0,
+        leaf_polish_iterations=800,
+    )
+
+    solved = solve_event_stl_miqp(base, task, config)
+
+    assert solved.status == TheorySolveStatus.NODE_LIMIT
+    assert solved.trajectory is not None
+    assert solved.validation is not None
+    assert solved.validation.valid
+    assert solved.validation.continuous_obstacle_valid
+    assert solved.stats.primal_screen_candidates == 3
+    assert solved.stats.primal_screen_batches == 1
+    assert solved.stats.primal_heuristic_attempts >= 1
+    assert solved.stats.primal_heuristic_successes == 1
+    assert len(solved.obstacle_assignments) == horizon + 1
+    exact_rows = compile_witness_probe(
+        task,
+        compile_witness_probe_basis(base, task),
+        solved.assignments,
+        solved.obstacle_assignments,
+        probe_id=-1,
+    ).rows
+    assert validate_qp_result(
+        base,
+        exact_rows,
+        solved.trajectory,
+        tolerance=config.maps.original_tolerance,
+    ).valid
 
 
 def test_exact_sampled_obstacle_solver_matches_exhaustive_qps():

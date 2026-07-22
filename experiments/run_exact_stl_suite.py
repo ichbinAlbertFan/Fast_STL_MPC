@@ -199,6 +199,10 @@ def _configuration_arguments(args: argparse.Namespace) -> tuple[str, ...]:
         str(args.lookahead_groups),
         "--objective-tolerance",
         repr(args.objective_tolerance),
+        "--primal-heuristic-attempts",
+        str(args.primal_heuristic_attempts),
+        "--primal-heuristic-candidates",
+        str(args.primal_heuristic_candidates),
         "--relaxation-completions",
         str(args.relaxation_completions),
         "--completion-polishes",
@@ -485,6 +489,8 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
     parser.add_argument("--probe-iterations", type=int, default=120)
     parser.add_argument("--lookahead-groups", type=int, default=1)
     parser.add_argument("--objective-tolerance", type=float, default=1e-3)
+    parser.add_argument("--primal-heuristic-attempts", type=int, default=4)
+    parser.add_argument("--primal-heuristic-candidates", type=int, default=64)
     parser.add_argument("--relaxation-completions", type=int, default=64)
     parser.add_argument("--completion-polishes", type=int, default=8)
     parser.add_argument(
@@ -512,6 +518,8 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
         args.cold_repetitions,
         args.warm_repetitions,
         args.lookahead_groups,
+        args.primal_heuristic_attempts,
+        args.primal_heuristic_candidates,
         args.relaxation_completions,
         args.completion_polishes,
         args.completion_max_unresolved_events,

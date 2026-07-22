@@ -112,6 +112,9 @@ def _plot_result() -> tuple[EventGraphTask, TheorySolveResult]:
         primal_heuristic_attempts=1,
         primal_heuristic_successes=1,
         primal_guide_polishes=1,
+        primal_leaf_polishes=1,
+        primal_screen_candidates=4,
+        primal_screen_batches=1,
         relaxation_completion_attempts=2,
         relaxation_completion_polishes=1,
         relaxation_completion_successes=1,
@@ -194,6 +197,11 @@ def test_theory_plot_contains_required_geometry_and_metrics(tmp_path: Path, monk
     assert "objective: 3.25" in titles
     assert "lower bound: 3.24" in titles
     assert "full-objective gap: 0.3%" in titles
+    assert (
+        "route screen candidates / batches / guide polishes / leaf polishes / "
+        "successes: 4 / 1 / 1 / 1 / 1"
+        in titles
+    )
     assert "lazy completion attempts / polishes / closures: 2 / 1 / 1" in titles
     assert safety_boundary.get_width() == pytest.approx(2.0 * (0.2 + 0.05 + 0.02))
 

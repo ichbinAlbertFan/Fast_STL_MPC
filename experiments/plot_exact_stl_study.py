@@ -22,7 +22,13 @@ import matplotlib.pyplot as plt
 
 
 ANALYSIS_SCHEMA_VERSION = "exact-stl-publication-analysis-v1"
-VARIANTS = ("lazy", "eager", "no-strong-branch", "no-violation")
+VARIANTS = (
+    "lazy",
+    "eager",
+    "no-strong-branch",
+    "no-violation",
+    "no-route-screen",
+)
 ABLATIONS = VARIANTS[1:]
 BACKENDS = ("cpu", "cuda")
 TIMING_MODES = ("cold", "warm")

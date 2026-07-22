@@ -35,12 +35,14 @@ def _write_analysis(
         "eager": 3.0,
         "no-strong-branch": 4.0,
         "no-violation": 2.5,
+        "no-route-screen": 3.5,
     }
     gaps = {
         "lazy": 0.01,
         "eager": 0.03,
         "no-strong-branch": 0.05,
         "no-violation": 0.02,
+        "no-route-screen": 0.04,
     }
     runs: list[dict[str, object]] = []
     for mode in modes:
@@ -191,9 +193,9 @@ def test_plot_writes_complete_png_without_pooling_timing_modes(tmp_path: Path):
     assert report["scaling_series"] == 2
     assert report["solved_series"] == 4
     assert report["incumbent_series"] == 4
-    assert report["ablation_speedup_pairs"] == 12
-    assert report["ablation_gap_pairs"] == 12
-    assert report["backend_pairs"] == 8
+    assert report["ablation_speedup_pairs"] == 16
+    assert report["ablation_gap_pairs"] == 16
+    assert report["backend_pairs"] == 10
     assert report["timing_modes"] == ["cold", "warm"]
 
 

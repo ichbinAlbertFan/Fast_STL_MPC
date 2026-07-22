@@ -18,6 +18,8 @@ def _record(*, backend: str, variant: str, repetition: int = 0) -> dict:
         "relaxation_completion_attempts": 0 if variant == "eager" else 64,
         "relaxation_completion_polish_attempts": 0 if variant == "eager" else 8,
         "use_violation_branching": variant != "no-violation",
+        "primal_heuristic_attempts": 4,
+        "primal_heuristic_candidates": 0 if variant == "no-route-screen" else 64,
     }
     return {
         "schema_version": analysis.RECORD_SCHEMA_VERSION,
@@ -62,6 +64,14 @@ def _record(*, backend: str, variant: str, repetition: int = 0) -> dict:
             "probe_batches": 4,
             "probe_lanes": 32,
             "padded_lanes": 0,
+            "primal_screen_candidates": (
+                0 if variant == "no-route-screen" else 8
+            ),
+            "primal_screen_batches": 0 if variant == "no-route-screen" else 1,
+            "primal_heuristic_attempts": 1,
+            "primal_heuristic_successes": 1,
+            "primal_guide_polishes": 1,
+            "primal_leaf_polishes": 0,
             "learned_nogoods": 2,
             "literal_cuts": 3,
             "bound_prunes": 4,
@@ -136,12 +146,24 @@ def test_analyze_writes_strict_paired_tables(tmp_path: Path):
 
     payload = analysis.analyze(study, output)
 
-    assert payload["record_count"] == 8
-    assert payload["ablation_pair_count"] == 6
-    assert payload["backend_pair_count"] == 4
+    assert payload["record_count"] == 10
+    assert payload["ablation_pair_count"] == 8
+    assert payload["backend_pair_count"] == 5
     with (output / "backends.csv").open(newline="", encoding="utf-8") as handle:
         backend_rows = list(csv.DictReader(handle))
     assert {float(row["cpu_over_cuda_speedup"]) for row in backend_rows} == {2.0}
+    with (output / "runs.csv").open(newline="", encoding="utf-8") as handle:
+        run_rows = list(csv.DictReader(handle))
+    assert {
+        row["variant"]: int(row["primal_screen_candidates"])
+        for row in run_rows
+        if row["backend"] == "cpu"
+    }["no-route-screen"] == 0
+    assert {
+        row["variant"]: int(row["primal_screen_candidates"])
+        for row in run_rows
+        if row["backend"] == "cpu"
+    }["lazy"] == 8
     with (output / "ablations.csv").open(newline="", encoding="utf-8") as handle:
         ablation_rows = list(csv.DictReader(handle))
     assert {row["ablation"] for row in ablation_rows} == set(
@@ -166,7 +188,7 @@ def test_analysis_allows_scaling_study_without_every_ablation(tmp_path: Path):
 
     payload = analysis.analyze(study, tmp_path / "output")
 
-    assert payload["ablation_pair_count"] == 4
+    assert payload["ablation_pair_count"] == 6
 
 
 def test_analysis_rejects_partially_paired_ablation(tmp_path: Path):

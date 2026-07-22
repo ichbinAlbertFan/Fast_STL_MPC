@@ -24,6 +24,7 @@ def _help_text() -> str:
             "--relaxation-completions",
             "--completion-polishes",
             "--lookahead-groups",
+            "--primal-heuristic-candidates",
             "--no-violation-branching",
         )
     )
@@ -103,6 +104,7 @@ def test_grid_ids_are_stable_and_variants_have_real_overrides(tmp_path: Path):
         "90",
         "--variants",
         "no-violation",
+        "no-route-screen",
         "no-strong-branch",
         "eager",
         "lazy",
@@ -140,6 +142,7 @@ def test_grid_ids_are_stable_and_variants_have_real_overrides(tmp_path: Path):
             "eager",
             "no-strong-branch",
             "no-violation",
+            "no-route-screen",
             "--backends",
             "cpu",
             "cuda",
@@ -152,7 +155,7 @@ def test_grid_ids_are_stable_and_variants_have_real_overrides(tmp_path: Path):
 
     first_cells = study.build_cells(first)
     second_cells = study.build_cells(second)
-    assert len(first_cells) == 64
+    assert len(first_cells) == 80
     assert [cell.cell_id for cell in first_cells] == [
         cell.cell_id for cell in second_cells
     ]
@@ -174,6 +177,7 @@ def test_grid_ids_are_stable_and_variants_have_real_overrides(tmp_path: Path):
     assert controls["eager"]["completion_polishes"] == 0
     assert controls["no-strong-branch"]["lookahead_groups"] == 0
     assert controls["no-violation"]["violation_branching"] is False
+    assert controls["no-route-screen"]["primal_heuristic_candidates"] == 0
 
 
 @pytest.mark.parametrize(
@@ -182,6 +186,7 @@ def test_grid_ids_are_stable_and_variants_have_real_overrides(tmp_path: Path):
         ("eager", "--completion-polishes"),
         ("no-strong-branch", "--lookahead-groups"),
         ("no-violation", "--no-violation-branching"),
+        ("no-route-screen", "--primal-heuristic-candidates"),
     ),
 )
 def test_unsupported_ablation_fails_explicitly(variant: str, missing: str):
@@ -189,6 +194,18 @@ def test_unsupported_ablation_fails_explicitly(variant: str, missing: str):
 
     with pytest.raises(RuntimeError, match=variant):
         study._validate_suite_capabilities(help_text, (variant,))
+
+
+def test_route_screen_ablation_requires_an_active_baseline(tmp_path: Path):
+    with pytest.raises(SystemExit):
+        _args(
+            tmp_path / "study",
+            "--variants",
+            "lazy",
+            "no-route-screen",
+            "--primal-heuristic-attempts",
+            "0",
+        )
 
 
 def test_dry_run_writes_atomic_plan_without_launching_suites(

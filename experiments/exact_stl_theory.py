@@ -302,6 +302,12 @@ def plot_theory_result(
         f"bound prunes: {result.stats.bound_prunes:,} | "
         f"STL robustness: {_finite_text(robustness, 4)} | "
         f"clearance: {_finite_text(clearance, 4)}\n"
+        f"route screen candidates / batches / guide polishes / leaf polishes / successes: "
+        f"{result.stats.primal_screen_candidates:,} / "
+        f"{result.stats.primal_screen_batches:,} / "
+        f"{result.stats.primal_guide_polishes:,} / "
+        f"{result.stats.primal_leaf_polishes:,} / "
+        f"{result.stats.primal_heuristic_successes:,}\n"
         f"lazy completion attempts / polishes / closures: "
         f"{result.stats.relaxation_completion_attempts:,} / "
         f"{result.stats.relaxation_completion_polishes:,} / "
@@ -430,6 +436,8 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--max-nodes", type=int, default=4096)
     parser.add_argument("--probe-iterations", type=int, default=120)
     parser.add_argument("--lookahead-groups", type=int, default=1)
+    parser.add_argument("--primal-heuristic-attempts", type=int, default=4)
+    parser.add_argument("--primal-heuristic-candidates", type=int, default=64)
     parser.add_argument("--relaxation-completions", type=int, default=64)
     parser.add_argument("--completion-polishes", type=int, default=8)
     parser.add_argument(
@@ -464,8 +472,12 @@ def main() -> None:
     args = parse_args()
     if args.T <= 0 or args.page_size <= 0 or args.max_nodes <= 0:
         raise ValueError("T, page-size, and max-nodes must be positive")
-    if args.lookahead_groups < 0:
-        raise ValueError("lookahead-groups must be nonnegative")
+    if (
+        args.lookahead_groups < 0
+        or args.primal_heuristic_attempts < 0
+        or args.primal_heuristic_candidates < 0
+    ):
+        raise ValueError("lookahead and primal heuristic controls must be nonnegative")
     if (
         args.relaxation_completions < 0
         or args.completion_polishes < 0
@@ -498,6 +510,8 @@ def main() -> None:
         objective_tolerance=args.objective_tolerance,
         objective_offset=objective_offset,
         literal_events_per_round=args.lookahead_groups,
+        primal_heuristic_attempts=args.primal_heuristic_attempts,
+        primal_heuristic_candidates=args.primal_heuristic_candidates,
         relaxation_completion_attempts=args.relaxation_completions,
         relaxation_completion_polish_attempts=args.completion_polishes,
         relaxation_completion_max_unresolved_events=(
@@ -513,6 +527,7 @@ def main() -> None:
     stem = (
         f"{args.scene}_T{args.T}_seed{args.seed}_{validation_mode}"
         f"_p{args.page_size}_n{args.max_nodes}_i{args.probe_iterations}"
+        f"_h{args.primal_heuristic_attempts}_c{args.primal_heuristic_candidates}"
         f"_sb{args.lookahead_groups}_tol{_filename_float(args.objective_tolerance)}"
         f"_rc{args.relaxation_completions}"
         f"_rp{args.completion_polishes}"

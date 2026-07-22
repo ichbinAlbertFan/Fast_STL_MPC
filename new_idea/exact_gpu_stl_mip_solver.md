@@ -58,10 +58,16 @@ the exact fragment.
     incumbent or close a partition. If a trajectory violates an unresolved
     group, that group may be chosen for the next complete categorical partition,
     but no option is deleted from the violation alone.
-12. Seed incumbents with preferred event completions and route-guided trajectories;
-    these heuristics never remove values or generate lower bounds.
-13. Exact-Gram polish and original-unit STL/geometry validation gate every
-    incumbent.
+12. Build a bounded route-guided candidate pool without changing the search
+    partition. Route-specific logic-family envelopes batch the guide solves on
+    the accelerator, an original-unit residual score selects a small top set,
+    and candidate-specific exact-Gram solves refine only that set. These guides
+    never remove values or generate lower bounds.
+13. Map a converged route guide back to one exact event/obstacle leaf and require
+    original-unit QP feasibility, the complete STL formula, sampled obstacle
+    membership, and continuous obstacle clearance before it becomes an
+    incumbent. A guide may be stricter than the exact leaf; that is valid for an
+    upper bound but never for pruning.
 
 The dynamics remain stage-local: all continuous kernels preserve the
 `(x_t, u_t, x_{t+1})` structure required by TVLQR/PAS. Logic is handled outside
@@ -157,6 +163,8 @@ experimental claims without changing solver semantics:
   paired ablation, and paired CPU/CUDA tables with strict source/config checks.
 - `plot_exact_stl_study.py` renders warm scaling, solve/incumbent rate,
   ablation, and CPU/CUDA panels without pooling cold and warm records.
+- The paired `no-route-screen` variant sets the route candidate pool to zero
+  while retaining the remaining exact search and node-local primal machinery.
 - `exact_stl_exhaustive_reference.py` completely enumerates bounded small
   event/obstacle partitions and solves every leaf with independent sparse
   OSQP. Any unclassified numerical leaf makes the reference inconclusive.
@@ -177,12 +185,14 @@ a complete paper result. Remaining work is:
    counts, and page sizes with repeated seeds. The coordinator and aggregation
    protocol are implemented; the CUDA evidence is not yet collected.
 2. Run the implemented exhaustive OSQP, MAPS heuristic, eager/lazy,
-   strong-branch, and violation-branch comparisons at publication scale. A
-   commercial MIQP solver and deeper propagation/certificate/no-good/shared-
-   factor ablations remain outstanding.
-3. Scale the solved cases beyond `T=20` and resolve hard cases such as the
-   five-event `weaving_patrol`; at `T=20` and 64 nodes that stress scene still
-   has no validated incumbent.
+   strong-branch, violation-branch, and route-screen comparisons at publication
+   scale. A commercial MIQP solver and deeper propagation/certificate/no-good/
+   shared-factor ablations remain outstanding.
+3. Scale the solved cases beyond `T=20`. The five-event `weaving_patrol` is
+   dynamically infeasible at `T=20`; at `T=48` the route screen now supplies a
+   continuously validated incumbent within 64 nodes, but the remaining optimality
+   gap is large. Lower-bound/search scaling, rather than incumbent discovery, is
+   now the limiting issue on that stress case.
 4. Batch event-fixed exact refinements on GPU if their frequency grows. The
    current bounded refinement path uses a node-specific exact Gram factor and
    is intentionally sparse, but it is not yet a panelized throughput path.

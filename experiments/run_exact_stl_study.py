@@ -32,6 +32,7 @@ VARIANTS = (
     "eager",
     "no-strong-branch",
     "no-violation",
+    "no-route-screen",
 )
 STUDY_SCHEMA_VERSION = "exact-stl-publication-study-v1"
 SUITE_SCHEMA_VERSION = "exact-stl-benchmark-suite-v1"
@@ -187,6 +188,8 @@ def _variant_controls(
 ) -> dict[str, Any]:
     controls = {
         "lookahead_groups": args.lookahead_groups,
+        "primal_heuristic_attempts": args.primal_heuristic_attempts,
+        "primal_heuristic_candidates": args.primal_heuristic_candidates,
         "relaxation_completions": args.relaxation_completions,
         "completion_polishes": args.completion_polishes,
         "completion_max_unresolved_events": (
@@ -201,6 +204,8 @@ def _variant_controls(
         controls["lookahead_groups"] = 0
     elif variant == "no-violation":
         controls["violation_branching"] = False
+    elif variant == "no-route-screen":
+        controls["primal_heuristic_candidates"] = 0
     elif variant != "lazy":
         raise ValueError(f"unknown publication-study variant: {variant}")
     return controls
@@ -274,6 +279,10 @@ def _suite_command(
         str(configuration["lookahead_groups"]),
         "--objective-tolerance",
         repr(configuration["objective_tolerance"]),
+        "--primal-heuristic-attempts",
+        str(configuration["primal_heuristic_attempts"]),
+        "--primal-heuristic-candidates",
+        str(configuration["primal_heuristic_candidates"]),
         "--relaxation-completions",
         str(configuration["relaxation_completions"]),
         "--completion-polishes",
@@ -396,6 +405,7 @@ def _validate_suite_capabilities(
         "eager": ("--relaxation-completions", "--completion-polishes"),
         "no-strong-branch": ("--lookahead-groups",),
         "no-violation": ("--no-violation-branching",),
+        "no-route-screen": ("--primal-heuristic-candidates",),
     }
     for variant in variants:
         missing = tuple(
@@ -605,6 +615,8 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
     parser.add_argument("--python-executable", type=Path, default=Path(sys.executable))
     parser.add_argument("--lookahead-groups", type=int, default=1)
     parser.add_argument("--objective-tolerance", type=float, default=1e-3)
+    parser.add_argument("--primal-heuristic-attempts", type=int, default=4)
+    parser.add_argument("--primal-heuristic-candidates", type=int, default=64)
     parser.add_argument("--relaxation-completions", type=int, default=64)
     parser.add_argument("--completion-polishes", type=int, default=8)
     parser.add_argument(
@@ -645,6 +657,8 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
         args.cold_repetitions,
         args.warm_repetitions,
         args.lookahead_groups,
+        args.primal_heuristic_attempts,
+        args.primal_heuristic_candidates,
         args.relaxation_completions,
         args.completion_polishes,
         args.completion_max_unresolved_events,
@@ -663,6 +677,16 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
         parser.error("no-strong-branch ablation requires positive base lookahead")
     if "no-violation" in args.variants and not args.violation_branching:
         parser.error("no-violation ablation requires base violation branching")
+    if (
+        "no-route-screen" in args.variants
+        and (
+            args.primal_heuristic_candidates == 0
+            or args.primal_heuristic_attempts == 0
+        )
+    ):
+        parser.error(
+            "no-route-screen ablation requires positive base candidate and polish budgets"
+        )
     return args
 
 

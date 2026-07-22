@@ -168,9 +168,13 @@ ownership is checked against the compiled QP and any mismatch falls back to the
 original conjunction. Certificate materialization replays also use the replay's
 own status, bound, and certificate metadata. A route producer is used only to
 seed a feasible incumbent; it cannot delete a branch or prove infeasibility.
-Pure screening pages return metadata only, while full trajectory state is
-retained for leaf/primal validation and rare certificate replay. The current
-exact-theory API intentionally requires an FP64 `BaseQP`.
+Pure search-node screening pages return metadata only, while full trajectory
+state is retained for leaf/primal validation and rare certificate replay. A
+separate bounded route pool uses route-specific family envelopes to batch
+screen feasible upper-bound guides; only the top candidates are polished, mapped
+back to an exact STL leaf, and accepted after original-unit and continuous
+validation. The current exact-theory API intentionally requires an FP64
+`BaseQP`.
 
 Categorical literal probes also return conservative child bounds. Their minimum
 is a valid bound for the parent disjunction, and the corresponding child bounds
@@ -243,14 +247,15 @@ conda run -n bnb python experiments/run_exact_stl_study.py \
   --scenes warehouse_dag moving_until multi_task_merge weaving_patrol \
   --T 20 24 32 --seeds 0 1 2 --page-sizes 16 32 \
   --node-limits 64 --probe-iterations 80 \
-  --variants lazy eager no-strong-branch no-violation \
+  --variants lazy eager no-strong-branch no-violation no-route-screen \
   --backends cpu cuda --cold-repetitions 0 --warm-repetitions 3 \
   --dry-run
 ```
 
 Each cell is a provenance-checked invocation of `run_exact_stl_suite.py`.
 `lazy` is the complete method; the other variants disable lazy obstacle
-closure, literal lookahead/strong branching, or violation-directed branching.
+closure, literal lookahead/strong branching, violation-directed branching, or
+the batched route-candidate screen.
 The worker records exact event/obstacle domain sizes and a synchronized timing
 breakdown for setup, host search/row compilation, batched probe device work,
 probe metadata transfer, exact refinement, and validation. The phase sum equals

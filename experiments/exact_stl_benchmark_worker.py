@@ -295,6 +295,8 @@ def _build_problem(args: argparse.Namespace, runtime: RuntimeModules):
         objective_tolerance=args.objective_tolerance,
         objective_offset=objective_offset,
         literal_events_per_round=args.lookahead_groups,
+        primal_heuristic_attempts=args.primal_heuristic_attempts,
+        primal_heuristic_candidates=args.primal_heuristic_candidates,
         relaxation_completion_attempts=args.relaxation_completions,
         relaxation_completion_polish_attempts=args.completion_polishes,
         relaxation_completion_max_unresolved_events=(
@@ -499,6 +501,8 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
     parser.add_argument("--probe-iterations", type=int, default=120)
     parser.add_argument("--lookahead-groups", type=int, default=1)
     parser.add_argument("--objective-tolerance", type=float, default=1e-3)
+    parser.add_argument("--primal-heuristic-attempts", type=int, default=4)
+    parser.add_argument("--primal-heuristic-candidates", type=int, default=64)
     parser.add_argument("--relaxation-completions", type=int, default=64)
     parser.add_argument("--completion-polishes", type=int, default=8)
     parser.add_argument(
@@ -525,6 +529,8 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
     nonnegative = (
         args.repetition_offset,
         args.lookahead_groups,
+        args.primal_heuristic_attempts,
+        args.primal_heuristic_candidates,
         args.relaxation_completions,
         args.completion_polishes,
         args.completion_max_unresolved_events,
