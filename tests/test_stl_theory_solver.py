@@ -13,6 +13,7 @@ import primal_dual_ilqr.stl_theory_solver as theory_solver_module
 from primal_dual_ilqr.maps_rss import (
     BaseQP,
     MapsConfig,
+    MapsResult,
     MapsStatus,
     NumericalFactorError,
     exact_polish,
@@ -517,6 +518,216 @@ def test_prepared_mixed_recovery_assembles_only_recovery_lanes(monkeypatch):
     assert counters["prepared_batches"] == 2
     assert counters["prepared_lanes"] == 3
     assert counters["fp64_probe_recoveries"] == 1
+
+
+def test_specialized_mixed_certificate_path_matches_generic_and_recovers_subset(
+    monkeypatch,
+):
+    base = make_base(controllable=False)
+    task = EventGraphTask(
+        name="mixed-certificate-specialized",
+        horizon=1,
+        state_dim=4,
+        control_dim=2,
+        dt=1.0,
+        events=(
+            TemporalEvent(
+                "target",
+                (1, 1),
+                1,
+                (
+                    box_predicate("unreachable", (1.0, 0.0), (0.1, 0.1)),
+                    box_predicate("origin", (0.0, 0.0), (0.1, 0.1)),
+                ),
+            ),
+        ),
+    )
+    model = build_event_domain_model(task, base=base)
+    basis = compile_witness_probe_basis(base, task)
+    prepared = prepare_witness_rows(basis, model)
+    config = replace(
+        solver_config(),
+        page_size=3,
+        device_batch_size=3,
+        mixed_precision_probes=True,
+    )
+    option_indices = (0, 1, 0)
+    selections = tuple(
+        normalize_witness_state_selection(
+            task,
+            prepared,
+            model,
+            PartialAssignment((1 << option_index,)),
+            probe_id=10 + lane,
+        )
+        for lane, option_index in enumerate(option_indices)
+    )
+    legacy_rows = tuple(
+        compile_witness_probe(
+            task,
+            basis,
+            (model.options[0][option_index],),
+            probe_id=10 + lane,
+        ).rows
+        for lane, option_index in enumerate(option_indices)
+    )
+
+    def mixed_counters():
+        counters = _polish_counters()
+        counters.update(
+            fp32_candidate_batches=0,
+            fp32_candidate_lanes=0,
+            fp64_bound_verifications=0,
+            fp64_certificate_verifications=0,
+            fp64_probe_recoveries=0,
+        )
+        return counters
+
+    def force_three_outcomes(runtime):
+        original_verifier = runtime.candidate_verifier_kernel
+        assert original_verifier is not None
+
+        def forced(*args):
+            bounds, certificates = original_verifier(*args)
+            certified = jnp.zeros_like(certificates.certified).at[0].set(True)
+            ray = jnp.zeros_like(certificates.ray).at[0, 0, 0].set(0.75)
+            certificates = certificates._replace(
+                ray=ray,
+                certified=certified,
+                shifted_support=certificates.shifted_support.at[0].set(-3.25),
+                corrected_support=certificates.corrected_support.at[0].set(-3.0),
+                control_minimum=certificates.control_minimum.at[0].set(-0.5),
+                support_tolerance=certificates.support_tolerance.at[0].set(0.1),
+                roundoff_bound=certificates.roundoff_bound.at[0].set(0.05),
+                adjoint_residual_inf=(
+                    certificates.adjoint_residual_inf.at[0].set(0.025)
+                ),
+                bound_domain_violation=(
+                    certificates.bound_domain_violation.at[0].set(0.0125)
+                ),
+            )
+            valid = jnp.zeros_like(bounds.valid).at[1].set(True)
+            values = jnp.zeros_like(bounds.value).at[1].set(7.0)
+            return bounds._replace(valid=valid, value=values), certificates
+
+        runtime.candidate_verifier_kernel = forced
+
+    reference_runtime = _ProbeRuntime(
+        base,
+        task,
+        basis,
+        config,
+        mixed_counters(),
+        prepared_rows=prepared,
+    )
+    force_three_outcomes(reference_runtime)
+    reference_pages = reference_runtime._prepared_probe_pages(selections, 3)
+    reference_evaluations, reference_rows = reference_runtime._solve_mixed_pages(
+        reference_pages,
+        len(selections),
+        (False,) * len(selections),
+    )
+    assert reference_rows is not None
+    expected = reference_runtime._certificate_summaries(
+        reference_rows,
+        reference_evaluations,
+    )
+
+    prepared_counters = mixed_counters()
+    prepared_runtime = _ProbeRuntime(
+        base,
+        task,
+        basis,
+        config,
+        prepared_counters,
+        prepared_rows=prepared,
+    )
+    legacy_counters = mixed_counters()
+    legacy_runtime = _ProbeRuntime(
+        base,
+        task,
+        basis,
+        config,
+        legacy_counters,
+    )
+    force_three_outcomes(prepared_runtime)
+    force_three_outcomes(legacy_runtime)
+    page_lane_counts = []
+    original_pages = prepared_runtime._prepared_probe_pages
+
+    def record_pages(page_selections, page_size):
+        page_lane_counts.append(len(page_selections))
+        return original_pages(page_selections, page_size)
+
+    def reject_generic_path(*args, **kwargs):
+        pytest.fail("generic mixed page solver was used for certificates")
+
+    original_cast = theory_solver_module._cast_floating_tree
+
+    def reject_result_cast(value, dtype):
+        if isinstance(value, MapsResult):
+            pytest.fail("certificate path cast a MapsResult")
+        return original_cast(value, dtype)
+
+    monkeypatch.setattr(prepared_runtime, "_prepared_probe_pages", record_pages)
+    monkeypatch.setattr(prepared_runtime, "_solve_mixed_pages", reject_generic_path)
+    monkeypatch.setattr(legacy_runtime, "_solve_mixed_pages", reject_generic_path)
+    monkeypatch.setattr(
+        theory_solver_module,
+        "quadratic_objective",
+        lambda *args, **kwargs: pytest.fail(
+            "certificate path evaluated a primal objective"
+        ),
+    )
+    monkeypatch.setattr(
+        theory_solver_module,
+        "_cast_floating_tree",
+        reject_result_cast,
+    )
+
+    actual, row_refs = prepared_runtime.solve_certificates_prepared(selections)
+    legacy_actual = legacy_runtime.solve_certificates(legacy_rows)
+
+    assert actual == expected
+    assert legacy_actual == expected
+    assert [summary.status for summary in actual] == [
+        MapsStatus.QP_INFEASIBLE,
+        MapsStatus.MAX_ITER,
+        MapsStatus.QP_INFEASIBLE,
+    ]
+    assert actual[1].lower_bound == 7.0
+    assert page_lane_counts == [3, 1]
+    assert row_refs[0].page is row_refs[1].page
+    assert row_refs[0].page.actual == 3
+    assert row_refs[2].page is not row_refs[0].page
+    assert row_refs[2].page.actual == 1
+    assert int(np.asarray(row_refs[2].selection.probe_id)) == 12
+    assert all(row_ref._materialized is None for row_ref in row_refs)
+    assert prepared_counters["prepared_batches"] == 2
+    assert prepared_counters["prepared_lanes"] == 4
+    assert prepared_counters["probe_batches"] == 2
+    assert prepared_counters["probe_lanes"] == 4
+    assert prepared_counters["padded_lanes"] == 2
+    assert prepared_counters["materialization_replays"] == 0
+    assert prepared_counters["fp32_candidate_batches"] == 1
+    assert prepared_counters["fp32_candidate_lanes"] == 3
+    assert prepared_counters["fp64_bound_verifications"] == 3
+    assert prepared_counters["fp64_certificate_verifications"] == 3
+    assert prepared_counters["fp64_probe_recoveries"] == 1
+    assert prepared_counters["probe_metadata_transfers"] == 4
+    for counter in (
+        "probe_batches",
+        "probe_lanes",
+        "padded_lanes",
+        "materialization_replays",
+        "fp32_candidate_batches",
+        "fp32_candidate_lanes",
+        "fp64_bound_verifications",
+        "fp64_certificate_verifications",
+        "fp64_probe_recoveries",
+        "probe_metadata_transfers",
+    ):
+        assert legacy_counters[counter] == prepared_counters[counter], counter
 
 
 @pytest.mark.parametrize("mixed_precision", (False, True))

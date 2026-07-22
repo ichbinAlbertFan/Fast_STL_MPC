@@ -1558,12 +1558,18 @@ class _ProbeRuntime:
             self.config.mixed_precision_probes
             and self.mixed_precision_available
         ):
-            evaluations = self._solve_mixed(
+            pages = self._legacy_probe_pages(
                 rows,
-                (False,) * len(rows),
-                page_size=self.config.effective_device_batch_size,
+                self.config.effective_device_batch_size,
             )
-            return self._certificate_summaries(rows, evaluations)
+            device_started = time.perf_counter()
+            summaries, _ = self._solve_mixed_certificate_pages(
+                pages,
+                len(rows),
+                legacy_rows=rows,
+                device_started=device_started,
+            )
+            return summaries
         if self.config.mixed_precision_probes:
             self.counters["fp64_probe_recoveries"] += len(rows)
         pages = self._legacy_probe_pages(
@@ -1590,17 +1596,16 @@ class _ProbeRuntime:
             self.config.mixed_precision_probes
             and self.mixed_precision_available
         ):
-            evaluations, rows = self._solve_mixed_pages(
+            summaries, rows = self._solve_mixed_certificate_pages(
                 pages,
                 len(selections),
-                (False,) * len(selections),
                 device_started=device_started,
             )
             if rows is None:
                 raise RuntimeError(
                     "prepared mixed certificate solve lost its row references"
                 )
-            return self._certificate_summaries(rows, evaluations), rows
+            return summaries, rows
         if self.config.mixed_precision_probes:
             self.counters["fp64_probe_recoveries"] += len(selections)
         return (
@@ -1609,6 +1614,276 @@ class _ProbeRuntime:
                 device_started=device_started,
             ),
             self._prepared_row_refs(pages),
+        )
+
+    def _solve_mixed_certificate_pages(
+        self,
+        pages: tuple[_ProbePage, ...],
+        lane_count: int,
+        *,
+        legacy_rows: tuple[NodeRows, ...] | None = None,
+        device_started: float | None = None,
+    ) -> tuple[
+        tuple[_CertificateSummary, ...],
+        tuple[_PreparedProbeRow, ...] | None,
+    ]:
+        """Verify FP32 certificate candidates without materializing MAPS results."""
+        if not pages:
+            empty_rows = () if legacy_rows is None else None
+            return (), empty_rows
+        if (
+            self.candidate_base is None
+            or self.candidate_metric is None
+            or self.candidate_factor is None
+            or self.candidate_kernel is None
+            or self.candidate_verifier_kernel is None
+        ):
+            raise RuntimeError("mixed-precision runtime was not initialized")
+
+        prepared_pages = tuple(
+            page for page in pages if isinstance(page, _PreparedProbePage)
+        )
+        if prepared_pages and len(prepared_pages) != len(pages):
+            raise ValueError("probe pages cannot mix prepared and legacy rows")
+        row_refs = (
+            list(self._prepared_row_refs(prepared_pages))
+            if prepared_pages
+            else None
+        )
+        if row_refs is None:
+            if legacy_rows is None or len(legacy_rows) != lane_count:
+                raise ValueError("legacy certificate rows must match the lane count")
+            row_sources: tuple[_ProbeRowSource, ...] = legacy_rows
+        else:
+            if len(row_refs) != lane_count:
+                raise ValueError("prepared certificate rows must match the lane count")
+            row_sources = tuple(row_refs)
+
+        pending = []
+        device_started = (
+            time.perf_counter() if device_started is None else device_started
+        )
+        start = 0
+        for page in pages:
+            actual = page.actual
+            batched_rows = page.rows
+            page_size = int(batched_rows.active.shape[0])
+            candidate_rows = _cast_floating_tree(batched_rows, jnp.float32)
+            candidates: MapsProbeCandidate = self.candidate_kernel(
+                self.candidate_base,
+                candidate_rows,
+                self.candidate_metric,
+                self.candidate_factor,
+            )
+            bounds, certificates = self.candidate_verifier_kernel(
+                self.base,
+                batched_rows,
+                self.candidate_factor.rho * candidates.result.y,
+                candidates.farkas_ray,
+                self.dual_factor,
+                self.strong_convexity,
+            )
+            pending.append((start, actual, bounds, certificates))
+            self.counters["probe_batches"] += 1
+            self.counters["probe_lanes"] += actual
+            self.counters["padded_lanes"] += page_size - actual
+            self.counters["fp32_candidate_batches"] += 1
+            self.counters["fp32_candidate_lanes"] += actual
+            self.counters["fp64_bound_verifications"] += actual
+            self.counters["fp64_certificate_verifications"] += actual
+            start += actual
+        if start != lane_count:
+            raise ValueError("certificate page lanes do not match the lane count")
+
+        _block_until_ready_tree(
+            tuple(
+                (bounds, certificates)
+                for _, _, bounds, certificates in pending
+            )
+        )
+        self._record_seconds(
+            "probe_device_seconds",
+            time.perf_counter() - device_started,
+        )
+        metadata_pages = self._device_get_probe(
+            tuple(
+                (
+                    certificates.certified,
+                    bounds.valid,
+                    bounds.value,
+                )
+                for _, _, bounds, certificates in pending
+            )
+        )
+
+        converted_metadata = tuple(
+            tuple(np.asarray(value) for value in metadata)
+            for metadata in metadata_pages
+        )
+        gathered_devices = []
+        gathered_indices: list[tuple[int, ...]] = []
+        gather_started = time.perf_counter()
+        for (start, actual, _, certificates), metadata in zip(
+            pending,
+            converted_metadata,
+        ):
+            certified = np.asarray(metadata[0], dtype=bool)
+            lane_indices = np.flatnonzero(certified[:actual])
+            if not lane_indices.size:
+                continue
+            device_indices = jnp.asarray(lane_indices, dtype=jnp.int32)
+            gathered_devices.append(
+                jax.tree.map(
+                    lambda value: jnp.take(value, device_indices, axis=0),
+                    certificates,
+                )
+            )
+            gathered_indices.append(
+                tuple(start + int(index) for index in lane_indices)
+            )
+        if gathered_devices:
+            _block_until_ready_tree(tuple(gathered_devices))
+            self._record_seconds(
+                "probe_device_seconds",
+                time.perf_counter() - gather_started,
+            )
+            gathered_values = self._device_get_probe(tuple(gathered_devices))
+        else:
+            gathered_values = ()
+        certificate_values = {
+            global_index: (certificate_batch, local_index)
+            for global_indices, certificate_batch in zip(
+                gathered_indices,
+                gathered_values,
+            )
+            for local_index, global_index in enumerate(global_indices)
+        }
+
+        output: list[_CertificateSummary | None] = [None] * lane_count
+        recovery_indices: list[int] = []
+        for (start, actual, _, _), metadata in zip(
+            pending,
+            converted_metadata,
+        ):
+            certified, bound_valid, bound_value = metadata
+            for lane_index in range(actual):
+                global_index = start + lane_index
+                lane_certified = bool(certified[lane_index])
+                lower_bound = (
+                    float(bound_value[lane_index])
+                    if bool(bound_valid[lane_index])
+                    and np.isfinite(bound_value[lane_index])
+                    else None
+                )
+                if not lane_certified and lower_bound is None:
+                    recovery_indices.append(global_index)
+                    continue
+                if not lane_certified:
+                    output[global_index] = _CertificateSummary(
+                        status=MapsStatus.MAX_ITER,
+                        certified=False,
+                        numerical_conflict=False,
+                        lower_bound=lower_bound,
+                        shifted_support=0.0,
+                        corrected_support=0.0,
+                        control_minimum=0.0,
+                        support_tolerance=0.0,
+                        roundoff_bound=0.0,
+                        adjoint_residual=0.0,
+                        bound_domain_violation=0.0,
+                        ray_shape=_probe_row_shape(row_sources[global_index]),
+                        ray_entries=(),
+                    )
+                    continue
+                certificate_batch, local_index = certificate_values[global_index]
+                ray = certificate_batch.ray[local_index]
+                output[global_index] = _CertificateSummary(
+                    status=MapsStatus.QP_INFEASIBLE,
+                    certified=bool(certificate_batch.certified[local_index]),
+                    numerical_conflict=False,
+                    lower_bound=None,
+                    shifted_support=float(
+                        certificate_batch.shifted_support[local_index]
+                    ),
+                    corrected_support=float(
+                        certificate_batch.corrected_support[local_index]
+                    ),
+                    control_minimum=float(
+                        certificate_batch.control_minimum[local_index]
+                    ),
+                    support_tolerance=float(
+                        certificate_batch.support_tolerance[local_index]
+                    ),
+                    roundoff_bound=float(
+                        certificate_batch.roundoff_bound[local_index]
+                    ),
+                    adjoint_residual=float(
+                        certificate_batch.adjoint_residual_inf[local_index]
+                    ),
+                    bound_domain_violation=float(
+                        certificate_batch.bound_domain_violation[local_index]
+                    ),
+                    ray_shape=tuple(int(value) for value in ray.shape),
+                    ray_entries=_sparse_ray_array(ray),
+                )
+
+        if recovery_indices:
+            if row_refs is not None:
+                recovery_started = time.perf_counter()
+                recovery_pages = self._prepared_probe_pages(
+                    tuple(row_refs[index].selection for index in recovery_indices),
+                    self.config.effective_device_batch_size,
+                )
+                recovered_refs = self._prepared_row_refs(recovery_pages)
+                for index, row_ref in zip(recovery_indices, recovered_refs):
+                    row_refs[index] = row_ref
+                recovery_sources: tuple[_ProbeRowSource, ...] = recovered_refs
+            else:
+                assert legacy_rows is not None
+                recovery_pages = self._legacy_probe_pages(
+                    tuple(legacy_rows[index] for index in recovery_indices),
+                    self.config.effective_device_batch_size,
+                )
+                recovery_started = time.perf_counter()
+                recovery_sources = tuple(
+                    legacy_rows[index] for index in recovery_indices
+                )
+            recovered = self._solve_certificate_pages(
+                recovery_pages,
+                device_started=recovery_started,
+            )
+            self.counters["fp64_probe_recoveries"] += len(recovery_indices)
+            for index, summary, row_source in zip(
+                recovery_indices,
+                recovered,
+                recovery_sources,
+            ):
+                if summary.certified:
+                    output[index] = replace(
+                        summary,
+                        lower_bound=_valid_summary_lower_bound(summary),
+                    )
+                else:
+                    output[index] = _CertificateSummary(
+                        status=summary.status,
+                        certified=False,
+                        numerical_conflict=summary.numerical_conflict,
+                        lower_bound=_valid_summary_lower_bound(summary),
+                        shifted_support=0.0,
+                        corrected_support=0.0,
+                        control_minimum=0.0,
+                        support_tolerance=0.0,
+                        roundoff_bound=0.0,
+                        adjoint_residual=0.0,
+                        bound_domain_violation=0.0,
+                        ray_shape=_probe_row_shape(row_source),
+                        ray_entries=(),
+                    )
+        if any(summary is None for summary in output):
+            raise RuntimeError("mixed certificate solve did not fill every lane")
+        return (
+            tuple(summary for summary in output if summary is not None),
+            tuple(row_refs) if row_refs is not None else None,
         )
 
     def _solve_certificate_pages(
@@ -1670,31 +1945,46 @@ class _ProbeRuntime:
                 for _, solved, bounds in pending
             )
         )
-        certified_ray_keys: list[tuple[int, int]] = []
+        certified_ray_keys: list[tuple[tuple[int, int], ...]] = []
         certified_ray_devices = []
         converted_metadata = []
+        gather_started = time.perf_counter()
         for page_index, ((actual, solved, _), metadata) in enumerate(
             zip(pending, metadata_pages)
         ):
             converted = tuple(np.asarray(value) for value in metadata)
             converted_metadata.append(converted)
             certified = converted[1]
-            for lane_index in range(actual):
-                if bool(certified[lane_index]):
-                    certified_ray_keys.append((page_index, lane_index))
-                    certified_ray_devices.append(
-                        solved.certificate.ray[lane_index]
-                    )
+            lane_indices = np.flatnonzero(
+                np.asarray(certified[:actual], dtype=bool)
+            )
+            if not lane_indices.size:
+                continue
+            device_indices = jnp.asarray(lane_indices, dtype=jnp.int32)
+            certified_ray_keys.append(
+                tuple((page_index, int(index)) for index in lane_indices)
+            )
+            certified_ray_devices.append(
+                jnp.take(solved.certificate.ray, device_indices, axis=0)
+            )
+        if certified_ray_devices:
+            _block_until_ready_tree(tuple(certified_ray_devices))
+            self._record_seconds(
+                "probe_device_seconds",
+                time.perf_counter() - gather_started,
+            )
+            certified_ray_values = self._device_get_probe(
+                tuple(certified_ray_devices)
+            )
+        else:
+            certified_ray_values = ()
         ray_entries = {
             key: _sparse_ray_array(ray)
-            for key, ray in zip(
+            for page_keys, page_rays in zip(
                 certified_ray_keys,
-                (
-                    self._device_get_probe(tuple(certified_ray_devices))
-                    if certified_ray_devices
-                    else ()
-                ),
+                certified_ray_values,
             )
+            for key, ray in zip(page_keys, page_rays)
         }
 
         for page_index, ((actual, solved, _), metadata) in enumerate(
