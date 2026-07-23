@@ -512,6 +512,73 @@ MPC/SCP use; it is not a single-shot speedup claim. Exact timings, search
 signature, configuration hash, and raw JSON hashes are in
 `exact_gpu_stl_prepared_session_results_2026-07-23.csv`.
 
+### Proof trace and adaptive exact partitions
+
+Revision `823c4d5` adds an opt-in proof trace distinct from the existing anytime
+trace. The anytime trace answers when the incumbent and global bound changed.
+The proof trace answers why: for every expanded branch it records the inherited,
+QP, and disjunctive lower bounds, QP status, unresolved group counts, selected
+group and partition strategy, verified child-bound distribution, and pruning
+count. Each wave also records the global-bound source, deferred backlog,
+per-wave strong-probe/prune counts, and the active partition strategy. The
+benchmark worker exposes this data through `--record-proof-trace`; the default
+solver does not construct trace-only arrays or statistics.
+
+The first `weaving_patrol, T=64` trace separated iteration backpressure from a
+weak search partition:
+
+- all 64 node probes and all 540 strong-option probes reached `MAX_ITER`, but
+  every lane retained an FP64-verified lower bound;
+- no node was numerically parked and no FP64 recovery was required;
+- increasing the global probe limit from 80 to 320 more than doubled probe time
+  while changing the gap from 56.85% to only 56.45%;
+- all 17 wave lower bounds came from `BranchBundle` entries; categorical branch
+  sizes were 8, 9, or 18, and the deferred backlog reached 477.
+
+The resulting algorithm is an exact adaptive partition, not an iteration-limit
+or scene-specific patch. It begins with the existing complete categorical
+partition. After at least two waves it compacts only when all three measured
+conditions hold:
+
+1. deferred children exceed the smaller of the remaining node budget and two
+   full frontier waves;
+2. the cumulative verified strong-prune rate is at most 1%;
+3. the current wave's categorical option probes fit within one configured GPU
+   batch per active node.
+
+At a switch, every not-yet-admitted categorical bundle is replaced by two
+disjoint option-mask unions. Their union is exactly the original remaining
+partition, and each composite child inherits the minimum verified lower bound
+of its member alternatives. No literal, branch, or feasible integer assignment
+is removed. Future branches use balanced binary partitions. The explicit
+`categorical`, `balanced`, `guided`, and `hybrid` strategies remain available
+for ablation; `adaptive` is the default.
+
+Clean revision `823c4d5` produced the following CUDA prepared-session results
+with the same 64-node budget, 16-lane device batch, and 80 probe iterations:
+
+| scene | horizon | strategy | repeats | upper bound | lower bound | gap | wall median (s) | switches |
+|---|---:|---|---:|---:|---:|---:|---:|---:|
+| `weaving_patrol` | 64 | categorical | 3 | 26.3936 | 11.3900 | 56.85% | 4.873 | 0 |
+| `weaving_patrol` | 64 | adaptive | 3 | 26.3936 | 16.9445 | **35.80%** | **4.440** | 1 |
+| `multi_task_merge` | 48 | categorical | 1 | 14.1497 | 11.3286 | 19.94% | 5.246 | 0 |
+| `multi_task_merge` | 48 | adaptive | 1 | 14.1497 | 11.3286 | **19.94%** | 5.490 | 0 |
+| `moving_until` | 48 | categorical | 1 | 14.1554 | 10.6265 | 24.93% | 6.040 | 0 |
+| `moving_until` | 48 | adaptive | 1 | 14.1554 | 10.6265 | **24.93%** | 6.406 | 0 |
+
+On the target case the gap decreases by 21.04 percentage points, or 37.0%
+relative, while the wall median decreases by 8.9%. The adaptive switch is
+deterministic in all three repeats, compacts five open bundles, and reduces the
+maximum deferred representation from 477 entries to 69. The two regression
+scenes retain bit-identical upper bounds, lower bounds, gaps, node counts, and
+search counters because their productive strong pruning prevents a switch.
+Their one-repeat wall values are recorded only for completeness, not as speed
+claims. The full configuration hashes and raw JSON hashes are in
+`exact_gpu_stl_adaptive_partition_results_2026-07-23.csv`.
+
+The target still stops at `NODE_LIMIT`; a 35.80% gap is materially better proof
+progress, not a claim of global closure.
+
 ## Core Project Gaps
 
 The implementation is now a credible exact GPU-solver prototype with a positive
@@ -522,11 +589,11 @@ end-to-end result. Remaining core engineering work is:
    the STL task, including predicted obstacle centers and temporal windows, as
    fixed. A changed task intentionally triggers full preparation rather than
    risking stale logic rows.
-2. Improve proof progress, not only node throughput. The difficult `T=48` and
-   `T=64` runs find continuously valid incumbents immediately but stop at 64
-   nodes with large gaps. Stronger exact domain propagation, conflict reuse
-   inside one solve, and better lower bounds are needed before these stress
-   scenes can routinely close to a small optimality gap.
+2. Continue improving proof progress beyond adaptive partition compaction. The
+   difficult `T=64` run now reduces its 64-node gap from 56.85% to 35.80%, but
+   still does not approach global closure. Stronger exact domain propagation,
+   conflict reuse inside one solve, and joint lookahead are still needed before
+   these stress scenes can routinely close to a small optimality gap.
 3. Exercise numerical backpressure on genuinely difficult cohorts. The current
    speedup runs have no parked nodes or FP64 recovery, so adaptive admission is
    exact but not yet performance-validated. Wider or tighter scenes should show
