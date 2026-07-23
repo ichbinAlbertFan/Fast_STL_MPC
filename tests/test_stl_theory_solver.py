@@ -53,12 +53,15 @@ from primal_dual_ilqr.stl_theory_solver import (
     _next_child_admission_budget,
     _ordered_deferred_branches,
     _cached_route_screen_kernel,
+    _compact_branch_bundle,
+    _compact_frontier_branch_bundles,
     _complete_satisfied_state,
     _farkas_core_nogood,
     _gap_closed,
     _is_unverified_numerical,
     _propagate_nogoods,
     _strong_branch_choice,
+    _should_compact_categorical_frontier,
     _valid_lower_bound,
     prepare_event_stl_miqp,
     solve_event_stl_miqp,
@@ -365,6 +368,7 @@ def test_prepared_problem_repeated_solves_do_not_share_search_state():
         "relaxation_completion_polish_attempts",
         "relaxation_completion_max_unresolved_events",
         "leaf_polish_iterations",
+        "proof_trace_max_points",
     ),
 )
 def test_solver_config_rejects_noninteger_capacity_controls(field):
@@ -379,6 +383,7 @@ def test_solver_config_rejects_noninteger_capacity_controls(field):
         "deterministic_bound_ordering",
         "prepared_node_rows",
         "record_anytime_trace",
+        "record_proof_trace",
         "mixed_precision_probes",
         "mixed_precision_polish",
         "accept_validated_max_iter_primals",
@@ -436,6 +441,27 @@ def test_anytime_trace_capacity_is_bounded_and_requires_endpoint_slots():
         replace(config, anytime_trace_max_points=3)
     with pytest.raises(TypeError, match="must be integers"):
         replace(config, anytime_trace_max_points=4.5)
+
+
+def test_proof_trace_is_disabled_by_default_and_has_a_bounded_capacity():
+    config = TheorySolverConfig()
+
+    assert config.record_proof_trace is False
+    assert config.proof_trace_max_points == 8192
+    with pytest.raises(ValueError, match="proof_trace_max_points"):
+        replace(config, proof_trace_max_points=0)
+    with pytest.raises(TypeError, match="must be integers"):
+        replace(config, proof_trace_max_points=4.5)
+
+
+def test_branch_partition_strategy_is_explicitly_validated():
+    config = TheorySolverConfig()
+
+    assert config.branch_partition_strategy == "adaptive"
+    with pytest.raises(TypeError, match="branch_partition_strategy"):
+        replace(config, branch_partition_strategy=1)
+    with pytest.raises(ValueError, match="branch_partition_strategy"):
+        replace(config, branch_partition_strategy="scene-specific")
 
 
 def test_deterministic_bound_ordering_is_disabled_by_default_and_validated():
@@ -569,6 +595,60 @@ def test_branch_bundle_preserves_all_options_and_minimum_safe_bound():
 
     assert [branch.probe.keep_mask for branch in admitted] == [2, 4, 1]
     assert admitted[0].inherited_lower_bound == -2.0
+
+
+def test_branch_bundle_compaction_preserves_partition_and_safe_minimum():
+    state = PartialAssignment((0b11111,))
+    branches = tuple(
+        _DeferredBranch(DomainProbe(0, 1 << option), float(option))
+        for option in (3, 1, 4, 0, 2)
+    )
+    bundle = _BranchBundle(7, 2, state, branches)
+
+    compacted = _compact_branch_bundle(bundle)
+
+    assert len(compacted.branches) == 2
+    assert (
+        compacted.branches[0].probe.keep_mask
+        | compacted.branches[1].probe.keep_mask
+    ) == state.allowed_masks[0]
+    assert (
+        compacted.branches[0].probe.keep_mask
+        & compacted.branches[1].probe.keep_mask
+    ) == 0
+    assert compacted.inherited_lower_bound == bundle.inherited_lower_bound
+
+    frontier = [_frontier_heap_item(bundle, 3, None)]
+    compacted_count, removed = _compact_frontier_branch_bundles(frontier, None)
+    assert compacted_count == 1
+    assert removed == 3
+    assert isinstance(frontier[0][2], _BranchBundle)
+    assert frontier[0][2].inherited_lower_bound == bundle.inherited_lower_bound
+
+
+def test_adaptive_compaction_requires_low_pruning_and_one_device_batch_per_node():
+    common = dict(
+        frontier_waves=2,
+        deferred_children=40,
+        remaining_node_budget=59,
+        wave_capacity=16,
+        strong_probes=44,
+        strong_prunes=0,
+        wave_strong_probes=28,
+        active_nodes=4,
+        device_batch_size=16,
+    )
+
+    assert _should_compact_categorical_frontier(**common)
+    assert not _should_compact_categorical_frontier(
+        **(common | {"strong_prunes": 1})
+    )
+    assert not _should_compact_categorical_frontier(
+        **(common | {"wave_strong_probes": 120})
+    )
+    assert not _should_compact_categorical_frontier(
+        **(common | {"deferred_children": 32})
+    )
 
 
 def test_bound_bucket_changes_only_order_and_preserves_raw_partition_bound():
@@ -2195,7 +2275,11 @@ def test_exact_event_solver_matches_exhaustive_qp_reference():
         if MapsStatus(int(np.asarray(reference.status))) == MapsStatus.QP_CONVERGED:
             reference_objectives.append(float(reference.objective))
 
-    solved = solve_event_stl_miqp(base, task, solver_config())
+    solved = solve_event_stl_miqp(
+        base,
+        task,
+        replace(solver_config(), record_proof_trace=True),
+    )
     assert solved.status in (
         TheorySolveStatus.OPTIMAL,
         TheorySolveStatus.OPTIMAL_TOLERANCE,
@@ -2210,6 +2294,15 @@ def test_exact_event_solver_matches_exhaustive_qp_reference():
     assert solved.relative_gap <= solver_config().objective_tolerance
     assert solved.stats.strong_branch_bound_probes >= 2
     assert solved.stats.strong_branch_groups >= 1
+    assert solved.proof_trace is not None
+    assert solved.proof_trace.truncated is False
+    assert solved.proof_trace.waves
+    assert solved.proof_trace.branches
+    branch_point = solved.proof_trace.branches[0]
+    assert branch_point.branch_group_kind == "event"
+    assert branch_point.branch_option_count == 2
+    assert branch_point.child_bound_min <= branch_point.child_bound_median
+    assert branch_point.child_bound_median <= branch_point.child_bound_max
     timing_total = sum(
         (
             solved.stats.setup_ms,
@@ -2240,6 +2333,62 @@ def test_exact_event_solver_matches_exhaustive_qp_reference():
     )
     assert without_lookahead.lower_bound <= min(reference_objectives) + 2e-5
     assert without_lookahead.stats.strong_branch_groups == 0
+
+    balanced = solve_event_stl_miqp(
+        base,
+        task,
+        replace(solver_config(), branch_partition_strategy="balanced"),
+    )
+    np.testing.assert_allclose(
+        balanced.objective,
+        min(reference_objectives),
+        atol=2e-5,
+        rtol=0.0,
+    )
+    assert balanced.lower_bound <= balanced.objective
+    assert balanced.relative_gap <= solver_config().objective_tolerance
+
+    guided = solve_event_stl_miqp(
+        base,
+        task,
+        replace(solver_config(), branch_partition_strategy="guided"),
+    )
+    np.testing.assert_allclose(
+        guided.objective,
+        min(reference_objectives),
+        atol=2e-5,
+        rtol=0.0,
+    )
+    assert guided.lower_bound <= guided.objective
+    assert guided.relative_gap <= solver_config().objective_tolerance
+
+    hybrid = solve_event_stl_miqp(
+        base,
+        task,
+        replace(solver_config(), branch_partition_strategy="hybrid"),
+    )
+    np.testing.assert_allclose(
+        hybrid.objective,
+        min(reference_objectives),
+        atol=2e-5,
+        rtol=0.0,
+    )
+    assert hybrid.lower_bound <= hybrid.objective
+    assert hybrid.relative_gap <= solver_config().objective_tolerance
+
+    adaptive = solve_event_stl_miqp(
+        base,
+        task,
+        replace(solver_config(), branch_partition_strategy="adaptive"),
+    )
+    np.testing.assert_allclose(
+        adaptive.objective,
+        min(reference_objectives),
+        atol=2e-5,
+        rtol=0.0,
+    )
+    assert adaptive.lower_bound <= adaptive.objective
+    assert adaptive.relative_gap <= solver_config().objective_tolerance
 
     narrow_device = solve_event_stl_miqp(
         base,

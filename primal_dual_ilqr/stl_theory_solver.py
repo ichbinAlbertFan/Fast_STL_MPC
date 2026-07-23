@@ -4,7 +4,7 @@ from contextlib import contextmanager
 from dataclasses import dataclass, field, replace
 from enum import IntEnum
 from functools import lru_cache
-from heapq import heappop, heappush
+from heapq import heapify, heappop, heappush
 import hashlib
 import time
 
@@ -75,6 +75,7 @@ from .stl_theory import (
     TheoryLiteral,
     build_event_domain_model,
     branch_domain,
+    partition_domain,
     preferred_event_completion,
     propagate_domains,
     root_assignment,
@@ -107,6 +108,8 @@ class TheorySolverConfig:
     bound_order_quantum: float = 1e-4
     record_anytime_trace: bool = False
     anytime_trace_max_points: int = 8192
+    record_proof_trace: bool = False
+    proof_trace_max_points: int = 8192
     mixed_precision_probes: bool = False
     mixed_precision_polish: bool = False
     mixed_precision_polish_iterations: int | None = None
@@ -132,6 +135,7 @@ class TheorySolverConfig:
     relaxation_completion_polish_attempts: int = 8
     relaxation_completion_max_unresolved_events: int = 0
     use_violation_branching: bool = True
+    branch_partition_strategy: str = "adaptive"
     leaf_solver_tolerance: float = 1e-7
     leaf_polish_iterations: int = 800
 
@@ -153,6 +157,7 @@ class TheorySolverConfig:
             self.relaxation_completion_max_unresolved_events,
             self.leaf_polish_iterations,
             self.anytime_trace_max_points,
+            self.proof_trace_max_points,
         )
         if any(
             isinstance(value, (bool, np.bool_))
@@ -179,6 +184,8 @@ class TheorySolverConfig:
             raise ValueError("page, node, and iteration limits must be positive")
         if self.anytime_trace_max_points < 4:
             raise ValueError("anytime_trace_max_points must be at least four")
+        if self.proof_trace_max_points <= 0:
+            raise ValueError("proof_trace_max_points must be positive")
         if any(
             value is not None and value <= 0 for value in optional_integer_controls
         ):
@@ -259,6 +266,21 @@ class TheorySolverConfig:
             raise TypeError("deterministic_bound_ordering must be boolean")
         if not isinstance(self.record_anytime_trace, (bool, np.bool_)):
             raise TypeError("record_anytime_trace must be boolean")
+        if not isinstance(self.record_proof_trace, (bool, np.bool_)):
+            raise TypeError("record_proof_trace must be boolean")
+        if not isinstance(self.branch_partition_strategy, str):
+            raise TypeError("branch_partition_strategy must be a string")
+        if self.branch_partition_strategy not in (
+            "categorical",
+            "balanced",
+            "guided",
+            "hybrid",
+            "adaptive",
+        ):
+            raise ValueError(
+                "branch_partition_strategy must be categorical, balanced, "
+                "guided, hybrid, or adaptive"
+            )
         if not isinstance(
             self.accept_validated_max_iter_primals,
             (bool, np.bool_),
@@ -409,6 +431,9 @@ class TheorySolveStats:
     branch_bundles_created: int
     deferred_child_admissions: int
     max_deferred_children: int
+    adaptive_partition_switches: int
+    compacted_branch_bundles: int
+    compacted_deferred_children: int
     admission_budget_increases: int
     admission_budget_decreases: int
     min_child_admission_budget: int
@@ -470,6 +495,66 @@ class TheoryAnytimeTrace:
 
 
 @dataclass(frozen=True)
+class TheoryProofBranchPoint:
+    sequence: int
+    frontier_wave: int
+    node_id: int
+    depth: int
+    unresolved_event_groups: int
+    unresolved_obstacle_groups: int
+    remaining_options: int
+    inherited_lower_bound: float
+    qp_status: MapsStatus
+    qp_lower_bound: float | None
+    partition_lower_bound: float
+    branch_source: str
+    partition_strategy: str
+    primal_dive: bool
+    branch_group: int
+    branch_group_kind: str
+    branch_option_count: int
+    strong_bound_options: int
+    strong_qp_converged: int
+    strong_max_iter: int
+    child_bound_min: float
+    child_bound_median: float
+    child_bound_max: float
+    child_bound_prunes: int
+
+
+@dataclass(frozen=True)
+class TheoryProofWavePoint:
+    frontier_wave: int
+    partition_strategy: str
+    nodes_processed: int
+    frontier_size: int
+    lower_bound: float
+    lower_bound_source: str
+    source_node_id: int | None
+    source_depth: int | None
+    source_remaining_options: int | None
+    source_bundle_children: int
+    node_qp_converged: int
+    node_max_iter: int
+    node_other_status: int
+    node_valid_bounds: int
+    branch_points: int
+    zero_partition_lift_branches: int
+    strong_bound_probes_delta: int
+    strong_bound_prunes_delta: int
+    bound_prunes_delta: int
+    deferred_children: int
+
+
+@dataclass(frozen=True)
+class TheoryProofTrace:
+    branches: tuple[TheoryProofBranchPoint, ...]
+    waves: tuple[TheoryProofWavePoint, ...]
+    truncated: bool
+    max_points: int
+
+
+@dataclass(frozen=True)
 class TheorySolveResult:
     status: TheorySolveStatus
     objective: float
@@ -482,6 +567,7 @@ class TheorySolveResult:
     conflicts: tuple[TheoryConflict, ...]
     stats: TheorySolveStats
     anytime_trace: TheoryAnytimeTrace | None = None
+    proof_trace: TheoryProofTrace | None = None
 
 
 @dataclass(frozen=True)
@@ -501,12 +587,14 @@ class _FrontierNode:
     depth: int
     state: PartialAssignment
     inherited_lower_bound: float
+    primal_dive: bool = False
 
 
 @dataclass(frozen=True)
 class _DeferredBranch:
     probe: DomainProbe
     inherited_lower_bound: float
+    primal_dive: bool = False
 
 
 @dataclass(frozen=True)
@@ -585,10 +673,103 @@ def _ordered_deferred_branches(
             branches,
             key=lambda branch: (
                 _bound_order_key(branch.inherited_lower_bound, quantum),
+                not branch.primal_dive,
                 branch.probe.event_index,
                 branch.probe.keep_mask,
             ),
         )
+    )
+
+
+def _compact_branch_bundle(bundle: _BranchBundle) -> _BranchBundle:
+    if len(bundle.branches) <= 2:
+        return bundle
+    group_indices = {
+        branch.probe.event_index for branch in bundle.branches
+    }
+    if len(group_indices) != 1:
+        raise ValueError("a branch bundle cannot mix logical groups")
+    midpoint = len(bundle.branches) // 2
+    partitions = (bundle.branches[:midpoint], bundle.branches[midpoint:])
+    compacted: list[_DeferredBranch] = []
+    full_mask = 0
+    for branches in partitions:
+        keep_mask = 0
+        for branch in branches:
+            if keep_mask & branch.probe.keep_mask:
+                raise ValueError("branch bundle alternatives must be disjoint")
+            keep_mask |= branch.probe.keep_mask
+        if full_mask & keep_mask:
+            raise ValueError("compacted branch partitions must be disjoint")
+        full_mask |= keep_mask
+        compacted.append(
+            _DeferredBranch(
+                DomainProbe(branches[0].probe.event_index, keep_mask),
+                min(branch.inherited_lower_bound for branch in branches),
+                any(branch.primal_dive for branch in branches),
+            )
+        )
+    return _BranchBundle(
+        bundle.parent_node_id,
+        bundle.child_depth,
+        bundle.state,
+        tuple(compacted),
+    )
+
+
+def _compact_frontier_branch_bundles(
+    frontier: list[_FrontierHeapItem],
+    order_quantum: float | None,
+) -> tuple[int, int]:
+    compacted_bundles = 0
+    removed_children = 0
+    rebuilt: list[_FrontierHeapItem] = []
+    for _, serial, entry in frontier:
+        compacted_entry = (
+            _compact_branch_bundle(entry)
+            if isinstance(entry, _BranchBundle)
+            else entry
+        )
+        if (
+            isinstance(entry, _BranchBundle)
+            and len(compacted_entry.branches) < len(entry.branches)
+        ):
+            compacted_bundles += 1
+            removed_children += len(entry.branches) - len(compacted_entry.branches)
+        rebuilt.append(
+            _frontier_heap_item(compacted_entry, serial, order_quantum)
+        )
+    frontier[:] = rebuilt
+    heapify(frontier)
+    return compacted_bundles, removed_children
+
+
+def _should_compact_categorical_frontier(
+    *,
+    frontier_waves: int,
+    deferred_children: int,
+    remaining_node_budget: int,
+    wave_capacity: int,
+    strong_probes: int,
+    strong_prunes: int,
+    wave_strong_probes: int,
+    active_nodes: int,
+    device_batch_size: int,
+) -> bool:
+    if frontier_waves < 2 or strong_probes <= 0 or active_nodes <= 0:
+        return False
+    backlog_exceeds_budget = deferred_children > min(
+        remaining_node_budget,
+        2 * wave_capacity,
+    )
+    unproductive_pruning = 100 * strong_prunes <= strong_probes
+    one_batch_per_node = (
+        wave_strong_probes <= active_nodes * device_batch_size
+    )
+    return (
+        backlog_exceeds_budget
+        and unproductive_pruning
+        and one_batch_per_node
     )
 
 
@@ -3034,6 +3215,130 @@ class _AnytimeTraceRecorder:
         )
 
 
+def _remaining_discrete_options(state: PartialAssignment) -> int:
+    return sum(max(0, mask.bit_count() - 1) for mask in state.allowed_masks)
+
+
+def _proof_partition_lower_bound_source(
+    frontier: list[_FrontierHeapItem],
+    unresolved: list[float],
+    closed_partition_bounds: list[float],
+    incumbent_objective: float,
+) -> tuple[
+    float,
+    str,
+    int | None,
+    int | None,
+    int | None,
+    int,
+]:
+    candidates: list[
+        tuple[
+            float,
+            str,
+            int | None,
+            int | None,
+            int | None,
+            int,
+        ]
+    ] = []
+    for _, _, entry in frontier:
+        if isinstance(entry, _BranchBundle):
+            minimum_branch = min(
+                entry.branches,
+                key=lambda branch: branch.inherited_lower_bound,
+            )
+            group_index = minimum_branch.probe.event_index
+            child_remaining_options = (
+                _remaining_discrete_options(entry.state)
+                - entry.state.allowed_masks[group_index].bit_count()
+                + minimum_branch.probe.keep_mask.bit_count()
+            )
+            candidates.append(
+                (
+                    float(entry.inherited_lower_bound),
+                    "branch_bundle",
+                    entry.parent_node_id,
+                    entry.child_depth,
+                    child_remaining_options,
+                    len(entry.branches),
+                )
+            )
+        else:
+            candidates.append(
+                (
+                    float(entry.inherited_lower_bound),
+                    "frontier_node",
+                    entry.node_id,
+                    entry.depth,
+                    _remaining_discrete_options(entry.state),
+                    0,
+                )
+            )
+    candidates.extend(
+        (float(bound), "unresolved", None, None, None, 0)
+        for bound in unresolved
+    )
+    candidates.extend(
+        (float(bound), "closed_partition", None, None, None, 0)
+        for bound in closed_partition_bounds
+    )
+    if np.isfinite(incumbent_objective):
+        candidates.append(
+            (
+                float(incumbent_objective),
+                "incumbent",
+                None,
+                None,
+                None,
+                0,
+            )
+        )
+    if not candidates:
+        return np.inf, "empty", None, None, None, 0
+    return min(candidates, key=lambda candidate: candidate[0])
+
+
+class _ProofTraceRecorder:
+    def __init__(self, *, enabled: bool, max_points: int) -> None:
+        self.enabled = enabled
+        self.max_points = max_points
+        self.branches: list[TheoryProofBranchPoint] = []
+        self.waves: list[TheoryProofWavePoint] = []
+        self.truncated = False
+        self.next_sequence = 0
+
+    def record_branch(self, **values) -> None:
+        if not self.enabled:
+            return
+        if len(self.branches) + len(self.waves) >= self.max_points:
+            self.truncated = True
+            return
+        self.branches.append(
+            TheoryProofBranchPoint(sequence=self.next_sequence, **values)
+        )
+        self.next_sequence += 1
+
+    def record_wave(self, **values) -> None:
+        if not self.enabled:
+            return
+        if len(self.branches) + len(self.waves) >= self.max_points:
+            self.truncated = True
+            return
+        self.waves.append(TheoryProofWavePoint(**values))
+        self.next_sequence += 1
+
+    def finish(self) -> TheoryProofTrace | None:
+        if not self.enabled:
+            return None
+        return TheoryProofTrace(
+            branches=tuple(self.branches),
+            waves=tuple(self.waves),
+            truncated=self.truncated,
+            max_points=self.max_points,
+        )
+
+
 _FARKAS_VERIFIER_VERSION = "bounded-box-farkas-fp64-v2"
 
 
@@ -3369,8 +3674,13 @@ def _filter_literal_domains(
     counters: dict[str, int],
     conflicts: list[TheoryConflict],
     nogoods: list[tuple[tuple[int, int], ...]],
-) -> tuple[set[tuple[int, int]], dict[tuple[int, int, int], float]]:
+) -> tuple[
+    set[tuple[int, int]],
+    dict[tuple[int, int, int], float],
+    dict[tuple[int, int, int], MapsStatus],
+]:
     option_lower_bounds: dict[tuple[int, int, int], float] = {}
+    option_statuses: dict[tuple[int, int, int], MapsStatus] = {}
     probed_groups: set[tuple[int, int]] = set()
     for _ in range(config.literal_probe_rounds):
         removed_any = False
@@ -3410,13 +3720,15 @@ def _filter_literal_domains(
                 summaries,
                 row_sources,
             ):
+                key = (
+                    record.parent_node_id,
+                    record.event_index,
+                    record.option_index,
+                )
+                if config.record_proof_trace:
+                    option_statuses[key] = summary.status
                 summary_bound = _valid_summary_lower_bound(summary)
                 if summary_bound is not None:
-                    key = (
-                        record.parent_node_id,
-                        record.event_index,
-                        record.option_index,
-                    )
                     # Later literal rounds only shrink this child domain.
                     option_lower_bounds[key] = max(
                         option_lower_bounds.get(key, -np.inf),
@@ -3555,12 +3867,13 @@ def _filter_literal_domains(
                     node.depth,
                     propagation.state,
                     node.inherited_lower_bound,
+                    node.primal_dive,
                 )
         if not removed_any:
             break
 
     counters["strong_branch_groups"] += len(probed_groups)
-    return probed_groups, option_lower_bounds
+    return probed_groups, option_lower_bounds, option_statuses
 
 
 def _strong_branch_choice(
@@ -3610,6 +3923,62 @@ def _strong_branch_choice(
     if strongest_parent_bound <= parent_lower_bound:
         return None, strongest_parent_bound
     return -best[3], strongest_parent_bound
+
+
+def _partition_probe_lower_bound(
+    node: _FrontierNode,
+    probe: DomainProbe,
+    parent_lower_bound: float,
+    option_lower_bounds: dict[tuple[int, int, int], float],
+) -> float:
+    option_bounds = tuple(
+        option_lower_bounds.get(
+            (node.node_id, probe.event_index, option_index),
+            parent_lower_bound,
+        )
+        for option_index in range(
+            node.state.allowed_masks[probe.event_index].bit_length()
+        )
+        if probe.keep_mask & (1 << option_index)
+    )
+    if not option_bounds:
+        raise ValueError("branch partition contains no active option")
+    return max(parent_lower_bound, min(option_bounds))
+
+
+def _guided_partition_domain(
+    node: _FrontierNode,
+    group_index: int,
+    parent_lower_bound: float,
+    option_lower_bounds: dict[tuple[int, int, int], float],
+    order_quantum: float | None,
+) -> tuple[DomainProbe, DomainProbe]:
+    mask = node.state.allowed_masks[group_index]
+    option_indices = tuple(
+        option_index
+        for option_index in range(mask.bit_length())
+        if mask & (1 << option_index)
+    )
+    if len(option_indices) < 2:
+        raise ValueError("guided partition requires an unresolved group")
+    preferred = min(
+        option_indices,
+        key=lambda option_index: (
+            _bound_order_key(
+                option_lower_bounds.get(
+                    (node.node_id, group_index, option_index),
+                    parent_lower_bound,
+                ),
+                order_quantum,
+            ),
+            option_index,
+        ),
+    )
+    singleton = 1 << preferred
+    return (
+        DomainProbe(group_index, singleton),
+        DomainProbe(group_index, mask ^ singleton),
+    )
 
 
 def _validate_leaf_candidate(
@@ -4136,6 +4505,10 @@ def _solve_event_stl_miqp_impl(
         started=started,
         objective_offset=config.objective_offset,
     )
+    proof_recorder = _ProofTraceRecorder(
+        enabled=config.record_proof_trace,
+        max_points=config.proof_trace_max_points,
+    )
     _validate_exact_base(base)
     counters = {
         "nodes_created": 1,
@@ -4200,6 +4573,9 @@ def _solve_event_stl_miqp_impl(
         "branch_bundles_created": 0,
         "deferred_child_admissions": 0,
         "max_deferred_children": 0,
+        "adaptive_partition_switches": 0,
+        "compacted_branch_bundles": 0,
+        "compacted_deferred_children": 0,
         "admission_budget_increases": 0,
         "admission_budget_decreases": 0,
         "min_child_admission_budget": min(
@@ -4271,6 +4647,7 @@ def _solve_event_stl_miqp_impl(
         counters["anytime_trace_truncated"] = bool(
             anytime_trace is not None and anytime_trace.truncated
         )
+        proof_trace = proof_recorder.finish()
         stats = TheorySolveStats(
             **counters,
             unresolved_leaves=0,
@@ -4289,6 +4666,7 @@ def _solve_event_stl_miqp_impl(
             (),
             stats,
             anytime_trace,
+            proof_trace,
         )
 
     basis = (
@@ -4316,9 +4694,20 @@ def _solve_event_stl_miqp_impl(
         templates=runtime_templates,
     )
     order_quantum = config.effective_bound_order_quantum
+    active_partition_strategy = (
+        "categorical"
+        if config.branch_partition_strategy == "adaptive"
+        else config.branch_partition_strategy
+    )
     frontier: list[_FrontierHeapItem] = []
     serial = 0
-    root_node = _FrontierNode(0, 0, root.state, -np.inf)
+    root_node = _FrontierNode(
+        0,
+        0,
+        root.state,
+        -np.inf,
+        config.branch_partition_strategy == "hybrid",
+    )
     heappush(frontier, _frontier_heap_item(root_node, serial, order_quantum))
     next_node_id = 1
     deferred_children_open = 0
@@ -4621,6 +5010,9 @@ def _solve_event_stl_miqp_impl(
             )
         parked_before_wave = counters["numerical_nodes_parked"]
         recoveries_before_wave = counters["fp64_probe_recoveries"]
+        strong_probes_before_wave = counters["strong_branch_bound_probes"]
+        strong_prunes_before_wave = counters["strong_branch_bound_prunes"]
+        bound_prunes_before_wave = counters["bound_prunes"]
         counters["frontier_waves"] += 1
         counters["max_frontier_size"] = max(
             counters["max_frontier_size"],
@@ -4697,6 +5089,7 @@ def _solve_event_stl_miqp_impl(
                 entry.child_depth,
                 propagation.state,
                 branch.inherited_lower_bound,
+                branch.primal_dive,
             )
             next_node_id += 1
             counters["nodes_created"] += 1
@@ -4724,9 +5117,14 @@ def _solve_event_stl_miqp_impl(
                     node.depth,
                     propagation.state,
                     node.inherited_lower_bound,
+                    node.primal_dive,
                 )
 
-        probed_groups, strong_option_bounds = _filter_literal_domains(
+        (
+            probed_groups,
+            strong_option_bounds,
+            strong_option_statuses,
+        ) = _filter_literal_domains(
             task,
             model,
             basis,
@@ -4803,6 +5201,26 @@ def _solve_event_stl_miqp_impl(
         else:
             evaluations = runtime.solve(legacy_rows, need_full)
             probe_row_sources = legacy_rows
+        wave_partition_lifts: list[float] = []
+        wave_branch_points = 0
+        if config.record_proof_trace:
+            wave_node_qp_converged = sum(
+                evaluation.status == MapsStatus.QP_CONVERGED
+                for evaluation in evaluations
+            )
+            wave_node_max_iter = sum(
+                evaluation.status == MapsStatus.MAX_ITER
+                for evaluation in evaluations
+            )
+            wave_node_other_status = (
+                len(evaluations)
+                - wave_node_qp_converged
+                - wave_node_max_iter
+            )
+            wave_node_valid_bounds = sum(
+                _valid_lower_bound(evaluation) is not None
+                for evaluation in evaluations
+            )
 
         completion_inspections: dict[
             int,
@@ -4945,6 +5363,7 @@ def _solve_event_stl_miqp_impl(
             node_lower_bound = node.inherited_lower_bound
             if numerical_bound is not None:
                 node_lower_bound = max(node_lower_bound, numerical_bound)
+            qp_relaxation_lower_bound = node_lower_bound
             branch_group, node_lower_bound = _strong_branch_choice(
                 model,
                 node,
@@ -4952,6 +5371,9 @@ def _solve_event_stl_miqp_impl(
                 probed_groups,
                 strong_option_bounds,
                 order_quantum,
+            )
+            branch_source = (
+                "strong_bound" if branch_group is not None else "default"
             )
             if (
                 np.isfinite(incumbent_objective)
@@ -5067,6 +5489,7 @@ def _solve_event_stl_miqp_impl(
                     and violation_group is not None
                 ):
                     branch_group = violation_group
+                    branch_source = "violation"
                     counters["violation_branch_choices"] += 1
                 if relaxation_candidate is not None:
                     with timings.validation():
@@ -5335,20 +5758,65 @@ def _solve_event_stl_miqp_impl(
                 unresolved.append(node_lower_bound)
                 continue
 
-            deferred_branches: list[_DeferredBranch] = []
-            for branch_probe in branch_domain(
-                model,
-                node.state,
-                branch_group,
-            ):
-                option_index = branch_probe.keep_mask.bit_length() - 1
-                child_lower_bound = max(
-                    node_lower_bound,
-                    strong_option_bounds.get(
-                        (node.node_id, branch_probe.event_index, option_index),
-                        node_lower_bound,
-                    ),
+            if branch_group is None:
+                resolved_branch_group = branch_domain(
+                    model,
+                    node.state,
+                )[0].event_index
+            else:
+                resolved_branch_group = branch_group
+            guided_primal_dive = (
+                active_partition_strategy == "hybrid"
+                and node.primal_dive
+                and resolved_branch_group < model.event_group_count
+            )
+            if (
+                active_partition_strategy == "balanced"
+                or (
+                    active_partition_strategy == "hybrid"
+                    and not guided_primal_dive
                 )
+            ):
+                actual_partition_strategy = "balanced"
+                branch_probes = partition_domain(
+                    model,
+                    node.state,
+                    resolved_branch_group,
+                )
+            elif (
+                active_partition_strategy == "guided"
+                or guided_primal_dive
+            ):
+                actual_partition_strategy = "guided"
+                branch_probes = _guided_partition_domain(
+                    node,
+                    resolved_branch_group,
+                    node_lower_bound,
+                    strong_option_bounds,
+                    order_quantum,
+                )
+            else:
+                actual_partition_strategy = "categorical"
+                branch_probes = branch_domain(
+                    model,
+                    node.state,
+                    resolved_branch_group,
+                )
+            resolved_branch_group = branch_probes[0].event_index
+            child_bounds: list[float] | None = (
+                [] if config.record_proof_trace else None
+            )
+            child_bound_prunes = 0
+            deferred_branches: list[_DeferredBranch] = []
+            for branch_probe in branch_probes:
+                child_lower_bound = _partition_probe_lower_bound(
+                    node,
+                    branch_probe,
+                    node_lower_bound,
+                    strong_option_bounds,
+                )
+                if child_bounds is not None:
+                    child_bounds.append(child_lower_bound)
                 if (
                     np.isfinite(incumbent_objective)
                     and child_lower_bound
@@ -5361,10 +5829,102 @@ def _solve_event_stl_miqp_impl(
                 ):
                     counters["bound_prunes"] += 1
                     counters["strong_branch_bound_prunes"] += 1
+                    if config.record_proof_trace:
+                        child_bound_prunes += 1
                     closed_partition_bounds.append(child_lower_bound)
                     continue
                 deferred_branches.append(
-                    _DeferredBranch(branch_probe, child_lower_bound)
+                    _DeferredBranch(
+                        branch_probe,
+                        child_lower_bound,
+                        (
+                            guided_primal_dive
+                            and branch_probe.keep_mask
+                            == branch_probes[0].keep_mask
+                        ),
+                    )
+                )
+
+            if config.record_proof_trace:
+                assert child_bounds is not None
+                child_bound_array = np.asarray(child_bounds, dtype=np.float64)
+                selected_option_indices = tuple(
+                    option_index
+                    for option_index in range(
+                        node.state.allowed_masks[
+                            resolved_branch_group
+                        ].bit_length()
+                    )
+                    if node.state.allowed_masks[resolved_branch_group]
+                    & (1 << option_index)
+                )
+                selected_statuses = tuple(
+                    strong_option_statuses.get(
+                        (node.node_id, resolved_branch_group, option_index)
+                    )
+                    for option_index in selected_option_indices
+                )
+                partition_lift = float(
+                    np.min(child_bound_array) - qp_relaxation_lower_bound
+                )
+                wave_partition_lifts.append(partition_lift)
+                wave_branch_points += 1
+                proof_recorder.record_branch(
+                    frontier_wave=counters["frontier_waves"],
+                    node_id=node.node_id,
+                    depth=node.depth,
+                    unresolved_event_groups=sum(
+                        mask.bit_count() > 1
+                        for mask in node.state.allowed_masks[
+                            :model.event_group_count
+                        ]
+                    ),
+                    unresolved_obstacle_groups=sum(
+                        mask.bit_count() > 1
+                        for mask in node.state.allowed_masks[
+                            model.event_group_count:
+                        ]
+                    ),
+                    remaining_options=_remaining_discrete_options(node.state),
+                    inherited_lower_bound=float(node.inherited_lower_bound),
+                    qp_status=evaluation.status,
+                    qp_lower_bound=(
+                        None
+                        if numerical_bound is None
+                        else float(numerical_bound)
+                    ),
+                    partition_lower_bound=float(node_lower_bound),
+                    branch_source=branch_source,
+                    partition_strategy=actual_partition_strategy,
+                    primal_dive=node.primal_dive,
+                    branch_group=resolved_branch_group,
+                    branch_group_kind=(
+                        "event"
+                        if resolved_branch_group < model.event_group_count
+                        else "obstacle"
+                    ),
+                    branch_option_count=len(branch_probes),
+                    strong_bound_options=sum(
+                        (
+                            node.node_id,
+                            resolved_branch_group,
+                            option_index,
+                        )
+                        in strong_option_bounds
+                        for option_index in selected_option_indices
+                    ),
+                    strong_qp_converged=sum(
+                        status == MapsStatus.QP_CONVERGED
+                        for status in selected_statuses
+                    ),
+                    strong_max_iter=sum(
+                        status == MapsStatus.MAX_ITER
+                        for status in selected_statuses
+                    ),
+                    child_bound_min=float(np.min(child_bound_array)),
+                    child_bound_median=float(np.median(child_bound_array)),
+                    child_bound_max=float(np.max(child_bound_array)),
+                    child_bound_prunes=child_bound_prunes,
                 )
 
             if deferred_branches:
@@ -5389,6 +5949,39 @@ def _solve_event_stl_miqp_impl(
                     frontier,
                     _frontier_heap_item(bundle, serial, order_quantum),
                 )
+
+        if (
+            config.branch_partition_strategy == "adaptive"
+            and active_partition_strategy == "categorical"
+            and counters["frontier_waves"] >= 2
+        ):
+            strong_probes = counters["strong_branch_bound_probes"]
+            strong_prunes = counters["strong_branch_bound_prunes"]
+            wave_strong_probes = strong_probes - strong_probes_before_wave
+            remaining_node_budget = config.max_nodes - counters["nodes_processed"]
+            if _should_compact_categorical_frontier(
+                frontier_waves=counters["frontier_waves"],
+                deferred_children=deferred_children_open,
+                remaining_node_budget=remaining_node_budget,
+                wave_capacity=wave_capacity,
+                strong_probes=strong_probes,
+                strong_prunes=strong_prunes,
+                wave_strong_probes=wave_strong_probes,
+                active_nodes=len(active_nodes),
+                device_batch_size=config.effective_device_batch_size,
+            ):
+                compacted_bundles, removed_children = (
+                    _compact_frontier_branch_bundles(
+                        frontier,
+                        order_quantum,
+                    )
+                )
+                if compacted_bundles:
+                    active_partition_strategy = "balanced"
+                    deferred_children_open -= removed_children
+                    counters["adaptive_partition_switches"] += 1
+                    counters["compacted_branch_bundles"] += compacted_bundles
+                    counters["compacted_deferred_children"] += removed_children
 
         if (
             config.adaptive_child_admission
@@ -5450,6 +6043,52 @@ def _solve_event_stl_miqp_impl(
                 fp64_recovery_total=counters["fp64_probe_recoveries"],
                 unresolved_count=len(unresolved),
                 closed_count=len(closed_partition_bounds),
+            )
+        if config.record_proof_trace:
+            (
+                proof_lower_bound,
+                lower_bound_source,
+                source_node_id,
+                source_depth,
+                source_remaining_options,
+                source_bundle_children,
+            ) = _proof_partition_lower_bound_source(
+                frontier,
+                unresolved,
+                closed_partition_bounds,
+                incumbent_objective,
+            )
+            proof_recorder.record_wave(
+                frontier_wave=counters["frontier_waves"],
+                partition_strategy=active_partition_strategy,
+                nodes_processed=counters["nodes_processed"],
+                frontier_size=len(frontier),
+                lower_bound=proof_lower_bound,
+                lower_bound_source=lower_bound_source,
+                source_node_id=source_node_id,
+                source_depth=source_depth,
+                source_remaining_options=source_remaining_options,
+                source_bundle_children=source_bundle_children,
+                node_qp_converged=wave_node_qp_converged,
+                node_max_iter=wave_node_max_iter,
+                node_other_status=wave_node_other_status,
+                node_valid_bounds=wave_node_valid_bounds,
+                branch_points=wave_branch_points,
+                zero_partition_lift_branches=sum(
+                    abs(lift) <= 1e-9 for lift in wave_partition_lifts
+                ),
+                strong_bound_probes_delta=(
+                    counters["strong_branch_bound_probes"]
+                    - strong_probes_before_wave
+                ),
+                strong_bound_prunes_delta=(
+                    counters["strong_branch_bound_prunes"]
+                    - strong_prunes_before_wave
+                ),
+                bound_prunes_delta=(
+                    counters["bound_prunes"] - bound_prunes_before_wave
+                ),
+                deferred_children=deferred_children_open,
             )
 
     allowance = (
@@ -5533,6 +6172,7 @@ def _solve_event_stl_miqp_impl(
         closed_count=len(closed_partition_bounds),
     )
     anytime_trace = trace_recorder.finish()
+    proof_trace = proof_recorder.finish()
     counters["anytime_trace_points"] = (
         0 if anytime_trace is None else len(anytime_trace.points)
     )
@@ -5558,4 +6198,5 @@ def _solve_event_stl_miqp_impl(
         conflicts=tuple(conflicts),
         stats=stats,
         anytime_trace=anytime_trace,
+        proof_trace=proof_trace,
     )

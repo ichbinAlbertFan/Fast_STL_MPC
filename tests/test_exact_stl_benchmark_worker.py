@@ -201,11 +201,19 @@ def test_worker_parses_opt_in_anytime_trace(tmp_path):
             "--record-anytime-trace",
             "--anytime-trace-max-points",
             "64",
+            "--record-proof-trace",
+            "--proof-trace-max-points",
+            "96",
+            "--branch-partition-strategy",
+            "guided",
         )
     )
 
     assert args.record_anytime_trace is True
     assert args.anytime_trace_max_points == 64
+    assert args.record_proof_trace is True
+    assert args.proof_trace_max_points == 96
+    assert args.branch_partition_strategy == "guided"
     assert args.reuse_prepared_problem is False
     with pytest.raises(SystemExit):
         parse_args(
@@ -234,3 +242,4 @@ def test_worker_parses_opt_in_prepared_problem_reuse(tmp_path):
     )
 
     assert args.reuse_prepared_problem is True
+    assert args.branch_partition_strategy == "adaptive"

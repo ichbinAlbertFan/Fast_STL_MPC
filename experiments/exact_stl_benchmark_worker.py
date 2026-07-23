@@ -27,6 +27,7 @@ RECORD_SCHEMA_VERSION = "exact-stl-benchmark-record-v1"
 WORKER_OUTPUT_SCHEMA_VERSION = "exact-stl-benchmark-worker-v1"
 SUPPORTED_BACKENDS = ("cpu", "cuda")
 ANYTIME_TRACE_SCHEMA_VERSION = "exact-stl-anytime-trace-v1"
+PROOF_TRACE_SCHEMA_VERSION = "exact-stl-proof-trace-v1"
 
 
 class BackendMismatch(RuntimeError):
@@ -300,6 +301,8 @@ def _build_problem(args: argparse.Namespace, runtime: RuntimeModules):
         bound_order_quantum=args.bound_order_quantum,
         record_anytime_trace=args.record_anytime_trace,
         anytime_trace_max_points=args.anytime_trace_max_points,
+        record_proof_trace=args.record_proof_trace,
+        proof_trace_max_points=args.proof_trace_max_points,
         mixed_precision_probes=args.mixed_precision_probes,
         mixed_precision_polish=args.mixed_precision_polish,
         mixed_precision_polish_iterations=(
@@ -324,6 +327,7 @@ def _build_problem(args: argparse.Namespace, runtime: RuntimeModules):
             args.completion_max_unresolved_events
         ),
         use_violation_branching=args.violation_branching,
+        branch_partition_strategy=args.branch_partition_strategy,
         leaf_polish_iterations=args.leaf_polish_iterations,
         require_continuous_obstacle_validation=not args.sampled_only,
     )
@@ -425,6 +429,45 @@ def _anytime_trace_record(trace: Any, objective_offset: float) -> dict[str, Any]
     }
 
 
+def _proof_trace_record(trace: Any, objective_offset: float) -> dict[str, Any] | None:
+    if trace is None:
+        return None
+    branches = []
+    for point in trace.branches:
+        record = asdict(point)
+        record["qp_status"] = point.qp_status.name
+        for name in (
+            "inherited_lower_bound",
+            "qp_lower_bound",
+            "partition_lower_bound",
+            "child_bound_min",
+            "child_bound_median",
+            "child_bound_max",
+        ):
+            value = record[name]
+            record[f"full_{name}"] = (
+                None if value is None else float(value) + objective_offset
+            )
+        branches.append(record)
+    waves = []
+    for point in trace.waves:
+        record = asdict(point)
+        record["full_lower_bound"] = (
+            float(point.lower_bound) + objective_offset
+        )
+        waves.append(record)
+    return {
+        "schema_version": PROOF_TRACE_SCHEMA_VERSION,
+        "objective_offset": float(objective_offset),
+        "truncated": bool(trace.truncated),
+        "max_points": int(trace.max_points),
+        "branch_point_count": len(branches),
+        "wave_point_count": len(waves),
+        "branches": branches,
+        "waves": waves,
+    }
+
+
 def _result_record(
     *,
     args: argparse.Namespace,
@@ -497,6 +540,10 @@ def _result_record(
         "stats": asdict(result.stats),
         "anytime_trace": _anytime_trace_record(
             getattr(result, "anytime_trace", None),
+            objective_offset,
+        ),
+        "proof_trace": _proof_trace_record(
+            getattr(result, "proof_trace", None),
             objective_offset,
         ),
         "validation": validation,
@@ -652,6 +699,12 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
     )
     parser.add_argument("--anytime-trace-max-points", type=int, default=8192)
     parser.add_argument(
+        "--record-proof-trace",
+        action=argparse.BooleanOptionalAction,
+        default=False,
+    )
+    parser.add_argument("--proof-trace-max-points", type=int, default=8192)
+    parser.add_argument(
         "--mixed-precision-probes",
         action=argparse.BooleanOptionalAction,
         default=False,
@@ -688,6 +741,11 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
         action=argparse.BooleanOptionalAction,
         default=True,
     )
+    parser.add_argument(
+        "--branch-partition-strategy",
+        choices=("categorical", "balanced", "guided", "hybrid", "adaptive"),
+        default="adaptive",
+    )
     parser.add_argument("--polish-iterations", type=int, default=900)
     parser.add_argument("--leaf-polish-iterations", type=int, default=900)
     parser.add_argument("--sampled-only", action="store_true")
@@ -701,6 +759,7 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
         args.polish_iterations,
         args.leaf_polish_iterations,
         args.anytime_trace_max_points,
+        args.proof_trace_max_points,
         args.route_primal_rescue_iterations,
     )
     nonnegative = (
