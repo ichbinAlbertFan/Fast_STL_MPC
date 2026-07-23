@@ -39,6 +39,7 @@ from primal_dual_ilqr.stl_event_graph import (
     static_box_obstacle,
 )
 from primal_dual_ilqr.stl_theory_solver import (
+    PreparedTheoryProblem,
     TheorySolveStatus,
     TheorySolverConfig,
     _BranchBundle,
@@ -59,6 +60,7 @@ from primal_dual_ilqr.stl_theory_solver import (
     _propagate_nogoods,
     _strong_branch_choice,
     _valid_lower_bound,
+    prepare_event_stl_miqp,
     solve_event_stl_miqp,
 )
 from primal_dual_ilqr.stl_theory import (
@@ -160,6 +162,188 @@ def solver_config() -> TheorySolverConfig:
         relaxation_completion_attempts=0,
         objective_tolerance=1e-6,
     )
+
+
+def _prepared_session_fixture():
+    task = EventGraphTask(
+        name="prepared-session",
+        horizon=1,
+        state_dim=4,
+        control_dim=2,
+        dt=1.0,
+        events=(),
+    )
+    config = replace(
+        solver_config(),
+        mixed_precision_probes=True,
+        device_batch_size=2,
+        literal_probe_rounds=0,
+        primal_heuristic_attempts=0,
+        primal_heuristic_candidates=0,
+        max_nodes=4,
+    )
+    return make_base(controllable=True), task, config
+
+
+def _assert_prepared_result_parity(actual, expected):
+    assert actual.status == expected.status
+    assert actual.objective == pytest.approx(expected.objective)
+    assert actual.lower_bound == pytest.approx(expected.lower_bound)
+    assert actual.relative_gap == pytest.approx(expected.relative_gap)
+    assert actual.assignments == expected.assignments
+    assert actual.obstacle_assignments == expected.obstacle_assignments
+    assert [item.problem_fingerprint for item in actual.conflicts] == [
+        item.problem_fingerprint for item in expected.conflicts
+    ]
+    timing_fields = {
+        "setup_ms",
+        "search_host_ms",
+        "probe_device_ms",
+        "probe_metadata_transfer_ms",
+        "polish_refinement_ms",
+        "validation_host_ms",
+        "elapsed_ms",
+        "first_valid_incumbent_ms",
+        "first_valid_incumbent_search_ms",
+    }
+    for field_info in fields(actual.stats):
+        if field_info.name not in timing_fields:
+            assert getattr(actual.stats, field_info.name) == getattr(
+                expected.stats,
+                field_info.name,
+            )
+    if actual.trajectory is None or expected.trajectory is None:
+        assert actual.trajectory is expected.trajectory
+    else:
+        for actual_value, expected_value in zip(
+            jax.tree.leaves(actual.trajectory),
+            jax.tree.leaves(expected.trajectory),
+        ):
+            np.testing.assert_allclose(
+                actual_value,
+                expected_value,
+                rtol=1e-6,
+                atol=1e-8,
+            )
+
+
+def test_prepared_problem_matches_fresh_same_base():
+    base, task, config = _prepared_session_fixture()
+    prepared = prepare_event_stl_miqp(base, task, config)
+
+    assert isinstance(prepared, PreparedTheoryProblem)
+    _assert_prepared_result_parity(
+        prepared.solve(base),
+        solve_event_stl_miqp(base, task, config),
+    )
+
+
+def test_prepared_problem_rebinds_q_r_c_and_matches_fresh(monkeypatch):
+    base, task, config = _prepared_session_fixture()
+    prepared = prepare_event_stl_miqp(base, task, config)
+    reused_runtimes = []
+    original_init = _ProbeRuntime.__init__
+
+    def record_runtime(runtime, *args, **kwargs):
+        original_init(runtime, *args, **kwargs)
+        if kwargs.get("templates") is not None:
+            reused_runtimes.append(runtime)
+
+    monkeypatch.setattr(_ProbeRuntime, "__init__", record_runtime)
+    changed = replace(
+        base,
+        q=base.q.at[-1, 0].set(-0.75),
+        r=base.r.at[0, 0].set(0.2),
+        c=base.c.at[0, 0].set(0.15).at[1, 1].set(-0.05),
+    )
+
+    _assert_prepared_result_parity(
+        prepared.solve(changed),
+        solve_event_stl_miqp(changed, task, config),
+    )
+    assert len(reused_runtimes) == 1
+    runtime = reused_runtimes[0]
+    expected_r = jnp.concatenate((changed.r, jnp.zeros_like(changed.r[:1])))
+    for factor in (runtime.factor, runtime.dual_factor):
+        np.testing.assert_array_equal(factor.q, changed.q)
+        np.testing.assert_array_equal(factor.r, expected_r)
+        np.testing.assert_array_equal(factor.c, changed.c)
+    assert runtime.candidate_factor is not None
+    np.testing.assert_array_equal(
+        runtime.candidate_factor.q,
+        changed.q.astype(jnp.float32),
+    )
+    np.testing.assert_array_equal(
+        runtime.candidate_factor.r,
+        expected_r.astype(jnp.float32),
+    )
+    np.testing.assert_array_equal(
+        runtime.candidate_factor.c,
+        changed.c.astype(jnp.float32),
+    )
+
+
+def test_prepared_problem_rebuilds_root_filtering_for_changed_initial_state():
+    base, _, config = _prepared_session_fixture()
+    outside_base = replace(base, c=base.c.at[0, 0].set(1.0))
+    task = EventGraphTask(
+        name="prepared-root-filtering",
+        horizon=1,
+        state_dim=4,
+        control_dim=2,
+        dt=1.0,
+        events=(),
+        obstacles=(
+            static_box_obstacle(
+                "initial-box",
+                (0.0, 0.0),
+                (0.25, 0.25),
+                horizon=1,
+                margin=0.0,
+            ),
+        ),
+    )
+    prepared = prepare_event_stl_miqp(outside_base, task, config)
+    changed = replace(outside_base, c=outside_base.c.at[0, 0].set(0.0))
+
+    reused = prepared.solve(changed)
+    fresh = solve_event_stl_miqp(changed, task, config)
+    _assert_prepared_result_parity(reused, fresh)
+    assert reused.status == TheorySolveStatus.INFEASIBLE
+    assert reused.stats.logical_conflicts == 1
+    assert reused.stats.nodes_processed == 0
+
+
+@pytest.mark.parametrize("name", ("Q", "R", "M", "A", "B"))
+def test_prepared_problem_rejects_changed_static_data(name):
+    base, task, config = _prepared_session_fixture()
+    prepared = prepare_event_stl_miqp(base, task, config)
+    value = getattr(base, name)
+    index = (0,) * value.ndim
+    changed = replace(base, **{name: value.at[index].add(0.125)})
+
+    with pytest.raises(ValueError, match=rf"field {name} is static"):
+        prepared.solve(changed)
+
+
+def test_prepared_problem_rejects_changed_dtype_or_shape():
+    base, task, config = _prepared_session_fixture()
+    prepared = prepare_event_stl_miqp(base, task, config)
+
+    with pytest.raises(TypeError, match="float64"):
+        prepared.solve(replace(base, q=base.q.astype(jnp.float32)))
+    with pytest.raises(ValueError):
+        prepared.solve(replace(base, q=base.q[:-1]))
+
+
+def test_prepared_problem_repeated_solves_do_not_share_search_state():
+    base, task, config = _prepared_session_fixture()
+    prepared = prepare_event_stl_miqp(base, task, config)
+    first = prepared.solve(base)
+    prepared.solve(replace(base, q=base.q.at[-1, 1].set(-0.5)))
+    repeated = prepared.solve(base)
+
+    _assert_prepared_result_parity(repeated, first)
 
 
 @pytest.mark.parametrize(

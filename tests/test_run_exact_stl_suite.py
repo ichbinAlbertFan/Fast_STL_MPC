@@ -520,6 +520,73 @@ def test_warm_worker_runs_one_untimed_warmup_then_all_repetitions(monkeypatch):
     )
 
 
+def test_warm_worker_reuses_one_prepared_problem(monkeypatch):
+    prepare_calls: list[tuple[object, object, object]] = []
+    solve_sessions: list[int] = []
+    captured: list[dict] = []
+
+    class FakePrepared:
+        def solve(self, base):
+            assert base == "base"
+            solve_sessions.append(id(self))
+            return object()
+
+    class FakeSolver:
+        @staticmethod
+        def prepare_event_stl_miqp(base, task, config):
+            prepare_calls.append((base, task, config))
+            return FakePrepared()
+
+        @staticmethod
+        def solve_event_stl_miqp(base, task, config):
+            raise AssertionError("prepared worker must not call the fresh solver")
+
+    args = SimpleNamespace(
+        requested_backend="cpu",
+        timing_mode="warm",
+        repetitions=2,
+        repetition_offset=0,
+        suite_id="suite",
+        job_id="job",
+        reuse_prepared_problem=True,
+    )
+    runtime = SimpleNamespace(
+        jax=SimpleNamespace(block_until_ready=lambda value: value)
+    )
+    monkeypatch.setattr(worker, "_load_runtime", lambda backend: runtime)
+    monkeypatch.setattr(
+        worker,
+        "_build_problem",
+        lambda parsed, loaded: (
+            "task",
+            "base",
+            "config",
+            FakeSolver,
+            1.0,
+            {"logical_group_count": 3},
+        ),
+    )
+    monkeypatch.setattr(worker, "_block_result", lambda loaded, result: None)
+    monkeypatch.setattr(worker, "_environment_record", lambda loaded: {"env": 1})
+    monkeypatch.setattr(worker, "_git_provenance", lambda: {"revision": "a" * 40})
+
+    def fake_record(**keywords):
+        captured.append(keywords)
+        return {"repetition": keywords["repetition"]}
+
+    monkeypatch.setattr(worker, "_result_record", fake_record)
+
+    payload = worker.run_worker(args)
+
+    assert prepare_calls == [("base", "task", "config")]
+    assert len(solve_sessions) == 3
+    assert len(set(solve_sessions)) == 1
+    assert payload["prepared_problem_setup_seconds"] is not None
+    assert all(
+        item["prepared_problem_setup_seconds"] is not None for item in captured
+    )
+
+
 def test_atomic_json_and_jsonl_replace_complete_files(tmp_path: Path):
     json_path = tmp_path / "worker.json"
     jsonl_path = tmp_path / "records.jsonl"

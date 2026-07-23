@@ -12,7 +12,7 @@ import jax
 import jax.numpy as jnp
 import numpy as np
 
-from .admm_tvlqr import verify_box_farkas_ray
+from .admm_tvlqr import MetricFactor, verify_box_farkas_ray
 from .maps_rss import (
     BaseQP,
     MapsConfig,
@@ -21,6 +21,7 @@ from .maps_rss import (
     MapsResult,
     MapsState,
     MapsStatus,
+    MetricBlocks,
     NodeRows,
     NumericalFactorError,
     build_dual_bound_batch_kernel,
@@ -484,6 +485,17 @@ class TheorySolveResult:
 
 
 @dataclass(frozen=True)
+class _PreparedRuntimeTemplates:
+    metric: MetricBlocks
+    factor: MetricFactor
+    dual_factor: MetricFactor
+    strong_convexity: object
+    candidate_metric: MetricBlocks | None
+    candidate_factor: MetricFactor | None
+    mixed_precision_available: bool
+
+
+@dataclass(frozen=True)
 class _FrontierNode:
     node_id: int
     depth: int
@@ -790,6 +802,17 @@ def _cast_floating_tree(value, dtype):
     return jax.tree.map(cast, value)
 
 
+def _rebind_metric_factor(template: MetricFactor, base: BaseQP) -> MetricFactor:
+    """Attach dynamic affine terms to a factor with fixed quadratic structure."""
+    terminal_r = jnp.zeros((1, base.r.shape[-1]), dtype=base.r.dtype)
+    return replace(
+        template,
+        q=base.q,
+        r=jnp.concatenate((base.r, terminal_r), axis=0),
+        c=base.c,
+    )
+
+
 @lru_cache(maxsize=32)
 def _cached_probe_kernel(
     maps_config: MapsConfig,
@@ -940,24 +963,31 @@ class _ProbeRuntime:
         counters: dict[str, int],
         timings: _TimingAccumulator | None = None,
         prepared_rows: PreparedWitnessRows | None = None,
+        templates: _PreparedRuntimeTemplates | None = None,
     ) -> None:
         self.base = base
         self.config = config
         self.counters = counters
         self.timings = timings
         self.prepared_rows = prepared_rows
-        groups = tuple(
-            tuple(choice.rows for choice in group)
-            for group in basis.event_groups + basis.obstacle_groups
-        )
-        self.metric = build_group_gershgorin_envelope(
-            basis.mandatory_rows,
-            groups,
-            base=base,
-        )
-        self.factor = build_metric_factor(base, self.metric, rho=config.rho)
-        self.dual_factor = build_metric_factor(base, zero_metric(base), rho=1.0)
-        self.strong_convexity = conservative_stage_strong_convexity(base)
+        if templates is None:
+            groups = tuple(
+                tuple(choice.rows for choice in group)
+                for group in basis.event_groups + basis.obstacle_groups
+            )
+            self.metric = build_group_gershgorin_envelope(
+                basis.mandatory_rows,
+                groups,
+                base=base,
+            )
+            self.factor = build_metric_factor(base, self.metric, rho=config.rho)
+            self.dual_factor = build_metric_factor(base, zero_metric(base), rho=1.0)
+            self.strong_convexity = conservative_stage_strong_convexity(base)
+        else:
+            self.metric = templates.metric
+            self.factor = _rebind_metric_factor(templates.factor, base)
+            self.dual_factor = _rebind_metric_factor(templates.dual_factor, base)
+            self.strong_convexity = templates.strong_convexity
         strict_tolerance = min(
             config.leaf_solver_tolerance,
             0.1 * config.maps.original_tolerance,
@@ -1028,38 +1058,53 @@ class _ProbeRuntime:
                 _cached_heterogeneous_polish_kernel(rescue_config)
             )
         if config.mixed_precision_probes:
-            try:
-                candidate_dtype = jnp.float32
-                assert self.candidate_base is not None
-                candidate_mandatory = _cast_floating_tree(
-                    basis.mandatory_rows,
-                    candidate_dtype,
-                )
-                candidate_groups = tuple(
-                    tuple(
-                        _cast_floating_tree(choice.rows, candidate_dtype)
-                        for choice in group
-                    )
-                    for group in basis.event_groups + basis.obstacle_groups
-                )
-                self.candidate_metric = build_group_gershgorin_envelope(
-                    candidate_mandatory,
-                    candidate_groups,
-                    base=self.candidate_base,
-                )
-                self.candidate_factor = _cast_floating_tree(
-                    build_metric_factor(
+            candidate_dtype = jnp.float32
+            assert self.candidate_base is not None
+            if templates is not None:
+                self.candidate_metric = templates.candidate_metric
+                self.candidate_factor = (
+                    None
+                    if templates.candidate_factor is None
+                    else _rebind_metric_factor(
+                        templates.candidate_factor,
                         self.candidate_base,
-                        self.candidate_metric,
-                        rho=config.rho,
-                    ),
-                    candidate_dtype,
+                    )
                 )
-            except (NumericalFactorError, FloatingPointError, OverflowError):
-                self.candidate_metric = None
-                self.candidate_factor = None
+                self.mixed_precision_available = (
+                    templates.mixed_precision_available
+                )
             else:
-                self.mixed_precision_available = True
+                try:
+                    candidate_mandatory = _cast_floating_tree(
+                        basis.mandatory_rows,
+                        candidate_dtype,
+                    )
+                    candidate_groups = tuple(
+                        tuple(
+                            _cast_floating_tree(choice.rows, candidate_dtype)
+                            for choice in group
+                        )
+                        for group in basis.event_groups + basis.obstacle_groups
+                    )
+                    self.candidate_metric = build_group_gershgorin_envelope(
+                        candidate_mandatory,
+                        candidate_groups,
+                        base=self.candidate_base,
+                    )
+                    self.candidate_factor = _cast_floating_tree(
+                        build_metric_factor(
+                            self.candidate_base,
+                            self.candidate_metric,
+                            rho=config.rho,
+                        ),
+                        candidate_dtype,
+                    )
+                except (NumericalFactorError, FloatingPointError, OverflowError):
+                    self.candidate_metric = None
+                    self.candidate_factor = None
+                else:
+                    self.mixed_precision_available = True
+            if self.mixed_precision_available:
                 self.candidate_kernel = _cached_probe_candidate_kernel(
                     config.maps,
                     config.probe_iterations,
@@ -3949,6 +3994,116 @@ def _route_primal_seeds(
     return tuple(seeds)
 
 
+def _validate_exact_base(base: BaseQP) -> None:
+    validate_base_qp(base)
+    arrays = (base.Q, base.q, base.R, base.r, base.M, base.A, base.B, base.c)
+    if any(np.dtype(array.dtype) != np.dtype(np.float64) for array in arrays):
+        raise TypeError("exact STL theory solving requires a fully float64 BaseQP")
+
+
+def _assert_prepared_base_compatible(reference: BaseQP, base: BaseQP) -> None:
+    for name in ("Q", "q", "R", "r", "M", "A", "B", "c"):
+        expected = getattr(reference, name)
+        actual = getattr(base, name)
+        if actual.shape != expected.shape:
+            raise ValueError(
+                f"prepared STL base field {name} changed shape: "
+                f"expected {expected.shape}, got {actual.shape}"
+            )
+        if np.dtype(actual.dtype) != np.dtype(expected.dtype):
+            raise TypeError(
+                f"prepared STL base field {name} changed dtype: "
+                f"expected {expected.dtype}, got {actual.dtype}"
+            )
+    for name in ("Q", "R", "M", "A", "B"):
+        expected_array = getattr(reference, name)
+        actual_array = getattr(base, name)
+        if actual_array is expected_array:
+            continue
+        expected, actual = jax.device_get((expected_array, actual_array))
+        if not np.array_equal(np.asarray(actual), np.asarray(expected)):
+            raise ValueError(
+                f"prepared STL base field {name} is static and cannot change"
+            )
+
+
+@dataclass(frozen=True)
+class PreparedTheoryProblem:
+    """Reusable structural data for repeated exact solves of one STL task."""
+
+    task: EventGraphTask
+    config: TheorySolverConfig
+    domain_model: EventDomainModel
+    basis: WitnessProbeBasis
+    prepared_rows: PreparedWitnessRows | None
+    _runtime_templates: _PreparedRuntimeTemplates = field(repr=False)
+    _base_template: BaseQP = field(repr=False)
+
+    def solve(
+        self,
+        base: BaseQP,
+        objective_offset: float | None = None,
+    ) -> TheorySolveResult:
+        """Solve with fresh search state and optionally updated affine terms."""
+        _validate_exact_base(base)
+        _assert_prepared_base_compatible(self._base_template, base)
+        config = (
+            self.config
+            if objective_offset is None
+            else replace(self.config, objective_offset=objective_offset)
+        )
+        return _solve_event_stl_miqp_impl(
+            base,
+            self.task,
+            config,
+            prepared_problem=self,
+            runtime_templates=self._runtime_templates,
+        )
+
+
+def prepare_event_stl_miqp(
+    base: BaseQP,
+    task: EventGraphTask,
+    config: TheorySolverConfig | None = None,
+) -> PreparedTheoryProblem:
+    """Prepare immutable structural data for repeated exact STL MIQP solves."""
+    config = TheorySolverConfig() if config is None else config
+    _validate_exact_base(base)
+    model = build_event_domain_model(task, base=base)
+    basis = compile_witness_probe_basis(base, task)
+    prepared_rows = (
+        prepare_witness_rows(basis, model)
+        if config.prepared_node_rows
+        else None
+    )
+    runtime = _ProbeRuntime(
+        base,
+        task,
+        basis,
+        config,
+        {},
+        prepared_rows=prepared_rows,
+    )
+    runtime.synchronize_setup()
+    return PreparedTheoryProblem(
+        task=task,
+        config=config,
+        domain_model=model,
+        basis=basis,
+        prepared_rows=prepared_rows,
+        _runtime_templates=_PreparedRuntimeTemplates(
+            metric=runtime.metric,
+            factor=runtime.factor,
+            dual_factor=runtime.dual_factor,
+            strong_convexity=runtime.strong_convexity,
+            candidate_metric=runtime.candidate_metric,
+            candidate_factor=runtime.candidate_factor,
+            mixed_precision_available=runtime.mixed_precision_available,
+        ),
+        _base_template=base,
+    )
+
+
 def solve_event_stl_miqp(
     base: BaseQP,
     task: EventGraphTask,
@@ -3961,19 +4116,27 @@ def solve_event_stl_miqp(
     moving AABB outside-set face disjunctions. Continuous obstacle clearance is
     checked separately before a trajectory is accepted as an incumbent.
     """
+    config = TheorySolverConfig() if config is None else config
+    return _solve_event_stl_miqp_impl(base, task, config)
+
+
+def _solve_event_stl_miqp_impl(
+    base: BaseQP,
+    task: EventGraphTask,
+    config: TheorySolverConfig,
+    *,
+    prepared_problem: PreparedTheoryProblem | None = None,
+    runtime_templates: _PreparedRuntimeTemplates | None = None,
+) -> TheorySolveResult:
     started = time.perf_counter()
     timings = _TimingAccumulator()
-    config = TheorySolverConfig() if config is None else config
     trace_recorder = _AnytimeTraceRecorder(
         enabled=config.record_anytime_trace,
         max_points=config.anytime_trace_max_points,
         started=started,
         objective_offset=config.objective_offset,
     )
-    validate_base_qp(base)
-    base_arrays = (base.Q, base.q, base.R, base.r, base.M, base.A, base.B, base.c)
-    if any(np.dtype(array.dtype) != np.dtype(np.float64) for array in base_arrays):
-        raise TypeError("exact STL theory solving requires a fully float64 BaseQP")
+    _validate_exact_base(base)
     counters = {
         "nodes_created": 1,
         "nodes_processed": 0,
@@ -4068,7 +4231,11 @@ def solve_event_stl_miqp(
     )
     conflicts: list[TheoryConflict] = []
     nogoods: list[tuple[tuple[int, int], ...]] = []
-    model = build_event_domain_model(task, base=base)
+    model = (
+        build_event_domain_model(task, base=base)
+        if prepared_problem is None
+        else prepared_problem.domain_model
+    )
     root_state = restrict_initial_obstacle_domains(
         model,
         task,
@@ -4124,9 +4291,17 @@ def solve_event_stl_miqp(
             anytime_trace,
         )
 
-    basis = compile_witness_probe_basis(base, task)
+    basis = (
+        compile_witness_probe_basis(base, task)
+        if prepared_problem is None
+        else prepared_problem.basis
+    )
     prepared_rows = (
-        prepare_witness_rows(basis, model)
+        (
+            prepare_witness_rows(basis, model)
+            if prepared_problem is None
+            else prepared_problem.prepared_rows
+        )
         if config.prepared_node_rows
         else None
     )
@@ -4138,6 +4313,7 @@ def solve_event_stl_miqp(
         counters,
         timings,
         prepared_rows=prepared_rows,
+        templates=runtime_templates,
     )
     order_quantum = config.effective_bound_order_quantum
     frontier: list[_FrontierHeapItem] = []

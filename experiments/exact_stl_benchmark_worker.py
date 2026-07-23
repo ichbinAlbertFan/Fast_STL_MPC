@@ -439,6 +439,7 @@ def _result_record(
     environment: Mapping[str, Any],
     git: Mapping[str, Any],
     task_complexity: Mapping[str, int],
+    prepared_problem_setup_seconds: float | None = None,
 ) -> dict[str, Any]:
     raw_upper = float(result.objective)
     raw_lower = float(result.lower_bound)
@@ -509,6 +510,7 @@ def _result_record(
             "wall_solver_seconds": wall_solver_seconds,
             "solver_internal_seconds": float(result.stats.elapsed_ms) / 1e3,
             "warmup_solver_seconds": warmup_solver_seconds,
+            "prepared_problem_setup_seconds": prepared_problem_setup_seconds,
             "breakdown_seconds": breakdown_seconds,
             "breakdown_sum_seconds": sum(breakdown_seconds.values()),
             "device_timings_synchronized": True,
@@ -516,6 +518,9 @@ def _result_record(
                 "fresh_process_first_solver_call_including_jax_compilation"
                 if timing_mode == "cold"
                 else "same_process_solver_call_after_one_untimed_warmup"
+            ),
+            "reused_prepared_problem": bool(
+                getattr(args, "reuse_prepared_problem", False)
             ),
         },
         "environment": dict(environment),
@@ -536,19 +541,37 @@ def run_worker(args: argparse.Namespace) -> dict[str, Any]:
     ) = _build_problem(args, runtime)
     runtime.jax.block_until_ready(base)
     setup_seconds = time.perf_counter() - setup_started
+    prepared_problem = None
+    prepared_problem_setup_seconds: float | None = None
+    if getattr(args, "reuse_prepared_problem", False):
+        prepared_started = time.perf_counter()
+        prepared_problem = theory_solver.prepare_event_stl_miqp(
+            base,
+            task,
+            solver_config,
+        )
+        prepared_problem_setup_seconds = time.perf_counter() - prepared_started
     environment = _environment_record(runtime)
     git = _git_provenance()
     warmup_seconds: float | None = None
     if args.timing_mode == "warm":
         warmup_started = time.perf_counter()
-        warmup_result = theory_solver.solve_event_stl_miqp(base, task, solver_config)
+        warmup_result = (
+            theory_solver.solve_event_stl_miqp(base, task, solver_config)
+            if prepared_problem is None
+            else prepared_problem.solve(base)
+        )
         _block_result(runtime, warmup_result)
         warmup_seconds = time.perf_counter() - warmup_started
 
     records: list[dict[str, Any]] = []
     for local_repetition in range(args.repetitions):
         started = time.perf_counter()
-        result = theory_solver.solve_event_stl_miqp(base, task, solver_config)
+        result = (
+            theory_solver.solve_event_stl_miqp(base, task, solver_config)
+            if prepared_problem is None
+            else prepared_problem.solve(base)
+        )
         _block_result(runtime, result)
         wall_seconds = time.perf_counter() - started
         records.append(
@@ -565,6 +588,7 @@ def run_worker(args: argparse.Namespace) -> dict[str, Any]:
                 environment=environment,
                 git=git,
                 task_complexity=task_complexity,
+                prepared_problem_setup_seconds=prepared_problem_setup_seconds,
             )
         )
     return {
@@ -574,6 +598,7 @@ def run_worker(args: argparse.Namespace) -> dict[str, Any]:
         "timing_mode": args.timing_mode,
         "requested_backend": args.requested_backend,
         "setup_seconds": setup_seconds,
+        "prepared_problem_setup_seconds": prepared_problem_setup_seconds,
         "record_count": len(records),
         "records": records,
     }
@@ -608,6 +633,11 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
         "--prepared-node-rows",
         action=argparse.BooleanOptionalAction,
         default=True,
+    )
+    parser.add_argument(
+        "--reuse-prepared-problem",
+        action=argparse.BooleanOptionalAction,
+        default=False,
     )
     parser.add_argument(
         "--deterministic-bound-ordering",

@@ -112,6 +112,8 @@ def test_result_record_exposes_synchronized_timing_breakdown():
 
     assert record["task_complexity"] == complexity
     assert record["timing"]["device_timings_synchronized"] is True
+    assert record["timing"]["prepared_problem_setup_seconds"] is None
+    assert record["timing"]["reused_prepared_problem"] is False
     assert record["timing"]["breakdown_seconds"] == {
         "setup": pytest.approx(0.001),
         "search_host": pytest.approx(0.002),
@@ -204,8 +206,31 @@ def test_worker_parses_opt_in_anytime_trace(tmp_path):
 
     assert args.record_anytime_trace is True
     assert args.anytime_trace_max_points == 64
+    assert args.reuse_prepared_problem is False
     with pytest.raises(SystemExit):
         parse_args(
             base_arguments
             + ("--anytime-trace-max-points", "3")
         )
+
+
+def test_worker_parses_opt_in_prepared_problem_reuse(tmp_path):
+    args = parse_args(
+        (
+            "--output-json",
+            str(tmp_path / "result.json"),
+            "--suite-id",
+            "suite",
+            "--job-id",
+            "job",
+            "--requested-backend",
+            "cpu",
+            "--timing-mode",
+            "warm",
+            "--scene",
+            "scene",
+            "--reuse-prepared-problem",
+        )
+    )
+
+    assert args.reuse_prepared_problem is True
