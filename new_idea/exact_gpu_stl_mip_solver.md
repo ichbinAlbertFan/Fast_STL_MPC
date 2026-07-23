@@ -477,17 +477,51 @@ not a comparison against a commercial MIP solver. The exact medians, ranges,
 search-signature hashes, configuration hashes, and raw JSON hashes are recorded
 in `exact_gpu_stl_core_speedup_results_2026-07-23.csv`.
 
+### Repeated MPC/SCP prepared session
+
+Revision `e04906f` adds a thin `PreparedTheoryProblem` wrapper around the existing
+SLS/MAPS factor primitives. Preparation retains the fixed task domain, witness
+basis, normalized prepared rows, envelope metric, FP64 factor templates, and the
+optional FP32 candidate templates. A solve may change `q`, `r`, `c`, and the
+objective offset. It rebinds those affine terms to the existing factors, then
+rebuilds root reachability, route seeds, frontier, deferred bundles, nogoods,
+counters, certificates, and the anytime trace. Any change to `Q`, `R`, `M`, `A`,
+`B`, shape, or dtype is rejected instead of reusing a stale factor.
+
+The benchmark worker exposes this path with `--reuse-prepared-problem` and records
+the one-time preparation separately from each solver call. A clean three-repeat
+`weaving_patrol, T=64` cohort produced:
+
+| backend | prepare once (s) | steady wall median (s) | solver setup (s) | probe (s) |
+|---|---:|---:|---:|---:|
+| CPU | 6.625 | 17.898 | 0.219 | 16.171 |
+| CUDA | 12.554 | 5.023 | 0.377 | 2.796 |
+
+All three CPU/CUDA pairs had the same status, event assignment, 73 integer or
+boolean counters, certificate fingerprints, and discrete anytime-trace
+structure. CUDA is **3.56x faster end to end** for a prepared solver call and
+`5.78x` faster in the probe phase. The prior fresh-call medians were `18.960s`
+on CPU and `8.446s` on CUDA; the comparison indicates a `1.68x` reduction in
+CUDA steady-call time, while the CPU change is small. Because those fresh
+records are from the immediately preceding clean revision, this reduction is a
+supporting engineering comparison rather than a same-revision ablation.
+
+The `12.554s` CUDA preparation is explicit one-time work and is not included in
+the `5.023s` steady-call value. This feature therefore strengthens repeated
+MPC/SCP use; it is not a single-shot speedup claim. Exact timings, search
+signature, configuration hash, and raw JSON hashes are in
+`exact_gpu_stl_prepared_session_results_2026-07-23.csv`.
+
 ## Core Project Gaps
 
 The implementation is now a credible exact GPU-solver prototype with a positive
 end-to-end result. Remaining core engineering work is:
 
-1. Reduce repeated-solve setup cost. At `T=64`, CUDA probe work is almost `6x`
-   faster but CUDA setup still takes `3.91s` versus `1.66s` on CPU. A prepared
-   problem/session should retain the immutable STL row basis, normalized masks,
-   envelope metric, factor templates, and compiled kernels across MPC calls,
-   while rebuilding root reachability, route seeds, search state, and every
-   object that depends on the new initial condition or linear objective.
+1. Add a rolling row-bound update only if moving-prediction MPC requires it.
+   The prepared session currently supports changed affine QP terms but treats
+   the STL task, including predicted obstacle centers and temporal windows, as
+   fixed. A changed task intentionally triggers full preparation rather than
+   risking stale logic rows.
 2. Improve proof progress, not only node throughput. The difficult `T=48` and
    `T=64` runs find continuously valid incumbents immediately but stop at 64
    nodes with large gaps. Stronger exact domain propagation, conflict reuse
